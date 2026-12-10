@@ -201,91 +201,133 @@ describe("logoCache", () => {
   });
 
   test("stalled fetches revert to idle with retry cooldown and hung decode() after onload settles ready", async () => {
-    setLogoLoadTimeoutMsForTests(25);
-    setLogoRetryCooldownMsForTests(40);
-    holdDecode = true;
-
-    let slot0Notifies = 0;
+    const originalDateNow = Date.now;
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalClearTimeout = globalThis.clearTimeout;
+    let now = 1_000_000;
+    let nextTimerId = 1;
+    const timers = new Map<number, { at: number; fn: () => void }>();
+    const advanceClock = (ms: number) => {
+      now += ms;
+      while (true) {
+        let nextId: number | null = null;
+        let nextAt = Number.POSITIVE_INFINITY;
+        for (const [id, entry] of timers) {
+          if (entry.at <= now && entry.at < nextAt) {
+            nextAt = entry.at;
+            nextId = id;
+          }
+        }
+        if (nextId === null) break;
+        const entry = timers.get(nextId);
+        timers.delete(nextId);
+        entry?.fn();
+      }
+    };
+    Date.now = () => now;
+    (globalThis as Record<string, unknown>).setTimeout = (fn: () => void, delay = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { at: now + delay, fn });
+      return id;
+    };
+    (globalThis as Record<string, unknown>).clearTimeout = (id: number) => {
+      timers.delete(id);
+    };
     const unsubs: Array<() => void> = [];
-    const total = MAX_CONCURRENT_LOGO_LOADS + 2;
-    for (let i = 0; i < total; i += 1) {
-      unsubs.push(
-        subscribeToLogo(`https://logos.example.invalid/stall-${i}.png`, () => {
-          if (i === 0) slot0Notifies += 1;
-        }),
+    try {
+      setLogoLoadTimeoutMsForTests(25);
+      setLogoRetryCooldownMsForTests(5_000);
+      holdDecode = true;
+
+      let slot0Notifies = 0;
+      const total = MAX_CONCURRENT_LOGO_LOADS + 2;
+      for (let i = 0; i < total; i += 1) {
+        unsubs.push(
+          subscribeToLogo(`https://logos.example.invalid/stall-${i}.png`, () => {
+            if (i === 0) slot0Notifies += 1;
+          }),
+        );
+      }
+
+      expect(totalStarted).toBe(MAX_CONCURRENT_LOGO_LOADS);
+      expect(getLogoCacheStateForTests().activeLoadCount).toBe(MAX_CONCURRENT_LOGO_LOADS);
+      expect(getLogoCacheStateForTests().queuedCount).toBe(2);
+
+      // Trigger onload on slot 0 so only its decode() hangs; leave slots 1..5 stalled before onload.
+      const stalledBatch = pendingLoads.splice(0, pendingLoads.length);
+      stalledBatch[0].succeed();
+
+      // Advance exactly to the 25 ms load timeout so the stalled batch fires and starts the queued 2 URLs.
+      advanceClock(25);
+
+      // Slot 0 already completed onload, so decode() timeout resolves it as "ready" and notifies once.
+      expect(getLogoStatus("https://logos.example.invalid/stall-0.png")).toBe("ready");
+      expect(slot0Notifies).toBe(1);
+
+      // Slots 1..5 timed out during fetch: aborted, reverted to "idle" (not terminal "error"), slots freed.
+      for (let i = 1; i < MAX_CONCURRENT_LOGO_LOADS; i += 1) {
+        expect(getLogoStatus(`https://logos.example.invalid/stall-${i}.png`)).toBe("idle");
+        expect(stalledBatch[i].image.src).toBe("");
+      }
+      expect(totalStarted).toBe(total);
+      expect(pendingLoads.length).toBe(2);
+
+      // Late decode/onload resolutions on timed-out images must be ignored.
+      stalledBatch[0].resolveDecode();
+      stalledBatch[1].succeed();
+      await Promise.resolve();
+      expect(slot0Notifies).toBe(1);
+      expect(getLogoStatus("https://logos.example.invalid/stall-1.png")).toBe("idle");
+
+      // Finish the 2 unblocked queued loads normally before their own 25 ms timeout.
+      holdDecode = false;
+      const unblockedBatch = pendingLoads.splice(0, pendingLoads.length);
+      for (const load of unblockedBatch) load.succeed();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(
+        getLogoStatus(`https://logos.example.invalid/stall-${MAX_CONCURRENT_LOGO_LOADS}.png`),
+      ).toBe("ready");
+      expect(
+        getLogoStatus(`https://logos.example.invalid/stall-${MAX_CONCURRENT_LOGO_LOADS + 1}.png`),
+      ).toBe("ready");
+      expect(getLogoCacheStateForTests().activeLoadCount).toBe(0);
+
+      // Remounting slot 1 just before cooldown expires must not start a new fetch yet.
+      advanceClock(4_999);
+      unsubs[1]();
+      const duringCooldownUnsub = subscribeToLogo(
+        "https://logos.example.invalid/stall-1.png",
+        () => {},
       );
+      expect(totalStarted).toBe(total);
+      duringCooldownUnsub();
+
+      // Advance past cooldown boundary: remounting slot 1 retries cleanly and transitions to "ready".
+      advanceClock(1);
+      let retryNotifies = 0;
+      const afterCooldownUnsub = subscribeToLogo(
+        "https://logos.example.invalid/stall-1.png",
+        () => {
+          retryNotifies += 1;
+        },
+      );
+      expect(totalStarted).toBe(total + 1);
+      expect(pendingLoads.length).toBe(1);
+      pendingLoads.pop()?.succeed();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(getLogoStatus("https://logos.example.invalid/stall-1.png")).toBe("ready");
+      expect(retryNotifies).toBe(1);
+
+      afterCooldownUnsub();
+    } finally {
+      Date.now = originalDateNow;
+      globalThis.setTimeout = originalSetTimeout;
+      globalThis.clearTimeout = originalClearTimeout;
+      for (const unsub of unsubs) unsub();
     }
-
-    expect(totalStarted).toBe(MAX_CONCURRENT_LOGO_LOADS);
-    expect(getLogoCacheStateForTests().activeLoadCount).toBe(MAX_CONCURRENT_LOGO_LOADS);
-    expect(getLogoCacheStateForTests().queuedCount).toBe(2);
-
-    // Trigger onload on slot 0 so only its decode() hangs; leave slots 1..5 stalled before onload.
-    const stalledBatch = pendingLoads.splice(0, pendingLoads.length);
-    stalledBatch[0].succeed();
-
-    // Wait for timeout to fire and unblock the queued 2 URLs.
-    await new Promise((resolve) => setTimeout(resolve, 45));
-
-    // Slot 0 already completed onload, so decode() timeout resolves it as "ready" and notifies once.
-    expect(getLogoStatus("https://logos.example.invalid/stall-0.png")).toBe("ready");
-    expect(slot0Notifies).toBe(1);
-
-    // Slots 1..5 timed out during fetch: aborted, reverted to "idle" (not terminal "error"), slots freed.
-    for (let i = 1; i < MAX_CONCURRENT_LOGO_LOADS; i += 1) {
-      expect(getLogoStatus(`https://logos.example.invalid/stall-${i}.png`)).toBe("idle");
-      expect(stalledBatch[i].image.src).toBe("");
-    }
-    expect(totalStarted).toBe(total);
-    expect(pendingLoads.length).toBe(2);
-
-    // Late decode/onload resolutions on timed-out images must be ignored.
-    stalledBatch[0].resolveDecode();
-    stalledBatch[1].succeed();
-    await Promise.resolve();
-    expect(slot0Notifies).toBe(1);
-    expect(getLogoStatus("https://logos.example.invalid/stall-1.png")).toBe("idle");
-
-    // Finish the 2 unblocked queued loads normally.
-    holdDecode = false;
-    const unblockedBatch = pendingLoads.splice(0, pendingLoads.length);
-    for (const load of unblockedBatch) load.succeed();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(
-      getLogoStatus(`https://logos.example.invalid/stall-${MAX_CONCURRENT_LOGO_LOADS}.png`),
-    ).toBe("ready");
-    expect(
-      getLogoStatus(`https://logos.example.invalid/stall-${MAX_CONCURRENT_LOGO_LOADS + 1}.png`),
-    ).toBe("ready");
-    expect(getLogoCacheStateForTests().activeLoadCount).toBe(0);
-
-    // Remounting slot 1 while still within retry cooldown must not start a new fetch yet.
-    unsubs[1]();
-    const duringCooldownUnsub = subscribeToLogo(
-      "https://logos.example.invalid/stall-1.png",
-      () => {},
-    );
-    expect(totalStarted).toBe(total);
-    duringCooldownUnsub();
-
-    // After cooldown expires, remounting slot 1 retries cleanly and transitions to "ready".
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    let retryNotifies = 0;
-    const afterCooldownUnsub = subscribeToLogo("https://logos.example.invalid/stall-1.png", () => {
-      retryNotifies += 1;
-    });
-    expect(totalStarted).toBe(total + 1);
-    expect(pendingLoads.length).toBe(1);
-    pendingLoads.pop()?.succeed();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(getLogoStatus("https://logos.example.invalid/stall-1.png")).toBe("ready");
-    expect(retryNotifies).toBe(1);
-
-    afterCooldownUnsub();
-    for (const unsub of unsubs) unsub();
   });
 
   test("defers new loads while scrolling and starts only still-mounted URLs on settle", async () => {
