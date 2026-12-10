@@ -115,24 +115,38 @@ export function getExtinfAttribute(extinfLine: string, attribute: string): strin
   return value.length > 0 ? value : null;
 }
 
+const LOGO_URL_CACHE_LIMIT = 4096;
+const normalizedLogoUrlCache = new Map<string, string | null>();
+
 export function normalizeTvgLogoUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
 
+  const cached = normalizedLogoUrlCache.get(raw);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  let result: string | null = null;
   const candidate = raw.trim();
   if (candidate.startsWith("//")) {
-    return `https:${candidate}`;
-  }
-
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed.toString();
+    result = `https:${candidate}`;
+  } else {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        result = parsed.toString();
+      }
+    } catch {
+      result = null;
     }
-  } catch {
-    return null;
   }
 
-  return null;
+  if (normalizedLogoUrlCache.size >= LOGO_URL_CACHE_LIMIT) {
+    const oldest = normalizedLogoUrlCache.keys().next().value;
+    if (oldest !== undefined) normalizedLogoUrlCache.delete(oldest);
+  }
+  normalizedLogoUrlCache.set(raw, result);
+  return result;
 }
 
 export function extractTvgLogoUrl(extinfLine: string): string | null {

@@ -80,43 +80,67 @@ interface ThumbnailPanelProps {
   onGoLive?: () => void;
 }
 
-export function ThumbnailPanel({
-  result,
-  screenshotUrl,
-  screenshotLoading,
-  screenshotLoadError,
-  screenshotsEnabled,
-  scanState,
-  lightboxOpen,
-  onLightboxChange,
-  onPlayChannel,
-  onScanChannel,
-  onCaptureSample,
-  sampleClipDurationSecs = 5,
-  chromecast,
-  isPlaying,
-  playerState = "idle",
-  errorMessage: playerErrorMessage,
-  isPaused,
-  isRecovering,
-  recoveryAttempt,
-  recoveryMessage,
-  volume,
-  muted,
-  videoElement,
-  onTogglePause,
-  onStopPlayer,
-  onCastStart,
-  onSetVolume,
-  onToggleMute,
-  onOpenExternal,
-  onRetryPlay,
-  onPip,
-  archiveSession,
-  onPlayArchive,
-  onSeekArchive,
-  onGoLive,
-}: ThumbnailPanelProps) {
+function animateVideoFlip(
+  videoElement: HTMLVideoElement,
+  dx: number,
+  dy: number,
+  sw: number,
+  sh: number,
+): void {
+  videoElement.style.transformOrigin = "top left";
+  videoElement.style.transform = `translate(${dx}px, ${dy}px) scale(${sw}, ${sh})`;
+  requestAnimationFrame(() => {
+    videoElement.style.transition = "transform 300ms cubic-bezier(0.4, 0, 0.2, 1)";
+    videoElement.style.transform = "";
+    videoElement.addEventListener(
+      "transitionend",
+      () => {
+        videoElement.style.transition = "";
+        videoElement.style.transformOrigin = "";
+      },
+      { once: true },
+    );
+  });
+}
+
+export function ThumbnailPanel(props: ThumbnailPanelProps) {
+  const {
+    result,
+    screenshotUrl,
+    screenshotLoading,
+    screenshotLoadError,
+    screenshotsEnabled,
+    scanState,
+    lightboxOpen,
+    onLightboxChange,
+    onPlayChannel,
+    onScanChannel,
+    onCaptureSample,
+    chromecast,
+    isPlaying,
+    errorMessage: playerErrorMessage,
+    isPaused,
+    isRecovering,
+    recoveryAttempt,
+    recoveryMessage,
+    volume,
+    muted,
+    videoElement,
+    onTogglePause,
+    onStopPlayer,
+    onCastStart,
+    onSetVolume,
+    onToggleMute,
+    onOpenExternal,
+    onRetryPlay,
+    onPip,
+    archiveSession,
+    onPlayArchive,
+    onSeekArchive,
+    onGoLive,
+  } = props;
+  const sampleClipDurationSecs = props.sampleClipDurationSecs ?? 5;
+  const playerState = props.playerState ?? "idle";
   const [lightboxRendered, setLightboxRendered] = useState(false);
   const [lightboxVisible, setLightboxVisible] = useState(false);
   const [theaterMode, setTheaterMode] = useState(false);
@@ -157,20 +181,7 @@ export function ThumbnailPanel({
         Math.abs(sw - 1) > 0.01 ||
         Math.abs(sh - 1) > 0.01
       ) {
-        videoElement.style.transformOrigin = "top left";
-        videoElement.style.transform = `translate(${dx}px, ${dy}px) scale(${sw}, ${sh})`;
-        requestAnimationFrame(() => {
-          videoElement.style.transition = "transform 300ms cubic-bezier(0.4, 0, 0.2, 1)";
-          videoElement.style.transform = "";
-          videoElement.addEventListener(
-            "transitionend",
-            () => {
-              videoElement.style.transition = "";
-              videoElement.style.transformOrigin = "";
-            },
-            { once: true },
-          );
-        });
+        animateVideoFlip(videoElement, dx, dy, sw, sh);
       }
     }
 
@@ -385,7 +396,7 @@ export function ThumbnailPanel({
           </button>
         ) : thumbnailState.showLoadingPlaceholder ? (
           <div className={`${mediaFrameClass} bg-panel-subtle isolate`}>
-            <div className="absolute inset-0 rounded-[inherit] animate-pulse bg-gradient-to-br from-panel to-panel-subtle" />
+            <div className="absolute inset-0 rounded-[inherit] bg-gradient-to-br from-panel to-panel-subtle" />
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-text-secondary">
               <LoaderCircle className="h-5 w-5 animate-spin" />
               <span className="text-[11px] font-medium">

@@ -1,6 +1,7 @@
 import { Cast, ChevronDown, RefreshCw, Square } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getLocale, localeDirection, t, tRich } from "../i18n";
+import { withFinally } from "../lib/asyncCleanup";
 import { isCastSessionActive } from "../lib/cast";
 import type { CastMediaRequest, CastSession, ChromecastDevice } from "../lib/types";
 
@@ -105,20 +106,20 @@ function CastMenuPopover({
       } catch {
         rollBackCastStart?.();
         // error surfaces via chromecast.error; keep menu open so the user sees it
-      } finally {
-        setStarting(false);
       }
+      setStarting(false);
     },
-    [castRequest, chromecast, onCastStart],
+    [castRequest, chromecast, onCastStart, setOpen],
   );
 
-  const handleStop = useCallback(async () => {
-    try {
-      await chromecast.stop();
-    } finally {
-      setOpen(false);
-    }
-  }, [chromecast]);
+  const handleStop = useCallback(
+    () =>
+      withFinally(
+        () => chromecast.stop(),
+        () => setOpen(false),
+      ),
+    [chromecast, setOpen],
+  );
 
   return (
     <div ref={ref} className="relative ms-1">
@@ -256,9 +257,8 @@ function CastMenuInline({ chromecast, castRequest, onCastStart }: Omit<CastMenuP
       } catch {
         rollBackCastStart?.();
         // error surfaces via chromecast.error; row stays expanded
-      } finally {
-        setStarting(false);
       }
+      setStarting(false);
     },
     [castRequest, chromecast, onCastStart],
   );
@@ -272,9 +272,11 @@ function CastMenuInline({ chromecast, castRequest, onCastStart }: Omit<CastMenuP
       {isCasting && chromecast.session ? (
         <div className="flex flex-col gap-2 px-3 py-2.5">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="relative flex h-2 w-2 shrink-0">
-              <span className="absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75 animate-ping" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-blue-500" />
+            <span
+              className="relative flex h-2 w-2 shrink-0 items-center justify-center"
+              aria-hidden="true"
+            >
+              <span className="inline-flex h-2 w-2 rounded-full bg-blue-500 ring-2 ring-blue-400/40" />
             </span>
             <Cast className="h-3.5 w-3.5 shrink-0 text-blue-500" />
             <div className="flex-1 min-w-0">

@@ -2,13 +2,10 @@ import { Clock3, RefreshCw, Trash2, X } from "lucide-react";
 import { useMemo } from "react";
 import { getFormatLocale, isolate, isolateLtr, t } from "../i18n";
 import type { ScanHistoryItem } from "../lib/types";
+import { useAppStore } from "../store";
 
 interface HistoryPanelProps {
   playlistName: string;
-  entries: ScanHistoryItem[];
-  loading: boolean;
-  error: string | null;
-  clearing: boolean;
   onRefresh: () => void;
   onClear: () => void;
   onClose: () => void;
@@ -31,14 +28,14 @@ function formatScope(entry: ScanHistoryItem): string {
 
 export default function HistoryPanel({
   playlistName,
-  entries,
-  loading,
-  error,
-  clearing,
   onRefresh,
   onClear,
   onClose,
 }: HistoryPanelProps) {
+  const entries = useAppStore((s) => s.historyEntries);
+  const loading = useAppStore((s) => s.historyLoading);
+  const error = useAppStore((s) => s.historyError);
+  const clearing = useAppStore((s) => s.historyClearing);
   const hasEntries = entries.length > 0;
   const sortedEntries = useMemo(
     () => [...entries].sort((a, b) => b.scanned_at_epoch_ms - a.scanned_at_epoch_ms),

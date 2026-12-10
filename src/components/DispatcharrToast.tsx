@@ -1,6 +1,7 @@
 import { X } from "lucide-react";
 import { useState } from "react";
 import { t } from "../i18n";
+import { withFinally } from "../lib/asyncCleanup";
 import { reverseChanges } from "../lib/dispatcharrEdits";
 import { isScanActive } from "../lib/scanState";
 import { useAppStore } from "../store";
@@ -19,24 +20,25 @@ export function DispatcharrToast() {
   const handleUndoAll = async () => {
     if (isScanActive(getStore().scanState)) return;
     setUndoing(true);
-    try {
-      const { failed } = await reverseChanges(toast.changes);
-      // A newer bulk fix may have replaced this toast while undo ran.
-      if (getStore().dispatcharrToast !== toast) return;
-      if (failed === 0) {
-        setToast(null);
-      } else {
-        // Failed channels show their error inline; keep them undoable here.
-        const orders = getStore().dispatcharrOrders;
-        const remaining = toast.changes.filter((change) => {
-          const current = orders[change.channelId];
-          return !current || current.join() !== change.from.join();
-        });
-        setToast(remaining.length === 0 ? null : { ...toast, changes: remaining });
-      }
-    } finally {
-      setUndoing(false);
-    }
+    await withFinally(
+      async () => {
+        const { failed } = await reverseChanges(toast.changes);
+        // A newer bulk fix may have replaced this toast while undo ran.
+        if (getStore().dispatcharrToast !== toast) return;
+        if (failed === 0) {
+          setToast(null);
+        } else {
+          // Failed channels show their error inline; keep them undoable here.
+          const orders = getStore().dispatcharrOrders;
+          const remaining = toast.changes.filter((change) => {
+            const current = orders[change.channelId];
+            return !current || current.join() !== change.from.join();
+          });
+          setToast(remaining.length === 0 ? null : { ...toast, changes: remaining });
+        }
+      },
+      () => setUndoing(false),
+    );
   };
 
   return (

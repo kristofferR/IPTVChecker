@@ -1,6 +1,6 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { BarChart3, X } from "lucide-react";
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { flattenResultChunks } from "../hooks/useScan.helpers";
 import { formatCount, getFormatLocale, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
@@ -14,17 +14,18 @@ import {
 import { cancelArchiveVerification, verifyAllArchives } from "../lib/archiveVerifyRun";
 import { computeCatchupScore, withCatchupScore } from "../lib/catchupScore";
 import { summarizeEpgCoverage } from "../lib/epgCoverage";
+import { formatNumber } from "../lib/format";
 import { summarizeLanguageDistribution } from "../lib/languageDistribution";
 import { logger } from "../lib/logger";
 import { isSingleConnectionPlaylist } from "../lib/playback";
 import {
-  hasScanStarted,
-  shouldShowContentCounts,
-  shouldShowLanguageDistribution,
-} from "../lib/playlistReportVisibility";
+  computePlaylistReportMetrics,
+  quickselectMedianInPlace,
+} from "../lib/playlistReportMetrics";
+import { hasScanStarted, shouldShowContentCounts } from "../lib/playlistReportVisibility";
 import { isScanActive } from "../lib/scanState";
 import { exportM3u } from "../lib/tauri";
-import type { ChannelResult, PlaylistScore, XtreamAccountInfo } from "../lib/types";
+import type { XtreamAccountInfo } from "../lib/types";
 import { formatAccountDate, isUnusableAccount } from "../lib/xtreamAccount";
 import { useAppStore } from "../store";
 import { PlaybackReportSummary } from "./PlaybackDiagnostics";
@@ -36,20 +37,13 @@ interface PlaylistReportPanelProps {
   onClose: () => void;
 }
 
-interface QualityBuckets {
-  uhd4k: number;
-  hd1080: number;
-  hd720: number;
-  sd: number;
-}
-
-/** Verified catch-up depth buckets, in days. */
-const DEPTH_BUCKETS = [
-  ["underOneDay", (days: number) => days < 1],
-  ["oneToTwoDays", (days: number) => days >= 1 && days < 3],
-  ["threeToSixDays", (days: number) => days >= 3 && days < 7],
-  ["sevenDays", (days: number) => days >= 7 && days < 8],
-  ["eightPlusDays", (days: number) => days >= 8],
+const REPORT_SCAN_THROTTLE_MS = 500;
+const DEPTH_BUCKET_IDS = [
+  "underOneDay",
+  "oneToTwoDays",
+  "threeToSixDays",
+  "sevenDays",
+  "eightPlusDays",
 ] as const;
 
 const CHART_COLORS = ["#38bdf8", "#22d3ee", "#4ade80", "#f59e0b", "#fb7185", "#a78bfa"];
@@ -58,16 +52,8 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
-function clampScore10(value: number): number {
-  return Math.max(0, Math.min(10, value));
-}
-
-function round1(value: number): number {
-  return Math.round(value * 10) / 10;
-}
-
 function formatDecimal(value: number, digits = 1): string {
-  return value.toLocaleString(getFormatLocale(), {
+  return formatNumber(value, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
@@ -75,7 +61,7 @@ function formatDecimal(value: number, digits = 1): string {
 
 /** `value` is 0-100, as computed by the summaries. */
 function formatPercent(value: number, digits = 1): string {
-  return (value / 100).toLocaleString(getFormatLocale(), {
+  return formatNumber(value / 100, {
     style: "percent",
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
@@ -108,104 +94,12 @@ function formatVerifiedAt(epochS: number): string {
       });
 }
 
-function median(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function isAliveResult(result: ChannelResult): boolean {
-  return result.status === "alive";
-}
-
-function isHdOrUhd(result: ChannelResult): boolean {
-  if (typeof result.width === "number" && typeof result.height === "number") {
-    if (result.width >= 1280 && result.height >= 720) return true;
-  }
-  const resolution = result.resolution?.toLowerCase() ?? "";
-  return (
-    resolution.includes("720") ||
-    resolution.includes("1080") ||
-    resolution.includes("1440") ||
-    resolution.includes("2160") ||
-    resolution.includes("4k") ||
-    resolution.includes("uhd")
-  );
-}
-
-function qualityBucket(result: ChannelResult): keyof QualityBuckets {
-  if (typeof result.width === "number" && typeof result.height === "number") {
-    if (result.width >= 3840 || result.height >= 2160) return "uhd4k";
-    if (result.width >= 1920 || result.height >= 1080) return "hd1080";
-    if (result.width >= 1280 || result.height >= 720) return "hd720";
-    return "sd";
-  }
-
-  const resolution = result.resolution?.toLowerCase() ?? "";
-  if (resolution.includes("2160") || resolution.includes("4k") || resolution.includes("uhd"))
-    return "uhd4k";
-  if (resolution.includes("1080")) return "hd1080";
-  if (resolution.includes("720")) return "hd720";
-  return "sd";
-}
-
-function codecTier(codec: string | null): number {
-  const value = codec?.toLowerCase() ?? "";
-  if (!value) return 0.4;
-  if (
-    value.includes("hevc") ||
-    value.includes("h265") ||
-    value.includes("h.265") ||
-    value.includes("av1")
-  ) {
-    return 1;
-  }
-  if (value.includes("h264") || value.includes("h.264") || value.includes("avc")) {
-    return 0.8;
-  }
-  if (value.includes("mpeg") || value.includes("vp9")) {
-    return 0.6;
-  }
-  return 0.5;
-}
-
-function computeLiveScore(results: ChannelResult[], total: number): PlaylistScore | null {
-  if (total <= 0) return null;
-
-  const alive = results.filter(isAliveResult);
-  const latencies = alive
-    .map((result) => result.latency_ms)
-    .filter((value): value is number => typeof value === "number");
-  const p50 = median(latencies);
-  const pingScore = clampScore10(p50 == null ? 0 : ((1200 - p50) / 1100) * 10);
-
-  const aliveRatio = alive.length / total;
-  const uniqueGroups = new Set(
-    results.map((result) => result.group.trim().toLowerCase()).filter(Boolean),
-  ).size;
-  const diversity = clamp01(uniqueGroups / 20);
-  const epgCoverage =
-    results.filter((result) => (result.tvg_id ?? "").trim().length > 0).length / total;
-  const contentScore = clampScore10((aliveRatio * 0.6 + diversity * 0.2 + epgCoverage * 0.2) * 10);
-
-  let qualityScore = 0;
-  if (alive.length > 0) {
-    const hdRatio = alive.filter((result) => isHdOrUhd(result)).length / alive.length;
-    const codecAvg = alive.reduce((sum, result) => sum + codecTier(result.codec), 0) / alive.length;
-    const fpsKnown = alive.filter((result) => typeof result.fps === "number").length;
-    const fpsRatio =
-      fpsKnown === 0 ? 0 : alive.filter((result) => (result.fps ?? 0) >= 25).length / fpsKnown;
-    qualityScore = clampScore10((hdRatio * 0.5 + codecAvg * 0.3 + fpsRatio * 0.2) * 10);
-  }
-
-  const overall = clampScore10(pingScore * 0.25 + contentScore * 0.4 + qualityScore * 0.35);
-  return {
-    overall: round1(overall),
-    ping: round1(pingScore),
-    content: round1(contentScore),
-    quality: round1(qualityScore),
-  };
+function depthBucketIndex(days: number): number {
+  if (days < 1) return 0;
+  if (days < 3) return 1;
+  if (days < 7) return 2;
+  if (days < 8) return 3;
+  return 4;
 }
 
 function formatEpoch(epoch: number | null | undefined): string {
@@ -217,15 +111,14 @@ function accountToneClass(account: XtreamAccountInfo | null): string {
   return isUnusableAccount(account.state) ? "text-red-400" : "text-amber-400";
 }
 
-export const PlaylistReportPanel = memo(function PlaylistReportPanel({
-  placement = "left",
-  widthPx = 330,
-  onResizeStart,
-  onClose,
-}: PlaylistReportPanelProps) {
+export const PlaylistReportPanel = memo(function PlaylistReportPanel(
+  props: PlaylistReportPanelProps,
+) {
+  const placement = props.placement ?? "left";
+  const widthPx = props.widthPx ?? 330;
+  const { onResizeStart, onClose } = props;
   const playlist = useAppStore((s) => s.playlist);
   const resultChunks = useAppStore((s) => s.resultChunks);
-  const results = useMemo(() => flattenResultChunks(resultChunks), [resultChunks]);
   const progress = useAppStore((s) => s.progress);
   const epgLoadSummary = useAppStore((s) => s.epgLoadSummary);
   const archiveProbes = useAppStore((s) => s.archiveProbes);
@@ -238,45 +131,61 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
     (playIntentActive || castActive) && isSingleConnectionPlaylist(playlist);
   const summary = useAppStore((s) => s.summary);
   const scanState = useAppStore((s) => s.scanState);
+  const scanning = isScanActive(scanState);
+
+  // Throttle live scan recomputes (~500ms) while scanning; update immediately once idle/complete.
+  const [throttledChunks, setThrottledChunks] = useState(resultChunks);
+  const lastReportUpdateRef = useRef(0);
+  const latestChunksRef = useRef(resultChunks);
+  useEffect(() => {
+    latestChunksRef.current = resultChunks;
+    if (!scanning) {
+      lastReportUpdateRef.current = Date.now();
+      setThrottledChunks(resultChunks);
+      return;
+    }
+    const elapsed = Date.now() - lastReportUpdateRef.current;
+    if (elapsed >= REPORT_SCAN_THROTTLE_MS) {
+      lastReportUpdateRef.current = Date.now();
+      setThrottledChunks(resultChunks);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      lastReportUpdateRef.current = Date.now();
+      setThrottledChunks(latestChunksRef.current);
+    }, REPORT_SCAN_THROTTLE_MS - elapsed);
+    return () => window.clearTimeout(timer);
+  }, [resultChunks, scanning]);
+
+  const effectiveChunks = scanning ? throttledChunks : resultChunks;
+
   // Every hook below must run unconditionally: the "no playlist" early return
   // lives after them, because bailing out first would change the hook count
   // between renders as soon as a playlist loads.
   const channels = playlist?.channels;
+  const needsLiveScore = summary?.playlist_score == null;
 
-  const latencyStats = useMemo(() => {
-    const aliveLatencies = results
-      .filter(isAliveResult)
-      .map((result) => result.latency_ms)
-      .filter((value): value is number => typeof value === "number");
-    if (aliveLatencies.length === 0) {
-      return { average: null as number | null, p50: null as number | null };
-    }
-    const average = aliveLatencies.reduce((sum, value) => sum + value, 0) / aliveLatencies.length;
-    return { average, p50: median(aliveLatencies) };
-  }, [results]);
+  const reportMetrics = useMemo(
+    () =>
+      computePlaylistReportMetrics(effectiveChunks, playlist?.total_channels ?? 0, needsLiveScore),
+    [effectiveChunks, playlist?.total_channels, needsLiveScore],
+  );
+  const { latencyStats, quality, liveScore: computedScore } = reportMetrics;
 
   const languageSummary = useMemo(
-    () =>
-      summarizeLanguageDistribution(
-        (channels ?? []).map((channel) => ({ language: channel.language })),
-        5,
-      ),
+    () => summarizeLanguageDistribution(channels ?? [], 5),
     [channels],
   );
 
-  const epgSummary = useMemo(
-    () => summarizeEpgCoverage((channels ?? []).map((channel) => ({ tvg_id: channel.tvg_id }))),
-    [channels],
-  );
+  const epgSummary = useMemo(() => summarizeEpgCoverage(channels ?? []), [channels]);
 
   const catchupScore = useMemo(
-    () => computeCatchupScore(results, archiveProbes),
-    [results, archiveProbes],
+    () => computeCatchupScore(effectiveChunks, archiveProbes),
+    [effectiveChunks, archiveProbes],
   );
 
   const catchupStats = useMemo(() => {
-    const channels = results.filter(hasArchive);
-    if (channels.length === 0) return null;
+    let advertised = 0;
     let verified = 0;
     let shallower = 0;
     let fake = 0;
@@ -288,40 +197,57 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
       timeout: 0,
       unreachable: 0,
     };
-    const depths: number[] = [];
+    const bucketCounts = [0, 0, 0, 0, 0];
     const latencies: number[] = [];
-    for (const channel of channels) {
-      const entry = archiveProbes[channel.index];
-      const verdict = archiveVerdict(channel, entry);
-      if (verdict !== "advertised" && entry?.checkedAt != null) {
-        verifiedAt = Math.max(verifiedAt ?? 0, entry.checkedAt);
-      }
-      if (verdict === "verified") {
-        verified += 1;
-        depths.push(Math.min(channel.catchup_days ?? measuredDepthDays(entry) ?? 1, 14));
-      } else if (verdict === "shallower") {
-        shallower += 1;
-        const measured = measuredDepthDays(entry);
-        if (measured != null) depths.push(Math.min(measured, 14));
-      } else if (verdict === "fake") {
-        fake += 1;
-        const failure = archiveFailure(entry);
-        if (failure) failures[failure.kind] += 1;
-      }
-      for (const outcome of entry?.outcomes ?? []) {
-        if (outcome.ok && outcome.latencyMs != null) latencies.push(outcome.latencyMs);
+
+    for (let c = 0; c < effectiveChunks.length; c += 1) {
+      const chunk = effectiveChunks[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const channel = chunk[i];
+        if (!hasArchive(channel)) continue;
+        advertised += 1;
+        const entry = archiveProbes[channel.index];
+        const verdict = archiveVerdict(channel, entry);
+        if (verdict !== "advertised" && entry?.checkedAt != null) {
+          verifiedAt = Math.max(verifiedAt ?? 0, entry.checkedAt);
+        }
+        if (verdict === "verified") {
+          verified += 1;
+          const depth = Math.min(channel.catchup_days ?? measuredDepthDays(entry) ?? 1, 14);
+          bucketCounts[depthBucketIndex(depth)] += 1;
+        } else if (verdict === "shallower") {
+          shallower += 1;
+          const measured = measuredDepthDays(entry);
+          if (measured != null) {
+            bucketCounts[depthBucketIndex(Math.min(measured, 14))] += 1;
+          }
+        } else if (verdict === "fake") {
+          fake += 1;
+          const failure = archiveFailure(entry);
+          if (failure) failures[failure.kind] += 1;
+        }
+        const outcomes = entry?.outcomes;
+        if (outcomes) {
+          for (let j = 0; j < outcomes.length; j += 1) {
+            const outcome = outcomes[j];
+            if (outcome.ok && outcome.latencyMs != null) latencies.push(outcome.latencyMs);
+          }
+        }
       }
     }
-    const buckets = DEPTH_BUCKETS.map(([id, inBucket]) => ({
+
+    if (advertised === 0) return null;
+
+    const buckets = DEPTH_BUCKET_IDS.map((id, index) => ({
       id,
-      count: depths.filter(inBucket).length,
+      count: bucketCounts[index],
     }));
     const fakeReasons = (Object.keys(failures) as Array<ArchiveFailure["kind"]>)
       .map((kind) => ({ kind, count: failures[kind] }))
       .filter((reason) => reason.count > 0);
-    const medianLatency = median(latencies);
+    const medianLatency = quickselectMedianInPlace(latencies);
     return {
-      advertised: channels.length,
+      advertised,
       verified,
       shallower,
       fake,
@@ -331,15 +257,16 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
       buckets,
       medianLatency,
     };
-  }, [results, archiveProbes]);
+  }, [effectiveChunks, archiveProbes]);
 
   const [catchupExportBusy, setCatchupExportBusy] = useState(false);
   const exportCatchupPlaylist = async (variant: "real" | "stripped") => {
     if (!playlist || catchupExportBusy) return;
+    const flatResults = flattenResultChunks(resultChunks);
     const exported =
       variant === "real"
-        ? realCatchupResults(results, archiveProbes)
-        : stripFakeCatchupResults(results, archiveProbes);
+        ? realCatchupResults(flatResults, archiveProbes)
+        : stripFakeCatchupResults(flatResults, archiveProbes);
     if (exported.length === 0) return;
     const stem = playlist.file_name.replace(/\.[^.]+$/, "") || "playlist";
     const path = await save({
@@ -353,9 +280,8 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
       logger.info(`[Export] Wrote ${exported.length} channels (${variant} catch-up) to ${path}`);
     } catch (error) {
       logger.warn(`[Export] Catch-up export failed: ${String(error)}`);
-    } finally {
-      setCatchupExportBusy(false);
     }
+    setCatchupExportBusy(false);
   };
 
   const protocolSummary = useMemo(() => {
@@ -374,30 +300,6 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
     return { http, https, total, httpsPct };
   }, [channels]);
 
-  const quality = useMemo(() => {
-    const alive = results.filter(isAliveResult);
-    const buckets: QualityBuckets = { uhd4k: 0, hd1080: 0, hd720: 0, sd: 0 };
-    const codecs = new Map<string, number>();
-
-    for (const result of alive) {
-      buckets[qualityBucket(result)] += 1;
-      // "" groups channels without a codec; labelled at render.
-      const codec = result.codec?.trim() ?? "";
-      codecs.set(codec, (codecs.get(codec) ?? 0) + 1);
-    }
-
-    return {
-      aliveCount: alive.length,
-      buckets,
-      codecEntries: Array.from(codecs.entries()).sort((a, b) => b[1] - a[1]),
-    };
-  }, [results]);
-
-  const computedScore = useMemo(
-    () => computeLiveScore(results, playlist?.total_channels ?? 0),
-    [results, playlist?.total_channels],
-  );
-
   if (!playlist) {
     return null;
   }
@@ -405,9 +307,9 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
   const statusSnapshot = summary ?? progress;
   const showHealthScore = hasScanStarted(scanState);
   const showContentCounts = shouldShowContentCounts(playlist.movie_count, playlist.series_count);
-  const showLanguageDistribution = shouldShowLanguageDistribution(
-    playlist.channels.map((channel) => ({ language: channel.language })),
-  );
+  const totalForLanguage = languageSummary.totalDetected + languageSummary.unknownCount;
+  const showLanguageDistribution =
+    totalForLanguage > 0 && languageSummary.totalDetected / totalForLanguage > 0.5;
   const baseScore = summary?.playlist_score ?? computedScore;
   const displayScore = baseScore ? withCatchupScore(baseScore, catchupScore) : null;
   const ringScore = displayScore?.overall ?? 0;
@@ -428,7 +330,7 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
           ? "border-s report-panel-enter-right"
           : "border-e report-panel-enter-left"
       } border-border-app bg-panel/70 backdrop-blur-sm overflow-auto select-none`}
-      style={{ width: `${widthPx}px` }}
+      style={{ width: `var(--report-sidebar-width, ${widthPx}px)` }}
     >
       {onResizeStart && (
         <div
@@ -440,7 +342,7 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
           }`}
         />
       )}
-      <div className="sticky top-0 z-10 px-4 py-3 border-b border-border-app bg-panel/85 backdrop-blur-sm">
+      <div className="sticky top-0 z-10 px-4 py-3 border-b border-border-app bg-panel/95">
         <div className="flex items-start justify-between gap-2">
           <div>
             <p className="text-[11px] uppercase tracking-[0.08em] text-text-tertiary">

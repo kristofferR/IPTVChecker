@@ -10,7 +10,9 @@ interface FilterBarProps {
   variant?: "content" | "chrome";
 }
 
-export function FilterBar({ onApply, variant = "content" }: FilterBarProps) {
+export function FilterBar(props: FilterBarProps) {
+  const { onApply } = props;
+  const variant = props.variant ?? "content";
   const channelSearch = useAppStore((s) => s.channelSearch);
   const setChannelSearch = useAppStore((s) => s.setChannelSearch);
   const scanState = useAppStore((s) => s.scanState);
