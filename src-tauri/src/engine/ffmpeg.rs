@@ -2442,18 +2442,20 @@ async fn run_combined_diagnostics_using_binary(
     // bogus partial stats and signal callers to fall back to standalone
     // `profile_bitrate`.
     let has_artifact_output = screenshot_path.is_some() || sample_clip_path.is_some();
+    // ffmpeg keeps reading input until the longest output finishes, so a
+    // combined run with a longer sample clip must complete that full window
+    // before we divide total bytes read by `read_secs`.
+    let read_secs = sample_secs.max(sample_clip_secs.map_or(0, u64::from));
     let profiling_completed = !profile_bitrate
         || profiling_completed_in_combined(
             &stderr,
-            sample_secs,
+            read_secs,
             timed_out,
             exit_code,
             has_artifact_output,
         );
     let bitrate_aborted_early = profile_bitrate && !profiling_completed;
     let profiled_bitrate_kbps = if profile_bitrate && profiling_completed {
-        // ffmpeg keeps reading input until the longest output finishes.
-        let read_secs = sample_secs.max(sample_clip_secs.map_or(0, u64::from));
         let kbps = parse_bytes_read(&stderr, read_secs);
         if kbps.is_none() && !timed_out {
             let summary = cached_stderr_summary
@@ -3646,6 +3648,24 @@ frame=  250 fps= 25 q=-0.0 size=N/A time=00:00:10.00 bitrate=N/A speed=1.0x
             10,
             false,
             Some(0),
+            true,
+        ));
+
+        // 3s bitrate profile combined with a 10s sample clip (read_secs = 10)
+        // that aborts non-zero at 4s must NOT divide 4s of bytes by 10s.
+        let aborted_clip_stderr = "\
+frame=  100 fps= 25 q=-0.0 size=N/A time=00:00:04.00 bitrate=N/A speed=1.0x
+[AVIOContext] Statistics: 2000000 bytes read, 0 seeks
+";
+        let sample_secs = 3u64;
+        let sample_clip_secs: Option<u16> = Some(10);
+        let read_secs = sample_secs.max(sample_clip_secs.map_or(0, u64::from));
+        assert_eq!(read_secs, 10);
+        assert!(!super::profiling_completed_in_combined(
+            aborted_clip_stderr,
+            read_secs,
+            false,
+            Some(1),
             true,
         ));
     }

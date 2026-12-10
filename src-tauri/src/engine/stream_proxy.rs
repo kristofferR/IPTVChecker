@@ -1,5 +1,6 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderValue, LOCATION, RANGE, SET_COOKIE, USER_AGENT};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
@@ -129,29 +130,20 @@ struct StreamingProxyAliveGuard {
 
 impl Drop for StreamingProxyAliveGuard {
     fn drop(&mut self) {
-        // Only clear liveness when this listener still owns the published port,
+        // Only clear the published port when this listener still owns it,
         // so a restarted listener's port can never be clobbered on old task drop.
-        if self
-            .state
-            .streaming_proxy_port
-            .compare_exchange(self.port, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.state
-                .streaming_proxy_alive
-                .store(false, Ordering::Release);
-        }
+        let _ = self.state.streaming_proxy_port.compare_exchange(
+            self.port,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
 fn streaming_proxy_port_if_alive(state: &AppState) -> Option<u16> {
-    if state.streaming_proxy_alive.load(Ordering::Acquire) {
-        let port = state.streaming_proxy_port.load(Ordering::Acquire);
-        if port > 0 {
-            return Some(port);
-        }
-    }
-    None
+    let port = state.streaming_proxy_port.load(Ordering::Acquire);
+    (port > 0).then_some(port)
 }
 
 pub async fn ensure_streaming_proxy_port(host: &dyn EngineHost) -> u16 {
@@ -503,183 +495,27 @@ async fn classify_initial_upstream_url(url: &str, trusted: bool) -> Result<bool,
     }
 }
 
-#[derive(Debug, Clone)]
-struct ScopedCookie {
-    name: String,
-    value: String,
-    domain: String,
-    host_only: bool,
-    path: String,
-    secure: bool,
-}
-
-/// Ephemeral cookie store strictly scoped to one downstream request and its
-/// redirect chain, preventing cross-request / cross-account cookie leaks while
-/// preserving redirect session tokens.
-#[derive(Default)]
-struct RequestCookies {
-    cookies: Vec<ScopedCookie>,
-}
-
-impl RequestCookies {
-    fn domain_matches(request_host: &str, cookie_domain: &str, host_only: bool) -> bool {
-        if host_only {
-            return request_host.eq_ignore_ascii_case(cookie_domain);
-        }
-        if request_host.eq_ignore_ascii_case(cookie_domain) {
-            return true;
-        }
-        // Only suffix-match DNS names, never IP literals.
-        if request_host.parse::<std::net::IpAddr>().is_ok() {
-            return false;
-        }
-        let req_len = request_host.len();
-        let dom_len = cookie_domain.len();
-        req_len > dom_len
-            && request_host.as_bytes()[req_len - dom_len - 1] == b'.'
-            && request_host[req_len - dom_len..].eq_ignore_ascii_case(cookie_domain)
-    }
-
-    fn path_matches(request_path: &str, cookie_path: &str) -> bool {
-        if request_path == cookie_path {
-            return true;
-        }
-        if !request_path.starts_with(cookie_path) {
-            return false;
-        }
-        cookie_path.ends_with('/')
-            || request_path
-                .as_bytes()
-                .get(cookie_path.len())
-                .is_some_and(|&b| b == b'/')
-    }
-
-    fn default_path(url: &Url) -> String {
-        let path = url.path();
-        if !path.starts_with('/') {
-            return "/".to_string();
-        }
-        match path.rfind('/') {
-            Some(0) | None => "/".to_string(),
-            Some(idx) => path[..idx].to_string(),
-        }
-    }
-
-    fn ingest_response(&mut self, url: &Url, headers: &reqwest::header::HeaderMap) {
-        let Some(origin_host) = url.host_str() else {
-            return;
-        };
-        for raw in headers.get_all(SET_COOKIE) {
-            let Ok(header_str) = raw.to_str() else {
-                continue;
-            };
-            let mut parts = header_str.split(';');
-            let Some(name_value) = parts.next() else {
-                continue;
-            };
-            let Some((raw_name, raw_value)) = name_value.split_once('=') else {
-                continue;
-            };
-            let name = raw_name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            let value = raw_value.trim();
-
-            let mut domain = origin_host.to_ascii_lowercase();
-            let mut host_only = true;
-            let mut path = Self::default_path(url);
-            let mut secure = false;
-            let mut expired = false;
-            let mut invalid_domain = false;
-
-            for attr in parts {
-                let attr = attr.trim();
-                if attr.is_empty() {
-                    continue;
-                }
-                if let Some((k, v)) = attr.split_once('=') {
-                    let k = k.trim();
-                    let v = v.trim();
-                    if k.eq_ignore_ascii_case("domain") {
-                        let candidate = v.trim_start_matches('.').to_ascii_lowercase();
-                        if candidate.is_empty()
-                            || !Self::domain_matches(origin_host, &candidate, false)
-                        {
-                            invalid_domain = true;
-                            break;
-                        }
-                        domain = candidate;
-                        host_only = false;
-                    } else if k.eq_ignore_ascii_case("path") {
-                        if v.starts_with('/') {
-                            path = v.to_string();
-                        }
-                    } else if k.eq_ignore_ascii_case("max-age")
-                        && let Ok(secs) = v.parse::<i64>()
-                        && secs <= 0
-                    {
-                        expired = true;
-                    }
-                } else if attr.eq_ignore_ascii_case("secure") {
-                    secure = true;
-                }
-            }
-
-            if invalid_domain {
-                continue;
-            }
-
-            self.cookies.retain(|c| {
-                !(c.name == name
-                    && c.domain == domain
-                    && c.host_only == host_only
-                    && c.path == path)
-            });
-            if !expired {
-                self.cookies.push(ScopedCookie {
-                    name: name.to_string(),
-                    value: value.to_string(),
-                    domain,
-                    host_only,
-                    path,
-                    secure,
-                });
-            }
-        }
-    }
-
-    fn header_value_for(&self, url: &Url) -> Option<HeaderValue> {
-        if self.cookies.is_empty() {
-            return None;
-        }
-        let host = url.host_str()?;
-        let path = url.path();
-        let is_https = url.scheme() == "https";
-        let mut header = String::new();
-        for cookie in &self.cookies {
-            if cookie.secure && !is_https {
-                continue;
-            }
-            if !Self::domain_matches(host, &cookie.domain, cookie.host_only) {
-                continue;
-            }
-            if !Self::path_matches(path, &cookie.path) {
-                continue;
-            }
-            if !header.is_empty() {
-                header.push_str("; ");
-            }
-            header.push_str(&cookie.name);
-            header.push('=');
-            header.push_str(&cookie.value);
-        }
-        if header.is_empty() {
-            None
-        } else {
-            HeaderValue::from_str(&header).ok()
-        }
-    }
+/// Returns `true` when any standard proxy environment variable is configured.
+///
+/// When a system proxy is in use, `PublicOnlyDnsResolver` cannot be attached to
+/// the HTTP client (it would reject a private-IP proxy or check the proxy host
+/// instead of the destination). Callers then keep proxy routing enabled and
+/// validate every hop's destination explicitly with [`check_upstream_url`].
+pub(crate) fn has_env_proxy_config() -> bool {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|key| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 async fn is_safe_upstream_url(url: &str, allow_private: bool) -> bool {
@@ -736,15 +572,20 @@ where
     fetch_with_hop_validation_inner(url, allow_private, false, false, build_request).await
 }
 
-/// Variant for callers using a `reqwest::Client` equipped with
-/// [`PublicOnlyDnsResolver`] when `!allow_private`: scheme and IP literals are
-/// checked synchronously per hop while DNS is resolved and SSRF-validated once
-/// at connect time (closing DNS rebinding without duplicate DNS lookups).
+/// Variant for callers that know whether their `reqwest::Client` enforces
+/// direct public-only connect-time DNS validation (`dns_guarded_client = true`,
+/// i.e. `.no_proxy()` + [`PublicOnlyDnsResolver`]). When `dns_guarded_client` is
+/// `true`, scheme and IP literals are checked synchronously per hop while DNS is
+/// resolved and SSRF-validated once at connect time. When `false` (such as when
+/// a system HTTP/HTTPS proxy is configured), every hop's destination is
+/// explicitly validated via [`check_upstream_url`].
 /// When `carry_redirect_cookies` is `true`, cookies set on 3xx responses are
-/// forwarded only within this single request's redirect chain.
+/// forwarded only within this single request's redirect chain via a request-local
+/// [`reqwest::cookie::Jar`].
 async fn fetch_with_hop_validation_guarded<F>(
     url: &str,
     allow_private: bool,
+    dns_guarded_client: bool,
     carry_redirect_cookies: bool,
     build_request: F,
 ) -> Result<reqwest::Response, SafeFetchError>
@@ -754,7 +595,7 @@ where
     fetch_with_hop_validation_inner(
         url,
         allow_private,
-        !allow_private,
+        dns_guarded_client && !allow_private,
         carry_redirect_cookies,
         build_request,
     )
@@ -772,7 +613,7 @@ where
     F: Fn(&str) -> reqwest::RequestBuilder,
 {
     let mut current = url.to_string();
-    let mut cookies = RequestCookies::default();
+    let cookie_jar = carry_redirect_cookies.then(Jar::default);
     for _ in 0..=MAX_REDIRECT_HOPS {
         let parsed = if dns_guarded_client {
             validate_url_scheme_and_literal(&current, allow_private)?
@@ -781,21 +622,18 @@ where
             Url::parse(&current).map_err(|_| SafeFetchError::Blocked)?
         };
         let mut req = build_request(&current);
-        if carry_redirect_cookies && let Some(cookie_hdr) = cookies.header_value_for(&parsed) {
+        if let Some(jar) = &cookie_jar
+            && let Some(cookie_hdr) = jar.cookies(&parsed)
+        {
             req = req.header(COOKIE, cookie_hdr);
         }
-        let response = req.send().await.map_err(|err| {
-            if dns_guarded_client {
-                classify_reqwest_dns_error(err)
-            } else {
-                SafeFetchError::Request(err)
-            }
-        })?;
+        let response = req.send().await.map_err(classify_reqwest_dns_error)?;
         if !response.status().is_redirection() {
             return Ok(response);
         }
-        if carry_redirect_cookies {
-            cookies.ingest_response(response.url(), response.headers());
+        if let Some(jar) = &cookie_jar {
+            let mut set_cookies = response.headers().get_all(SET_COOKIE).iter();
+            jar.set_cookies(&mut set_cookies, response.url());
         }
         let Some(next) = response
             .headers()
@@ -870,10 +708,12 @@ pub async fn handle_proxy_request(
         false
     };
 
+    let use_system_proxy = has_env_proxy_config();
     let client = match get_or_create_proxy_client(
         state.inner(),
         accept_invalid_certs,
         allow_private,
+        use_system_proxy,
     )
     .await
     {
@@ -889,8 +729,13 @@ pub async fn handle_proxy_request(
 
     let user_agent_header = HeaderValue::from_str(&user_agent)
         .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
-    let upstream_response =
-        match fetch_with_hop_validation_guarded(&original_url, allow_private, false, |target| {
+    let dns_guarded_client = !allow_private && !use_system_proxy;
+    let upstream_response = match fetch_with_hop_validation_guarded(
+        &original_url,
+        allow_private,
+        dns_guarded_client,
+        false,
+        |target| {
             let mut req_builder = client
                 .get(target)
                 .header(USER_AGENT, user_agent_header.clone())
@@ -901,40 +746,41 @@ pub async fn handle_proxy_request(
                 req_builder = req_builder.header(RANGE, range.clone());
             }
             req_builder
-        })
-        .await
-        {
-            Ok(resp) => resp,
-            Err(SafeFetchError::Blocked) => {
-                log::warn!("Stream proxy: blocked request to private/local target");
-                return error_response(403, "Target URL not allowed");
+        },
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(SafeFetchError::Blocked) => {
+            log::warn!("Stream proxy: blocked request to private/local target");
+            return error_response(403, "Target URL not allowed");
+        }
+        Err(SafeFetchError::TooManyRedirects) => {
+            log::warn!(
+                "Stream proxy: too many redirects for {}",
+                redact_url(&original_url)
+            );
+            return error_response(502, "Too many upstream redirects");
+        }
+        Err(SafeFetchError::Unresolved) => {
+            log::warn!(
+                "Stream proxy: upstream host did not resolve for {}",
+                redact_url(&original_url)
+            );
+            return error_response(502, "Upstream host not found");
+        }
+        Err(SafeFetchError::Request(err)) => {
+            log::warn!(
+                "Stream proxy: upstream request failed for {} ({})",
+                redact_url(&original_url),
+                reqwest_error_kind(&err)
+            );
+            if err.is_timeout() {
+                return error_response(504, "Upstream request timed out");
             }
-            Err(SafeFetchError::TooManyRedirects) => {
-                log::warn!(
-                    "Stream proxy: too many redirects for {}",
-                    redact_url(&original_url)
-                );
-                return error_response(502, "Too many upstream redirects");
-            }
-            Err(SafeFetchError::Unresolved) => {
-                log::warn!(
-                    "Stream proxy: upstream host did not resolve for {}",
-                    redact_url(&original_url)
-                );
-                return error_response(502, "Upstream host not found");
-            }
-            Err(SafeFetchError::Request(err)) => {
-                log::warn!(
-                    "Stream proxy: upstream request failed for {} ({})",
-                    redact_url(&original_url),
-                    reqwest_error_kind(&err)
-                );
-                if err.is_timeout() {
-                    return error_response(504, "Upstream request timed out");
-                }
-                return error_response(502, "Upstream request failed");
-            }
-        };
+            return error_response(502, "Upstream request failed");
+        }
+    };
 
     let status = upstream_response.status().as_u16();
     let response_headers = upstream_response.headers().clone();
@@ -1055,6 +901,7 @@ fn error_response(status: u16, message: &str) -> tauri::http::Response<Vec<u8>> 
 fn build_proxy_client(
     accept_invalid_certs: bool,
     allow_private: bool,
+    use_system_proxy: bool,
     with_cookie_store: bool,
     connect_timeout: std::time::Duration,
     read_timeout: std::time::Duration,
@@ -1069,8 +916,14 @@ fn build_proxy_client(
         .pool_max_idle_per_host(0)
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout);
-    if !allow_private {
-        builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
+    if !use_system_proxy {
+        // Direct mode: force no proxy so PublicOnlyDnsResolver cannot be
+        // bypassed by OS/env proxy settings and always validates the exact
+        // destination IP hyper dials.
+        builder = builder.no_proxy();
+        if !allow_private {
+            builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
+        }
     }
     builder.build().map_err(SafeFetchError::Request)
 }
@@ -1079,8 +932,9 @@ async fn get_or_create_proxy_client(
     state: &AppState,
     accept_invalid_certs: bool,
     allow_private: bool,
+    use_system_proxy: bool,
 ) -> Result<reqwest::Client, SafeFetchError> {
-    let key = (accept_invalid_certs, allow_private);
+    let key = (accept_invalid_certs, allow_private, use_system_proxy);
     let mut guard = state.proxy_client.lock().await;
     if let Some(client) = guard.get(&key) {
         return Ok(client.clone());
@@ -1089,6 +943,7 @@ async fn get_or_create_proxy_client(
     let client = build_proxy_client(
         accept_invalid_certs,
         allow_private,
+        use_system_proxy,
         true,
         PROXY_CONNECT_TIMEOUT,
         PROXY_BUFFERED_READ_TIMEOUT,
@@ -1105,8 +960,9 @@ fn get_or_create_streaming_client(
     state: &AppState,
     accept_invalid_certs: bool,
     allow_private: bool,
+    use_system_proxy: bool,
 ) -> Result<reqwest::Client, SafeFetchError> {
-    let key = (accept_invalid_certs, allow_private);
+    let key = (accept_invalid_certs, allow_private, use_system_proxy);
     if let Ok(guard) = state.streaming_client.read()
         && let Some(client) = guard.get(&key)
     {
@@ -1116,6 +972,7 @@ fn get_or_create_streaming_client(
     let client = build_proxy_client(
         accept_invalid_certs,
         allow_private,
+        use_system_proxy,
         false,
         PROXY_CONNECT_TIMEOUT,
         PROXY_STARTUP_READ_TIMEOUT,
@@ -1871,9 +1728,6 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
     state_for_guard
         .streaming_proxy_port
         .store(port, Ordering::Release);
-    state_for_guard
-        .streaming_proxy_alive
-        .store(true, Ordering::Release);
     let alive_guard = StreamingProxyAliveGuard {
         state: state_for_guard,
         port,
@@ -2044,19 +1898,28 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
 
                 // Non-reconnecting requests (such as ffprobe/ffmpeg probes)
                 // reuse a cached cookie-less streaming client (with connect-time
-                // PublicOnlyDnsResolver when !allow_private) and carry redirect
-                // cookies locally per request. Reconnecting playback sessions
-                // build an isolated per-session client with its own cookie jar.
+                // PublicOnlyDnsResolver when direct & !allow_private) and carry
+                // redirect cookies locally per request. Reconnecting playback
+                // sessions build an isolated per-session client with its own
+                // cookie jar.
+                let use_system_proxy = has_env_proxy_config();
+                let dns_guarded_client = !allow_private && !use_system_proxy;
                 let client_result = if reconnect {
                     build_proxy_client(
                         accept_invalid_certs,
                         allow_private,
+                        use_system_proxy,
                         true,
                         PROXY_CONNECT_TIMEOUT,
                         PROXY_STARTUP_READ_TIMEOUT,
                     )
                 } else {
-                    get_or_create_streaming_client(state, accept_invalid_certs, allow_private)
+                    get_or_create_streaming_client(
+                        state,
+                        accept_invalid_certs,
+                        allow_private,
+                        use_system_proxy,
+                    )
                 };
                 let client = match client_result {
                     Ok(client) => client,
@@ -2076,6 +1939,7 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                 let response = match fetch_with_hop_validation_guarded(
                     &url,
                     allow_private,
+                    dns_guarded_client,
                     carry_redirect_cookies,
                     |target| client.get(target).header(USER_AGENT, user_agent.clone()),
                 )
@@ -2243,6 +2107,7 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                         match fetch_with_hop_validation_guarded(
                             &url,
                             allow_private,
+                            dns_guarded_client,
                             false,
                             |target| client.get(target).header(USER_AGENT, user_agent.clone()),
                         )
@@ -2900,8 +2765,15 @@ segment.ts
             },
         ];
         let (url, server_handle) = spawn_chunked_upstream(chunks, Duration::ZERO).await;
-        let client = build_proxy_client(false, true, true, Duration::from_secs(1), read_timeout)
-            .expect("client should build");
+        let client = build_proxy_client(
+            false,
+            true,
+            false,
+            true,
+            Duration::from_secs(1),
+            read_timeout,
+        )
+        .expect("client should build");
         let response = client
             .get(&url)
             .send()
@@ -2938,6 +2810,7 @@ segment.ts
         let client = build_proxy_client(
             false,
             true,
+            false,
             true,
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -2978,8 +2851,15 @@ segment.ts
             delay_after: Duration::ZERO,
         }];
         let (url, server_handle) = spawn_chunked_upstream(chunks, Duration::from_millis(250)).await;
-        let client = build_proxy_client(false, true, true, Duration::from_secs(1), read_timeout)
-            .expect("client should build");
+        let client = build_proxy_client(
+            false,
+            true,
+            false,
+            true,
+            Duration::from_secs(1),
+            read_timeout,
+        )
+        .expect("client should build");
         let response = client
             .get(&url)
             .send()
@@ -3016,6 +2896,7 @@ segment.ts
         let client = build_proxy_client(
             false,
             true,
+            false,
             true,
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -3352,19 +3233,20 @@ segment.ts
 
         let port1 = ensure_streaming_proxy_port(&host).await;
         assert_ne!(port1, 0);
-        assert!(
+        assert_eq!(
             host.app_state()
-                .streaming_proxy_alive
-                .load(Ordering::Acquire)
+                .streaming_proxy_port
+                .load(Ordering::Acquire),
+            port1
         );
 
         let port2 = ensure_streaming_proxy_port(&host).await;
         assert_eq!(port1, port2);
 
-        // Clearing liveness triggers a fresh bind.
+        // Clearing the single liveness atomic (port = 0) triggers a fresh bind.
         host.app_state()
-            .streaming_proxy_alive
-            .store(false, Ordering::Release);
+            .streaming_proxy_port
+            .store(0, Ordering::Release);
         let port3 = ensure_streaming_proxy_port(&host).await;
         assert_ne!(port3, 0);
         assert_ne!(port3, port1);
@@ -3393,9 +3275,10 @@ segment.ts
         let url = format!("http://{addr}/start");
         // Simulate an already-validated initial URL with allow_private = false;
         // hop 1 redirects to loopback and MUST still be blocked.
-        let err = fetch_with_hop_validation_guarded(&url, false, true, |target| client.get(target))
-            .await
-            .expect_err("redirect to private IP must be blocked on hop >= 1");
+        let err =
+            fetch_with_hop_validation_guarded(&url, false, true, true, |target| client.get(target))
+                .await
+                .expect_err("redirect to private IP must be blocked on hop >= 1");
         assert!(matches!(err, SafeFetchError::Blocked));
     }
 
@@ -3429,7 +3312,7 @@ segment.ts
                     if path == "/acct-a" {
                         let _ = socket
                             .write_all(
-                                b"HTTP/1.1 302 Found\r\nLocation: /acct-a-target\r\nSet-Cookie: sid=acctA; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                b"HTTP/1.1 302 Found\r\nLocation: /acct-a-target\r\nSet-Cookie: sid=acctA; Path=/\r\nSet-Cookie: stale=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             )
                             .await;
                     } else {
@@ -3444,13 +3327,16 @@ segment.ts
         });
 
         let state = AppState::new();
-        let client = get_or_create_streaming_client(&state, false, true)
+        let client = get_or_create_streaming_client(&state, false, true, false)
             .expect("streaming client should build");
 
-        // Request 1 (Account A): 302 sets `sid=acctA` -> redirect target MUST receive it.
+        // Request 1 (Account A): 302 sets `sid=acctA` and an already-expired
+        // `stale=1` (`Expires=Thu, 01 Jan 1970 00:00:00 GMT`). Redirect target
+        // MUST receive only `sid=acctA`.
         let r1 = fetch_with_hop_validation_guarded(
             &format!("http://{addr}/acct-a"),
             true,
+            false,
             true,
             |target| client.get(target),
         )
@@ -3462,6 +3348,7 @@ segment.ts
         let r2 = fetch_with_hop_validation_guarded(
             &format!("http://{addr}/acct-b"),
             true,
+            false,
             true,
             |target| client.get(target),
         )
@@ -3487,13 +3374,15 @@ segment.ts
             false,
             false,
             false,
+            false,
             Duration::from_secs(1),
             Duration::from_secs(1),
         )
-        .expect("guarded client should build");
+        .expect("guarded direct client should build");
         let err = fetch_with_hop_validation_guarded(
             "http://localhost:9/live.ts",
             false,
+            true,
             true,
             |target| client.get(target),
         )
@@ -3513,11 +3402,91 @@ segment.ts
         assert!(resolve_err.to_string().contains(BLOCKED_DNS_ERROR_MARKER));
     }
 
+    #[tokio::test]
+    async fn proxy_configured_client_reaches_private_proxy_while_blocking_private_destinations() {
+        // Local mock HTTP proxy listening on loopback (127.0.0.1).
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if target.ends_with("/redirect-private") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let proxy_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("proxy client should build");
+
+        // 1. Public destination reaches the private-IP HTTP proxy without
+        //    PublicOnlyDnsResolver rejecting the proxy address.
+        let ok = fetch_with_hop_validation_guarded(
+            "http://8.8.8.8/live.ts",
+            false,
+            false,
+            false,
+            |target| proxy_client.get(target),
+        )
+        .await
+        .expect("public destination through local proxy should succeed");
+        assert_eq!(ok.status().as_u16(), 200);
+
+        // 2. Private destination is still blocked before touching the proxy.
+        let blocked = fetch_with_hop_validation_guarded(
+            "http://127.0.0.1:9/secret",
+            false,
+            false,
+            false,
+            |target| proxy_client.get(target),
+        )
+        .await
+        .expect_err("private destination must be blocked even with proxy configured");
+        assert!(matches!(blocked, SafeFetchError::Blocked));
+
+        // 3. Public destination redirecting to a private hop is still blocked.
+        let blocked_hop = fetch_with_hop_validation_guarded(
+            "http://8.8.8.8/redirect-private",
+            false,
+            false,
+            false,
+            |target| proxy_client.get(target),
+        )
+        .await
+        .expect_err("redirect to private host via proxy must be blocked");
+        assert!(matches!(blocked_hop, SafeFetchError::Blocked));
+
+        proxy_server.abort();
+    }
+
     #[test]
     fn old_alive_guard_drop_does_not_clobber_replacement_port() {
         let state = AppState::new();
         state.streaming_proxy_port.store(41001, Ordering::Release);
-        state.streaming_proxy_alive.store(true, Ordering::Release);
         let old_guard = StreamingProxyAliveGuard {
             state: Arc::clone(&state),
             port: 41001,
@@ -3525,10 +3494,9 @@ segment.ts
 
         // Simulate restart publishing a replacement port before old task drops.
         state.streaming_proxy_port.store(41002, Ordering::Release);
-        state.streaming_proxy_alive.store(true, Ordering::Release);
         drop(old_guard);
 
         assert_eq!(state.streaming_proxy_port.load(Ordering::Acquire), 41002);
-        assert!(state.streaming_proxy_alive.load(Ordering::Acquire));
+        assert_eq!(streaming_proxy_port_if_alive(&state), Some(41002));
     }
 }

@@ -51,18 +51,30 @@ fn build_server_test_client(
         .build()
 }
 
+fn build_shared_server_test_client_with_proxy_mode(
+    accept_invalid_certs: bool,
+    use_system_proxy: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT);
+    if !use_system_proxy {
+        builder = builder.no_proxy().dns_resolver(std::sync::Arc::new(
+            crate::engine::stream_proxy::PublicOnlyDnsResolver,
+        ));
+    }
+    builder.build()
+}
+
 fn build_shared_server_test_client(
     accept_invalid_certs: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(std::sync::Arc::new(
-            crate::engine::stream_proxy::PublicOnlyDnsResolver,
-        ))
-        .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
-        .danger_accept_invalid_certs(accept_invalid_certs)
-        .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT)
-        .build()
+    build_shared_server_test_client_with_proxy_mode(
+        accept_invalid_certs,
+        crate::engine::stream_proxy::has_env_proxy_config(),
+    )
 }
 
 #[cfg(test)]
@@ -1086,6 +1098,14 @@ mod tests {
             .expect_err("metadata endpoint should be blocked");
 
         assert!(error.into_message().contains("private or local"));
+
+        // Direct shared client (no system proxy) also blocks localhost/private targets.
+        let direct_client = super::build_shared_server_test_client_with_proxy_mode(false, false)
+            .expect("direct shared client should build");
+        let direct_err = server_test_get(&direct_client, "http://localhost:9/player_api.php")
+            .await
+            .expect_err("direct shared client must block localhost");
+        assert!(direct_err.into_message().contains("private or local"));
     }
 
     #[test]

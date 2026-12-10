@@ -73,6 +73,7 @@ struct ClipPruneBenchResult {
     files_in_dir: usize,
     prune_calls: usize,
     dir_walk_total_ms: f64,
+    dir_walk_pruned_files: usize,
     indexed_scan_ms: f64,
     indexed_prune_total_ms: f64,
     indexed_pruned_files: usize,
@@ -595,50 +596,54 @@ fn bench_playlist_score() -> PlaylistScoreBenchResult {
     }
 }
 
-fn bench_clip_prune() -> ClipPruneBenchResult {
-    let dir = unique_temp_dir("iptv-pipeline-clips");
-    let webp_count = 1_500usize;
-    let mp4_count = 500usize;
+fn seed_clip_prune_dir(
+    prefix: &str,
+    webp_count: usize,
+    clip_count: usize,
+    prune_calls: usize,
+) -> PathBuf {
+    let dir = unique_temp_dir(prefix);
     for i in 0..webp_count {
         std::fs::write(dir.join(format!("{i}-Synthetic-Channel-{i}.webp")), b"w")
             .expect("write webp");
     }
-    for i in 0..mp4_count {
-        std::fs::write(dir.join(format!("{i}-Synthetic-Channel-{i}.mp4")), b"m")
-            .expect("write mp4");
+    for i in 0..clip_count {
+        std::fs::write(dir.join(format!("{i}-Synthetic-Channel-{i}.ts")), b"t")
+            .expect("write stale ts");
+        if i < prune_calls {
+            std::fs::write(dir.join(format!("{i}-Synthetic-Channel-{i}-2.mp4")), b"m")
+                .expect("write keep mp4");
+        }
     }
+    dir
+}
 
+fn bench_clip_prune() -> ClipPruneBenchResult {
+    let webp_count = 1_500usize;
+    let clip_count = 500usize;
     let prune_calls = 200usize;
+
+    // Seed both directories identically so dir-walk and ScanClipIndex delete
+    // the exact same 200 stale `.ts` files while keeping the 200 `-2.mp4` clips.
+    let dir = seed_clip_prune_dir("iptv-pipeline-clips", webp_count, clip_count, prune_calls);
     let started = Instant::now();
     for i in 0..prune_calls {
         let stem = format!("{i}-Synthetic-Channel-{i}");
-        let keep = dir.join(format!("{stem}.mp4"));
+        let keep = dir.join(format!("{stem}-2.mp4"));
         remove_other_channel_clips(&dir, &stem, &keep);
     }
     let dir_walk_total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let dir_walk_pruned_files = (0..prune_calls)
+        .filter(|i| !dir.join(format!("{i}-Synthetic-Channel-{i}.ts")).exists())
+        .count();
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Benchmark ScanClipIndex construction + indexed pruning with actual stale clips.
-    let idx_dir = unique_temp_dir("iptv-pipeline-clips-indexed");
-    for i in 0..webp_count {
-        std::fs::write(
-            idx_dir.join(format!("{i}-Synthetic-Channel-{i}.webp")),
-            b"w",
-        )
-        .expect("write webp");
-    }
-    for i in 0..mp4_count {
-        std::fs::write(idx_dir.join(format!("{i}-Synthetic-Channel-{i}.ts")), b"t")
-            .expect("write stale ts");
-        if i < prune_calls {
-            std::fs::write(
-                idx_dir.join(format!("{i}-Synthetic-Channel-{i}-2.mp4")),
-                b"m",
-            )
-            .expect("write keep mp4");
-        }
-    }
-
+    let idx_dir = seed_clip_prune_dir(
+        "iptv-pipeline-clips-indexed",
+        webp_count,
+        clip_count,
+        prune_calls,
+    );
     let scan_started = Instant::now();
     let index = ScanClipIndex::scan_dir(&idx_dir);
     let indexed_scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
@@ -658,10 +663,20 @@ fn bench_clip_prune() -> ClipPruneBenchResult {
     let indexed_prune_total_ms = prune_started.elapsed().as_secs_f64() * 1000.0;
     let _ = std::fs::remove_dir_all(&idx_dir);
 
+    assert_eq!(
+        dir_walk_pruned_files, prune_calls,
+        "dir-walk should delete every stale clip"
+    );
+    assert_eq!(
+        dir_walk_pruned_files, indexed_pruned_files,
+        "dir-walk and ScanClipIndex must delete identical counts"
+    );
+
     ClipPruneBenchResult {
-        files_in_dir: webp_count + mp4_count,
+        files_in_dir: webp_count + clip_count + prune_calls,
         prune_calls,
         dir_walk_total_ms,
+        dir_walk_pruned_files,
         indexed_scan_ms,
         indexed_prune_total_ms,
         indexed_pruned_files,

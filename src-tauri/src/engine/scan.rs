@@ -4999,7 +4999,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_in_parallel_retries_combined_ffmpeg_after_single_connection_rejection() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -5043,35 +5043,40 @@ mod tests {
         assert!(ts_out.status.success() && !ts_out.stdout.is_empty());
         let ts_bytes = Arc::new(ts_out.stdout);
 
-        // Server that allows strictly ONE active connection at a time (holding
-        // the first connection open briefly so the concurrent ffmpeg pass gets
-        // HTTP 503, then succeeding on the sequential retry after ffprobe ends).
+        // Distinguish combined `ffmpeg` (which sends `ctx.user_agent`) from
+        // `ffprobe` (which uses Lavf's default UA): deterministically reject
+        // the first combined `ffmpeg` request with HTTP 503 while letting
+        // `ffprobe` succeed, then serve 200 OK to the sequential retry.
+        const COMBINED_FFMPEG_UA: &str = "IPTVChecker-FFmpeg-Combined";
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let active = Arc::new(AtomicBool::new(false));
-        let rejected = Arc::new(AtomicUsize::new(0));
-        let active_s = Arc::clone(&active);
-        let rejected_s = Arc::clone(&rejected);
+        let ffprobe_requests = Arc::new(AtomicUsize::new(0));
+        let ffmpeg_requests = Arc::new(AtomicUsize::new(0));
+        let ffprobe_s = Arc::clone(&ffprobe_requests);
+        let ffmpeg_s = Arc::clone(&ffmpeg_requests);
         let ts_s = Arc::clone(&ts_bytes);
         let server = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let active = Arc::clone(&active_s);
-                let rejected = Arc::clone(&rejected_s);
+                let ffprobe_reqs = Arc::clone(&ffprobe_s);
+                let ffmpeg_reqs = Arc::clone(&ffmpeg_s);
                 let ts = Arc::clone(&ts_s);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let _ = socket.read(&mut buf).await;
-                    if active.swap(true, Ordering::AcqRel) {
-                        rejected.fetch_add(1, Ordering::Relaxed);
-                        let _ = socket
-                            .write_all(
-                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            )
-                            .await;
-                        return;
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains(COMBINED_FFMPEG_UA) {
+                        let attempt = ffmpeg_reqs.fetch_add(1, Ordering::AcqRel);
+                        if attempt == 0 {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    } else {
+                        ffprobe_reqs.fetch_add(1, Ordering::AcqRel);
                     }
-                    // Hold slot briefly so the concurrent peer collides while active.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         ts.len()
@@ -5079,12 +5084,13 @@ mod tests {
                     let _ = socket.write_all(head.as_bytes()).await;
                     let _ = socket.write_all(&ts).await;
                     let _ = socket.shutdown().await;
-                    active.store(false, Ordering::Release);
                 });
             }
         });
 
-        let url = format!("http://{addr}/live/single_slot.ts");
+        // Use an extensionless live path so ffprobe/ffmpeg connect directly to
+        // our mock server instead of rewriting User-Agent through stream_proxy.
+        let url = format!("http://{addr}/live/single_slot");
         let cancel = CancellationToken::new();
         let client = reqwest::Client::new();
         let diagnostics_semaphore = Arc::new(Semaphore::new(2));
@@ -5096,7 +5102,7 @@ mod tests {
             retries: 1,
             retry_backoff: RetryBackoff::None,
             extended_timeout: None,
-            user_agent: "IPTVCheckerTests/1.0",
+            user_agent: COMBINED_FFMPEG_UA,
             cancel: &cancel,
             proxy_list: &None,
             test_geoblock: false,
@@ -5130,8 +5136,13 @@ mod tests {
 
         server.abort();
         assert!(
-            rejected.load(Ordering::Relaxed) >= 1,
-            "expected concurrent probe/ffmpeg collision against single-connection server"
+            ffprobe_requests.load(Ordering::Acquire) >= 1,
+            "expected ffprobe request to succeed"
+        );
+        assert_eq!(
+            ffmpeg_requests.load(Ordering::Acquire),
+            2,
+            "expected first combined ffmpeg pass to be rejected with 503 and sequential retry to run"
         );
         assert!(
             shared.codec.is_some(),
@@ -5139,7 +5150,7 @@ mod tests {
         );
         assert!(
             shared.screenshot_path.is_some(),
-            "sequential retry should capture screenshot after 503 collision, got error: {:?}",
+            "sequential retry should capture screenshot after 503 rejection, got error: {:?}",
             shared.screenshot_error_reason
         );
         assert!(
