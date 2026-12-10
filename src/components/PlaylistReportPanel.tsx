@@ -233,7 +233,7 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
   const archiveGuideTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
   const playIntentActive = useAppStore((s) => s.playIntentActive);
   const castActive = useAppStore((s) => s.castActive);
-  const archiveProbeRunning = Object.values(archiveProbes).some((entry) => entry.running);
+  const archiveProbeRunning = useAppStore((s) => s.runningArchiveProbeCount > 0);
   const playbackBlocksVerification =
     (playIntentActive || castActive) && isSingleConnectionPlaylist(playlist);
   const summary = useAppStore((s) => s.summary);

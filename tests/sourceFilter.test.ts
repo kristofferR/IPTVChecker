@@ -1,4 +1,12 @@
 import { describe, expect, it } from "bun:test";
+import { runHideVodUpdate } from "../src/hooks/usePlaylistSources";
+import {
+  buildResultCollectionsFrom,
+  getResultChunks,
+  getResultCount,
+} from "../src/hooks/useScan.helpers";
+import { applyXtreamArchiveUpdatesToPreview } from "../src/lib/archive";
+import { toPendingChannelResult } from "../src/lib/channelResults";
 import {
   applyContentVisibilityToPreview,
   applySourceFilterToPreview,
@@ -10,6 +18,7 @@ import {
   validateSourceFilterPattern,
 } from "../src/lib/sourceFilter";
 import type { CurrentSourceDescriptor, PlaylistPreview } from "../src/lib/types";
+import { useAppStore } from "../src/store";
 
 const fileSource: CurrentSourceDescriptor = {
   kind: "path",
@@ -261,5 +270,98 @@ describe("sourceFilter helpers", () => {
     const fused = buildVisiblePlaylistPreview(richPreview, "disney", true);
     expect(fused).toEqual(sequential);
     expect(buildVisiblePlaylistPreview(richPreview, "", false)).toBe(richPreview);
+  });
+
+  it("keeps Hide VOD active when Xtream archive enrichment replaces previews mid-reset, and aborts on source replacement", async () => {
+    const baseCollections = buildResultCollectionsFrom(preview.channels, toPendingChannelResult);
+    useAppStore.setState({
+      cachedSourcePreview: preview,
+      playlist: preview,
+      lastAppliedSourceFilter: "",
+      groupFilter: "all",
+      resultChunks: getResultChunks(baseCollections),
+      resultCount: getResultCount(baseCollections),
+      resultPositions: baseCollections.positions,
+      selectedChannel: null,
+      selectedChannelIndices: [],
+      selectedRowCount: 0,
+      dispatcharrAddedRows: [],
+    });
+
+    let releaseReset!: () => void;
+    const resetGate = new Promise<void>((resolve) => {
+      releaseReset = resolve;
+    });
+
+    let loadGen = 1;
+    const hideVodPromise = runHideVodUpdate({
+      hideVodContent: true,
+      isCurrentHideVod: () => true,
+      isCurrentSourceLoad: () => loadGen === 1,
+      cancelProbes: async () => {},
+      syncFromPlaylist: async (channels, _preserve, shouldApply, options) => {
+        await resetGate;
+        if (shouldApply && !shouldApply()) return false;
+        const effective = options?.resolveChannels ? options.resolveChannels() : channels;
+        const rebuilt = buildResultCollectionsFrom(effective, toPendingChannelResult);
+        useAppStore.setState((state) => ({
+          resultChunks: getResultChunks(rebuilt),
+          resultCount: getResultCount(rebuilt),
+          resultPositions: rebuilt.positions,
+          ...(options?.buildCommitPatch ? options.buildCommitPatch(state) : {}),
+        }));
+        return true;
+      },
+    });
+
+    // Simulate Xtream archive enrichment replacing both preview references while resetScan is awaiting.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const enriched = applyXtreamArchiveUpdatesToPreview(preview, [
+      {
+        index: 8,
+        catchup: "xc",
+        catchup_days: 7,
+        extinf_line: '#EXTINF:-1 catchup="xc" catchup-days="7",SE: Disney Junior [Multi-Audio]',
+      },
+    ]);
+    useAppStore.setState({ cachedSourcePreview: enriched, playlist: enriched });
+
+    releaseReset();
+    expect(await hideVodPromise).toBe(true);
+
+    // VOD channel (index 107) must be hidden AND live channel (index 8) must keep archive enrichment.
+    const after = useAppStore.getState();
+    expect(after.playlist?.channels.map((c) => c.index)).toEqual([8, 42]);
+    expect(after.playlist?.channels[0].catchup).toBe("xc");
+    expect(after.playlist?.channels[0].catchup_days).toBe(7);
+    expect(after.resultCount).toBe(2);
+
+    // Now verify that a new source load generation DOES abort an in-flight Hide VOD toggle.
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const stalePromise = runHideVodUpdate({
+      hideVodContent: false,
+      isCurrentHideVod: () => true,
+      isCurrentSourceLoad: () => loadGen === 1,
+      cancelProbes: async () => {},
+      syncFromPlaylist: async (_channels, _preserve, shouldApply) => {
+        await secondGate;
+        return shouldApply ? shouldApply() : true;
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    loadGen = 2; // new playlist opened
+    releaseSecond();
+    expect(await stalePromise).toBe(false);
+
+    useAppStore.setState({
+      cachedSourcePreview: null,
+      playlist: null,
+      resultChunks: [],
+      resultCount: 0,
+      resultPositions: new Map(),
+    });
   });
 });

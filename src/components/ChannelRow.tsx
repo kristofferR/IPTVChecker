@@ -98,7 +98,9 @@ function ChannelRowImpl({
   // A channel row shows the archive Dispatcharr would play, not the primary's.
   const archiveResult =
     (dispatcharr?.kind === "channel" && channelArchiveStream(dispatcharr.channel)) || result;
-  const probeEntry = useAppStore((s) => s.archiveProbes[archiveResult.index]);
+  const probeEntry = useAppStore(
+    (s) => s.activeArchiveProbes[archiveResult.index] ?? s.archiveProbes[archiveResult.index],
+  );
 
   const renderDispatcharrCell = (column: ColumnDefinition, meta: DispatcharrRowMeta) => {
     const isChannel = meta.kind === "channel";

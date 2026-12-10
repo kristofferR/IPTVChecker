@@ -43,7 +43,9 @@ function outcomePointLabel(outcome: ArchiveProbeOutcome): string {
 }
 
 function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "isCasting">) {
-  const entry = useAppStore((state) => state.archiveProbes[result.index]);
+  const entry = useAppStore(
+    (state) => state.activeArchiveProbes[result.index] ?? state.archiveProbes[result.index],
+  );
   const setArchiveProbe = useAppStore((state) => state.setArchiveProbe);
   const scanState = useAppStore((state) => state.scanState);
   const archiveGuideTestRunning = useAppStore((state) => state.archiveGuideTestRunning);
@@ -54,9 +56,7 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
   const captureHoldsConnection = useAppStore(
     (state) => state.sampleCaptureActive && isSingleConnectionPlaylist(state.playlist),
   );
-  const anotherProbeRunning = useAppStore((state) =>
-    Object.values(state.archiveProbes).some((probe) => probe.running),
-  );
+  const anotherProbeRunning = useAppStore((state) => state.runningArchiveProbeCount > 0);
   const running = entry?.running ?? false;
   const playbackBlocksProbe = playIntentActive || castActive || isCasting || captureHoldsConnection;
   const disabled =
@@ -72,7 +72,7 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
     if (
       isScanActive(state.scanState) ||
       state.archiveGuideTestRunning ||
-      Object.values(state.archiveProbes).some((probe) => probe.running) ||
+      state.runningArchiveProbeCount > 0 ||
       state.playIntentActive ||
       state.castActive ||
       isCasting ||

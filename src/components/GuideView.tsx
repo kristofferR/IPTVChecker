@@ -348,9 +348,7 @@ export function GuideView({
   const scanState = useAppStore((s) => s.scanState);
   const archiveVerifyRun = useAppStore((s) => s.archiveVerifyRun);
   const archiveGuideTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
-  const archiveProbeRunning = useAppStore((s) =>
-    Object.values(s.archiveProbes).some((entry) => entry.running),
-  );
+  const archiveProbeRunning = useAppStore((s) => s.runningArchiveProbeCount > 0);
   const playIntentActive = useAppStore((s) => s.playIntentActive);
   const castActive = useAppStore((s) => s.castActive);
   const sampleCaptureActive = useAppStore((s) => s.sampleCaptureActive);
@@ -629,7 +627,7 @@ export function GuideView({
       isScanActive(state.scanState) ||
       state.archiveVerifyRun != null ||
       state.archiveGuideTestRunning ||
-      Object.values(state.archiveProbes).some((entry) => entry.running) ||
+      state.runningArchiveProbeCount > 0 ||
       (isSingleConnectionPlaylist(state.playlist) &&
         (state.playIntentActive ||
           state.castActive ||

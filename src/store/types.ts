@@ -138,7 +138,9 @@ export interface FilterSlice {
 export interface ArchiveSlice {
   /** Session-only spot-probe results for catch-up channels, keyed by channel index. */
   archiveProbes: Record<number, ArchiveProbeEntry>;
-  /** Number of entries in `archiveProbes` currently in `running: true` state (O(1) check). */
+  /** Currently running probe entries (O(1) slot updated without spreading `archiveProbes`). */
+  activeArchiveProbes: Record<number, ArchiveProbeEntry>;
+  /** Number of probes currently in `running: true` state across active and committed entries (O(1)). */
   runningArchiveProbeCount: number;
   /** Changes whenever per-playlist archive state is reset. */
   archiveProbeGeneration: number;
@@ -154,6 +156,13 @@ export interface ArchiveSlice {
   archiveDownloads: Record<string, ArchiveDownload>;
 
   setArchiveProbe: (generation: number, index: number, entry: ArchiveProbeEntry) => void;
+  /** Publish or clear a live running probe in O(1) without copying `archiveProbes`. */
+  setActiveArchiveProbe: (
+    generation: number,
+    index: number,
+    entry: ArchiveProbeEntry | null,
+    verifyRun?: ArchiveVerifyRun | null,
+  ) => void;
   /** Apply multiple probe updates (and optional verify run update) in a single spread. */
   setArchiveProbesBatch: (
     generation: number,

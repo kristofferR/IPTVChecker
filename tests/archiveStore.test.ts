@@ -5,7 +5,7 @@ import type { ArchiveProbeEntry } from "../src/lib/archiveProbe";
 import { verifyArchives } from "../src/lib/archiveVerifyRun";
 import { toPendingChannelResult } from "../src/lib/channelResults";
 import type { Channel } from "../src/lib/types";
-import { useAppStore } from "../src/store";
+import { selectArchiveProbe, useAppStore } from "../src/store";
 
 function result(url: string) {
   const channel: Channel = {
@@ -39,6 +39,7 @@ describe("archive probe store", () => {
       resultCount: 0,
       resultPositions: new Map(),
       archiveProbes: {},
+      activeArchiveProbes: {},
       runningArchiveProbeCount: 0,
       archiveProbeGeneration: 0,
       archiveVerifyRun: null,
@@ -91,6 +92,20 @@ describe("archive probe store", () => {
 
     useAppStore.getState().clearArchiveProbes();
     expect(useAppStore.getState().runningArchiveProbeCount).toBe(0);
+    expect(useAppStore.getState().activeArchiveProbes).toEqual({});
+
+    // O(1) active slot tracks running state without copying `archiveProbes`.
+    const nextGen = useAppStore.getState().archiveProbeGeneration;
+    useAppStore.getState().setArchiveProbe(nextGen, 1, doneEntry);
+    const committedBefore = useAppStore.getState().archiveProbes;
+    useAppStore.getState().setActiveArchiveProbe(nextGen, 2, runningEntry);
+    expect(useAppStore.getState().archiveProbes).toBe(committedBefore);
+    expect(useAppStore.getState().runningArchiveProbeCount).toBe(1);
+    expect(selectArchiveProbe(useAppStore.getState(), 2)?.running).toBe(true);
+    useAppStore.getState().setArchiveProbesBatch(nextGen, [[2, doneEntry]]);
+    expect(useAppStore.getState().runningArchiveProbeCount).toBe(0);
+    expect(useAppStore.getState().activeArchiveProbes).toEqual({});
+    expect(selectArchiveProbe(useAppStore.getState(), 2)).toEqual(doneEntry);
   });
 
   it("applies Xtream archive updates in O(k) when positions map is supplied", () => {
@@ -138,6 +153,7 @@ describe("archive probe store", () => {
         [20, 1],
       ]),
       archiveProbes: {},
+      activeArchiveProbes: {},
       runningArchiveProbeCount: 0,
       archiveProbeGeneration: 1,
       archiveVerifyRun: null,
@@ -150,12 +166,14 @@ describe("archive probe store", () => {
       entryRunning: boolean | undefined;
       runningCount: number;
       prevRunning: boolean | undefined;
+      committedProbesRef: Record<number, ArchiveProbeEntry>;
     }> = [];
     let releaseSecond!: () => void;
     const secondGate = new Promise<void>((resolve) => {
       releaseSecond = resolve;
     });
 
+    const initialCommittedRef = useAppStore.getState().archiveProbes;
     const previousWindow = (globalThis as Record<string, unknown>).window;
     let callCount = 0;
     (globalThis as Record<string, unknown>).window = {
@@ -167,9 +185,10 @@ describe("archive probe store", () => {
             const state = useAppStore.getState();
             observations.push({
               index: channelArg.index,
-              entryRunning: state.archiveProbes[channelArg.index]?.running,
+              entryRunning: selectArchiveProbe(state, channelArg.index)?.running,
               runningCount: state.runningArchiveProbeCount,
-              prevRunning: state.archiveProbes[10]?.running,
+              prevRunning: selectArchiveProbe(state, 10)?.running,
+              committedProbesRef: state.archiveProbes,
             });
             if (callCount === 2) {
               await secondGate;
@@ -193,18 +212,30 @@ describe("archive probe store", () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
       // While channel 2 is awaiting I/O inside the 60ms coalescing window, the
-      // store must already show channel 2 running and channel 1 finished.
-      expect(observations).toEqual([
-        { index: 10, entryRunning: true, runningCount: 1, prevRunning: true },
-        { index: 20, entryRunning: true, runningCount: 1, prevRunning: false },
-      ]);
+      // store must already show channel 2 running in the O(1) active slot without
+      // spreading `archiveProbes` on channel start.
+      expect(observations[0]).toMatchObject({
+        index: 10,
+        entryRunning: true,
+        runningCount: 1,
+        prevRunning: true,
+      });
+      expect(observations[1]).toMatchObject({
+        index: 20,
+        entryRunning: true,
+        runningCount: 1,
+        prevRunning: undefined,
+      });
+      expect(observations[0].committedProbesRef).toBe(initialCommittedRef);
+      expect(observations[1].committedProbesRef).toBe(initialCommittedRef);
       expect(useAppStore.getState().runningArchiveProbeCount).toBe(1);
-      expect(useAppStore.getState().archiveProbes[20]?.running).toBe(true);
+      expect(selectArchiveProbe(useAppStore.getState(), 20)?.running).toBe(true);
 
       releaseSecond();
       await verifyPromise;
 
       expect(useAppStore.getState().runningArchiveProbeCount).toBe(0);
+      expect(useAppStore.getState().activeArchiveProbes).toEqual({});
       expect(useAppStore.getState().archiveVerifyRun).toBeNull();
       expect(useAppStore.getState().archiveProbes[10]?.running).toBe(false);
       expect(useAppStore.getState().archiveProbes[20]?.running).toBe(false);

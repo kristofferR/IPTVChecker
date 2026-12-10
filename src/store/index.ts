@@ -1,4 +1,5 @@
 import { resultAtIndex } from "../hooks/useScan.helpers";
+import type { ArchiveProbeEntry } from "../lib/archiveProbe";
 import type { ChannelResult } from "../lib/types";
 import type { AppStore } from "./types";
 
@@ -12,4 +13,12 @@ export function selectResultByIndex(state: AppStore, index: number): ChannelResu
     { resultChunks: state.resultChunks, positions: state.resultPositions },
     index,
   );
+}
+
+/** The live or completed archive probe entry for `index`. */
+export function selectArchiveProbe(
+  state: Pick<AppStore, "activeArchiveProbes" | "archiveProbes">,
+  index: number,
+): ArchiveProbeEntry | undefined {
+  return state.activeArchiveProbes[index] ?? state.archiveProbes[index];
 }

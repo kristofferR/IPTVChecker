@@ -31,6 +31,7 @@ import { getExtinfAttribute } from "../src/lib/extinf";
 import {
   countStatusOptions,
   filterResults,
+  resolveDefaultTableRows,
   sortResults,
   sortResultsWithStaticCache,
 } from "../src/lib/filters";
@@ -297,6 +298,48 @@ function main(): void {
           flush();
         }
         if (useAppStore.getState().resultCount !== 50_000) throw new Error("size mismatch");
+      },
+      { warmup: 1, iterations: 5 },
+    ),
+  );
+  metrics.push(
+    measure(
+      "scan.defaultTable.prepopulated50k.batch1_2k",
+      () => {
+        let collections = buildResultCollections(pending50k);
+        const publish = () => {
+          useAppStore.getState().applyScanFlush(
+            {
+              resultChunks: getResultChunks(collections),
+              resultCount: getResultCount(collections),
+              resultsVersion: collections.version,
+              resultPositions: collections.positions,
+              uiMetrics: collections.metrics,
+              statusCounts: collections.statusCounts,
+            },
+            null,
+          );
+        };
+        publish();
+        let checksum = 0;
+        for (let i = 0; i < 2_000; i += 1) {
+          collections = applyResultUpdates(collections, [results50k[i]]);
+          publish();
+          const state = useAppStore.getState();
+          const view = resolveDefaultTableRows(
+            state.resultChunks,
+            state.resultCount,
+            "",
+            "all",
+            "all",
+            "index",
+            "asc",
+          );
+          for (let r = 0; r < 30; r += 1) {
+            checksum += view.at(r)?.index ?? 0;
+          }
+        }
+        if (checksum <= 0) throw new Error("unexpected checksum");
       },
       { warmup: 1, iterations: 5 },
     ),
@@ -658,6 +701,29 @@ function main(): void {
         useAppStore.getState().clearArchiveProbes();
       },
       { warmup: 1, iterations: 5 },
+    ),
+  );
+  metrics.push(
+    measure(
+      "archive.storeProbesActiveAndBatch.10k",
+      () => {
+        useAppStore.getState().clearArchiveProbes();
+        const gen = useAppStore.getState().archiveProbeGeneration;
+        const runningEntry: ArchiveProbeEntry = { running: true, outcomes: [], checkedAt: null };
+        const doneEntry: ArchiveProbeEntry = { running: false, outcomes: [], checkedAt: 1 };
+        const batch: Array<readonly [number, ArchiveProbeEntry]> = [];
+        for (let i = 0; i < 10_000; i += 1) {
+          useAppStore.getState().setActiveArchiveProbe(gen, i, runningEntry);
+          batch.push([i, doneEntry]);
+          if (batch.length >= 32 || i === 9_999) {
+            useAppStore.getState().setArchiveProbesBatch(gen, batch.splice(0, batch.length));
+          } else {
+            useAppStore.getState().setActiveArchiveProbe(gen, i, null);
+          }
+        }
+        useAppStore.getState().clearArchiveProbes();
+      },
+      { warmup: 1, iterations: 3 },
     ),
   );
   metrics.push(

@@ -3,6 +3,7 @@ import {
   countResultList,
   flattenResultChunks,
   isResultChunks,
+  type ResultChunks,
   type ResultList,
   type ScanStatusCounts,
 } from "../hooks/useScan.helpers";
@@ -863,6 +864,104 @@ export function filterResultsShared(
   };
   sharedFilterValue = value;
   return value;
+}
+
+/**
+ * Zero-copy read-only row view over either a materialized `ChannelResult[]`
+ * or immutable 256-element `ResultChunks` (optionally reversed for `index:desc`).
+ */
+export interface TableRowView {
+  readonly length: number;
+  readonly isChunkBacked: boolean;
+  at(position: number): ChannelResult | undefined;
+}
+
+export function arrayRowView(rows: readonly ChannelResult[]): TableRowView {
+  return {
+    length: rows.length,
+    isChunkBacked: false,
+    at(position: number): ChannelResult | undefined {
+      return rows[position];
+    },
+  };
+}
+
+export function chunkedRowView(
+  chunks: ResultChunks,
+  length: number,
+  reversed = false,
+): TableRowView {
+  if (reversed) {
+    return {
+      length,
+      isChunkBacked: true,
+      at(position: number): ChannelResult | undefined {
+        if (position < 0 || position >= length) return undefined;
+        return chunkedResultAt(chunks, length - 1 - position) ?? undefined;
+      },
+    };
+  }
+  return {
+    length,
+    isChunkBacked: true,
+    at(position: number): ChannelResult | undefined {
+      if (position < 0 || position >= length) return undefined;
+      return chunkedResultAt(chunks, position) ?? undefined;
+    },
+  };
+}
+
+export function findRowIndex(
+  rows: TableRowView,
+  predicate: (result: ChannelResult, row: number) => boolean,
+): number {
+  for (let i = 0; i < rows.length; i += 1) {
+    const item = rows.at(i);
+    if (item && predicate(item, i)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Resolves the non-Dispatcharr table rows. For the default unfiltered `index`
+ * sort (`asc` or `desc`), returns a zero-copy chunk-backed `TableRowView`
+ * without flattening `resultChunks` on scan flushes.
+ */
+export function resolveDefaultTableRows(
+  chunks: ResultChunks,
+  resultCount: number,
+  search: string,
+  groupFilter: string,
+  statusFilter: string,
+  sortField: SortField,
+  sortDir: SortDirection,
+  duplicateIndices?: Set<number>,
+  separatePlaceholder?: boolean,
+  archiveProbes?: ArchiveProbes,
+  cacheOwner?: object | null,
+): TableRowView {
+  const hasFilter =
+    search.trim().length > 0 ||
+    (groupFilter !== "" && groupFilter !== "all") ||
+    (statusFilter !== "" && statusFilter !== "all");
+
+  if (!hasFilter && sortField === "index") {
+    return chunkedRowView(chunks, resultCount, sortDir === "desc");
+  }
+
+  const filtered = filterResultsShared(
+    chunks,
+    search,
+    groupFilter,
+    statusFilter,
+    duplicateIndices,
+    separatePlaceholder,
+    archiveProbes,
+  );
+  const sorted = sortResultsWithStaticCache(filtered, sortField, sortDir, cacheOwner);
+  return arrayRowView(sorted);
 }
 
 /**

@@ -602,9 +602,7 @@ export default function App() {
   const [pendingPlaybackReason, setPendingPlaybackReason] = useState<
     "scan" | "archive_probe" | "sample_capture" | null
   >(null);
-  const archiveProbeActive = useAppStore((state) =>
-    Object.values(state.archiveProbes).some((probe) => probe.running),
-  );
+  const archiveProbeActive = useAppStore((state) => state.runningArchiveProbeCount > 0);
   const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
   const liveSelectedChannel = useAppStore(selectLiveSelectedChannel);
   const showHistory = useAppStore((s) => s.showHistory);
@@ -1061,7 +1059,7 @@ export default function App() {
       if (
         state.archiveVerifyRun ||
         state.archiveGuideTestRunning ||
-        Object.values(state.archiveProbes).some((entry) => entry.running) ||
+        state.runningArchiveProbeCount > 0 ||
         // A scan resets the clip path a finishing capture would attach.
         state.sampleCaptureActive
       ) {
@@ -1089,7 +1087,7 @@ export default function App() {
       }
 
       const appliedState = getStore();
-      if (Object.values(appliedState.archiveProbes).some((probe) => probe.running)) {
+      if (appliedState.runningArchiveProbeCount > 0) {
         await cancelArchiveProbes();
       }
 
@@ -1097,7 +1095,7 @@ export default function App() {
       if (
         refreshedState.archiveVerifyRun ||
         refreshedState.archiveGuideTestRunning ||
-        Object.values(refreshedState.archiveProbes).some((entry) => entry.running) ||
+        refreshedState.runningArchiveProbeCount > 0 ||
         refreshedState.sampleCaptureActive
       ) {
         return false;
@@ -1441,7 +1439,7 @@ export default function App() {
       }
       if (
         isSingleConnectionPlaylist(getStore().playlist) &&
-        Object.values(getStore().archiveProbes).some((probe) => probe.running)
+        getStore().runningArchiveProbeCount > 0
       ) {
         pendingArchivePlaybackRef.current = null;
         getStore().setPendingPlaybackChannel(result);
@@ -1529,7 +1527,7 @@ export default function App() {
         setPendingPlaybackReason("scan");
         return;
       }
-      if (singleConnection && Object.values(state.archiveProbes).some((probe) => probe.running)) {
+      if (singleConnection && state.runningArchiveProbeCount > 0) {
         pendingArchivePlaybackRef.current = options;
         state.setPendingPlaybackChannel(result);
         setPendingPlaybackReason("archive_probe");

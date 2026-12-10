@@ -10,7 +10,12 @@ import {
   type ScanResultCollections,
 } from "../src/hooks/useScan.helpers";
 import { computeCatchupScore } from "../src/lib/catchupScore";
-import { countStatusOptions, filterResults } from "../src/lib/filters";
+import {
+  countStatusOptions,
+  filterResults,
+  resolveDefaultTableRows,
+  sortResults,
+} from "../src/lib/filters";
 import type { ChannelResult } from "../src/lib/types";
 import { countRefusedChannels } from "../src/lib/xtreamAccount";
 import { selectResultByIndex, useAppStore } from "../src/store";
@@ -286,6 +291,52 @@ describe("useScan chunked immutability and incremental statusCounts", () => {
     ).toEqual(countStatusOptions(flat, "", "all"));
     expect(computeCatchupScore(state.resultChunks, {})).toEqual(computeCatchupScore(flat, {}));
     expect(countRefusedChannels(state.resultChunks)).toEqual(countRefusedChannels(flat));
+
+    // Default unfiltered index-sorted table view is chunk-backed (zero flat-array copy).
+    const ascView = resolveDefaultTableRows(
+      state.resultChunks,
+      state.resultCount,
+      "",
+      "all",
+      "all",
+      "index",
+      "asc",
+    );
+    expect(ascView.isChunkBacked).toBe(true);
+    expect(ascView.length).toBe(600);
+    expect(ascView.at(0)?.index).toBe(0);
+    expect(ascView.at(260)?.status).toBe("alive");
+    expect(ascView.at(599)?.index).toBe(599);
+
+    const descView = resolveDefaultTableRows(
+      state.resultChunks,
+      state.resultCount,
+      "",
+      "all",
+      "all",
+      "index",
+      "desc",
+    );
+    expect(descView.isChunkBacked).toBe(true);
+    expect(descView.at(0)?.index).toBe(599);
+    expect(descView.at(599)?.index).toBe(0);
+
+    // Filtered or non-index sorted views materialize with exact parity.
+    const filteredView = resolveDefaultTableRows(
+      state.resultChunks,
+      state.resultCount,
+      "",
+      "News",
+      "alive",
+      "name",
+      "asc",
+    );
+    expect(filteredView.isChunkBacked).toBe(false);
+    const expectedFiltered = sortResults(filterResults(flat, "", "News", "alive"), "name", "asc");
+    expect(filteredView.length).toBe(expectedFiltered.length);
+    for (let i = 0; i < expectedFiltered.length; i += 1) {
+      expect(filteredView.at(i)).toEqual(expectedFiltered[i]);
+    }
 
     useAppStore.setState({
       resultChunks: [],

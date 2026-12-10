@@ -149,19 +149,20 @@ export async function verifyArchives(
   const pendingProbeUpdates = new Map<number, ArchiveProbeEntry>();
   let lastFlushAt = 0;
 
-  const flushBatch = (verifyRun: ArchiveVerifyRun | null, force = false) => {
+  const flushBatch = (verifyRun: ArchiveVerifyRun | null, force = false): boolean => {
     const now = performance.now();
     if (
       !force &&
       pendingProbeUpdates.size < PROBE_FLUSH_MAX_BATCH &&
       now - lastFlushAt < PROBE_FLUSH_INTERVAL_MS
     ) {
-      return;
+      return false;
     }
     lastFlushAt = now;
     const batch = Array.from(pendingProbeUpdates.entries());
     pendingProbeUpdates.clear();
     useAppStore.getState().setArchiveProbesBatch(generation, batch, verifyRun);
+    return true;
   };
 
   const shouldCancel = () => {
@@ -183,20 +184,24 @@ export async function verifyArchives(
       const entry = await verifyChannelArchive(
         target,
         (update) => {
+          if (update.running) {
+            // Publish live running state in O(1) via `activeArchiveProbes`
+            // without copying the growing `archiveProbes` map.
+            useAppStore
+              .getState()
+              .setActiveArchiveProbe(generation, target.index, update, { ...run });
+            return;
+          }
           pendingProbeUpdates.set(target.index, update);
-          // Publish channel-start `running: true` immediately before network I/O
-          // so the active row indicator and `runningArchiveProbeCount` stay live
-          // even when consecutive channels finish within the coalescing window.
-          const needsImmediateStart =
-            update.running &&
-            (update.outcomes.length === 0 || useAppStore.getState().runningArchiveProbeCount === 0);
-          flushBatch({ ...run }, needsImmediateStart);
         },
         shouldCancel,
         abortController.signal,
         mode,
       );
-      if (shouldCancel()) break;
+      if (shouldCancel()) {
+        useAppStore.getState().setActiveArchiveProbe(generation, target.index, null);
+        break;
+      }
       run.done += 1;
       switch (archiveVerdict(target, entry)) {
         case "verified":
@@ -211,12 +216,19 @@ export async function verifyArchives(
         default:
           break;
       }
-      flushBatch({ ...run }, run.done === run.total);
+      const flushed = flushBatch({ ...run }, run.done === run.total);
+      if (!flushed) {
+        useAppStore.getState().setActiveArchiveProbe(generation, target.index, null, { ...run });
+      }
     }
   } finally {
     unsubscribeGeneration();
     if (pendingProbeUpdates.size > 0) {
       flushBatch(null, true);
+    }
+    const state = useAppStore.getState();
+    for (const key of Object.keys(state.activeArchiveProbes)) {
+      state.setActiveArchiveProbe(generation, Number(key), null);
     }
     if (useAppStore.getState().archiveVerifyRun !== null) {
       useAppStore.getState().setArchiveVerifyRun(null);

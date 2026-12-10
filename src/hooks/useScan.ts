@@ -41,6 +41,8 @@ import {
 export type { ScanState } from "../lib/scanState";
 
 export interface SyncFromPlaylistOptions {
+  /** Resolves the latest channel list after `resetScan()` settles. */
+  resolveChannels?: () => Channel[];
   /** Extra rows (e.g. restored Dispatcharr linked rows) folded before committing. */
   extraRows?: (base: ScanResultCollections) => ChannelResult[];
   /** Additional store state merged into the same atomic commit as the new rows. */
@@ -730,10 +732,11 @@ export function useScan() {
       }
       archiveUpdatesRef.current?.clear();
 
+      const effectiveChannels = options?.resolveChannels ? options.resolveChannels() : channels;
       const prevCollections = getCollections();
       const rebuildStartedAt = performance.now();
       let rebuilt = buildResultCollectionsFrom(
-        channels,
+        effectiveChannels,
         (channel) => {
           if (preserveExistingResults) {
             const existing = resultAtIndex(prevCollections, channel.index);
@@ -754,7 +757,7 @@ export function useScan() {
       const rebuildMs = performance.now() - rebuildStartedAt;
 
       logger.debug(
-        `[useScan] syncFromPlaylist: ${channels.length} channels, preserveExistingResults=${preserveExistingResults}, rebuild=${rebuildMs.toFixed(1)}ms`,
+        `[useScan] syncFromPlaylist: ${effectiveChannels.length} channels, preserveExistingResults=${preserveExistingResults}, rebuild=${rebuildMs.toFixed(1)}ms`,
       );
       if (rafId.current !== null) {
         cancelAnimationFrame(rafId.current);
@@ -788,7 +791,7 @@ export function useScan() {
       );
 
       const duplicateStartedAt = performance.now();
-      void findDuplicateChannelIndicesChunked(channels, {
+      void findDuplicateChannelIndicesChunked(effectiveChannels, {
         batchSize: 2000,
         shouldCancel: () => duplicateComputeVersion.current !== duplicateVersion,
       }).then((duplicates) => {
@@ -803,7 +806,7 @@ export function useScan() {
       });
 
       logger.info(
-        `[useScan] playlist sync complete: ${channels.length} channels ready in ${(performance.now() - syncStartedAt).toFixed(1)}ms`,
+        `[useScan] playlist sync complete: ${effectiveChannels.length} channels ready in ${(performance.now() - syncStartedAt).toFixed(1)}ms`,
       );
       return true;
     },
