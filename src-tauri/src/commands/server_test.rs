@@ -39,70 +39,86 @@ const SERVER_TEST_MAX_SCREENSHOTS: usize = 2;
 const SERVER_TEST_PROBE_CHANNELS: usize = 2;
 const SERVER_TEST_MAX_CONCURRENT_SERVERS: usize = 4;
 
+const SERVER_TEST_MAX_CACHED_PROXY_CLIENTS: usize = 8;
+
 #[derive(Clone)]
 struct ServerTestClients {
+    accept_invalid_certs: bool,
     direct: reqwest::Client,
-    system_proxy: Option<reqwest::Client>,
-    proxy_rules: Arc<SystemProxyRules>,
+    explicit_proxies: Arc<std::sync::Mutex<Vec<(String, reqwest::Client)>>>,
 }
 
 impl ServerTestClients {
     fn build(accept_invalid_certs: bool) -> Result<Self, reqwest::Error> {
-        Self::build_with_rules(accept_invalid_certs, SystemProxyRules::from_system())
-    }
-
-    fn build_with_rules(
-        accept_invalid_certs: bool,
-        proxy_rules: SystemProxyRules,
-    ) -> Result<Self, reqwest::Error> {
-        let direct = build_shared_server_test_client_with_proxy_mode(accept_invalid_certs, false)?;
-        let system_proxy = if proxy_rules.has_any_proxy() {
-            Some(build_shared_server_test_client_with_proxy_mode(
-                accept_invalid_certs,
-                true,
-            )?)
-        } else {
-            None
-        };
+        let direct = build_shared_server_test_client(accept_invalid_certs, None)?;
         Ok(Self {
+            accept_invalid_certs,
             direct,
-            system_proxy,
-            proxy_rules: Arc::new(proxy_rules),
+            explicit_proxies: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
-    fn client_for_hop(&self, use_proxy: bool) -> &reqwest::Client {
-        if use_proxy {
-            self.system_proxy.as_ref().unwrap_or(&self.direct)
-        } else {
-            &self.direct
+    fn client_for_hop(&self, proxy_url: Option<&str>) -> Result<reqwest::Client, SafeFetchError> {
+        let Some(proxy_url) = proxy_url else {
+            return Ok(self.direct.clone());
+        };
+        let mut guard = self
+            .explicit_proxies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, client)) = guard.iter().find(|(cached, _)| cached == proxy_url) {
+            return Ok(client.clone());
         }
+        let client = build_shared_server_test_client(self.accept_invalid_certs, Some(proxy_url))
+            .map_err(SafeFetchError::Request)?;
+        if guard.len() >= SERVER_TEST_MAX_CACHED_PROXY_CLIENTS {
+            guard.remove(0);
+        }
+        guard.push((proxy_url.to_string(), client.clone()));
+        Ok(client)
     }
 }
 
-fn build_shared_server_test_client_with_proxy_mode(
+fn build_shared_server_test_client(
     accept_invalid_certs: bool,
-    use_system_proxy: bool,
+    explicit_proxy_url: Option<&str>,
 ) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
         .danger_accept_invalid_certs(accept_invalid_certs)
         .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT);
-    if !use_system_proxy {
-        builder = builder.no_proxy().dns_resolver(std::sync::Arc::new(
+    if let Some(proxy_url) = explicit_proxy_url {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    } else {
+        builder = builder.dns_resolver(std::sync::Arc::new(
             crate::engine::stream_proxy::PublicOnlyDnsResolver,
         ));
     }
     builder.build()
 }
 
+async fn server_test_get_with_rules(
+    clients: &ServerTestClients,
+    url: &str,
+    timeout: Duration,
+    proxy_rules: &SystemProxyRules,
+) -> Result<reqwest::Response, SafeFetchError> {
+    fetch_with_hop_validation_routed(url, false, proxy_rules, false, |target, proxy_url| {
+        let client = clients.client_for_hop(proxy_url)?;
+        Ok(client.get(target).timeout(timeout))
+    })
+    .await
+}
+
 #[cfg(test)]
 async fn server_test_get(
     clients: &ServerTestClients,
     url: &str,
+    proxy_rules: &SystemProxyRules,
 ) -> Result<reqwest::Response, SafeFetchError> {
-    server_test_get_with_timeout(clients, url, SERVER_TEST_STREAM_TIMEOUT).await
+    server_test_get_with_rules(clients, url, SERVER_TEST_STREAM_TIMEOUT, proxy_rules).await
 }
 
 async fn server_test_get_with_timeout(
@@ -110,19 +126,8 @@ async fn server_test_get_with_timeout(
     url: &str,
     timeout: Duration,
 ) -> Result<reqwest::Response, SafeFetchError> {
-    fetch_with_hop_validation_routed(
-        url,
-        false,
-        &clients.proxy_rules,
-        false,
-        |target, use_proxy| {
-            Ok(clients
-                .client_for_hop(use_proxy)
-                .get(target)
-                .timeout(timeout))
-        },
-    )
-    .await
+    let proxy_rules = SystemProxyRules::from_system();
+    server_test_get_with_rules(clients, url, timeout, &proxy_rules).await
 }
 
 fn deserialize_stream_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -1122,51 +1127,106 @@ mod tests {
 
     #[tokio::test]
     async fn server_test_rejects_private_network_targets() {
-        let clients = ServerTestClients::build_with_rules(
-            false,
-            crate::engine::stream_proxy::SystemProxyRules::default(),
-        )
-        .expect("direct shared client should build");
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let clients = ServerTestClients::build(false).expect("shared clients should build");
+        let direct_rules = crate::engine::stream_proxy::SystemProxyRules::default();
         let url =
             url::Url::parse("http://169.254.169.254/latest/meta-data/").expect("URL should parse");
 
-        let error = server_test_get(&clients, url.as_str())
+        let error = server_test_get(&clients, url.as_str(), &direct_rules)
             .await
             .expect_err("metadata endpoint should be blocked");
         assert!(error.into_message().contains("private or local"));
 
-        let direct_err = server_test_get(&clients, "http://localhost:9/player_api.php")
-            .await
-            .expect_err("direct shared client must block localhost");
+        let direct_err =
+            server_test_get(&clients, "http://localhost:9/player_api.php", &direct_rules)
+                .await
+                .expect_err("direct shared client must block localhost");
         assert!(direct_err.into_message().contains("private or local"));
 
-        // Even when HTTP_PROXY is configured, NO_PROXY and HTTPS hops still use
-        // the direct `.no_proxy()` + `PublicOnlyDnsResolver` client, while
-        // private destinations are blocked before touching the proxy.
-        let proxied_rules = crate::engine::stream_proxy::SystemProxyRules::from_parts(
-            Some("http://127.0.0.1:8080"),
+        // Spin up two mock HTTP proxies on loopback to verify live proxy
+        // reconfiguration on the SAME ServerTestClients instance without stale
+        // proxy caching, while NO_PROXY and HTTPS hops stay direct & DNS-guarded.
+        let spawn_mock_proxy = |body: &'static str| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = socket.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (addr, handle)
+        };
+        let (proxy_a, server_a) = spawn_mock_proxy("proxy-a").await;
+        let (proxy_b, server_b) = spawn_mock_proxy("proxy-b").await;
+
+        let rules_a = crate::engine::stream_proxy::SystemProxyRules::from_parts(
+            Some(&format!("http://{proxy_a}")),
             None,
             None,
             Some("direct.invalid"),
         );
-        let proxied_clients = ServerTestClients::build_with_rules(false, proxied_rules)
-            .expect("proxied shared clients should build");
-        assert!(proxied_clients.system_proxy.is_some());
+        let resp_a = server_test_get(&clients, "http://8.8.8.8/player_api.php", &rules_a)
+            .await
+            .expect("request via proxy A should succeed");
+        assert_eq!(resp_a.text().await.unwrap(), "proxy-a");
+
+        // Switch proxy to proxy B on the same ServerTestClients instance.
+        let rules_b = crate::engine::stream_proxy::SystemProxyRules::from_parts(
+            Some(&format!("http://{proxy_b}")),
+            None,
+            None,
+            Some("direct.invalid"),
+        );
+        let resp_b = server_test_get(&clients, "http://8.8.8.8/player_api.php", &rules_b)
+            .await
+            .expect("request via updated proxy B should succeed immediately");
+        assert_eq!(resp_b.text().await.unwrap(), "proxy-b");
+
+        // NO_PROXY and scheme-mismatch hops still hit direct PublicOnlyDnsResolver.
         let no_proxy_err =
-            server_test_get(&proxied_clients, "http://direct.invalid/player_api.php")
+            server_test_get(&clients, "http://direct.invalid/player_api.php", &rules_b)
                 .await
                 .expect_err("NO_PROXY hop must resolve directly and fail closed");
         assert!(matches!(
             no_proxy_err,
             crate::engine::stream_proxy::SafeFetchError::Unresolved
         ));
-        let https_err = server_test_get(&proxied_clients, "https://missing.invalid/player_api.php")
-            .await
-            .expect_err("HTTPS hop without HTTPS_PROXY must resolve directly and fail closed");
+        let https_err =
+            server_test_get(&clients, "https://missing.invalid/player_api.php", &rules_b)
+                .await
+                .expect_err("HTTPS hop without HTTPS_PROXY must resolve directly and fail closed");
         assert!(matches!(
             https_err,
             crate::engine::stream_proxy::SafeFetchError::Unresolved
         ));
+
+        // Removing proxy falls back to direct PublicOnlyDnsResolver immediately.
+        let removed_err = server_test_get(
+            &clients,
+            "http://missing.invalid/player_api.php",
+            &direct_rules,
+        )
+        .await
+        .expect_err("removing proxy must fall back to direct client");
+        assert!(matches!(
+            removed_err,
+            crate::engine::stream_proxy::SafeFetchError::Unresolved
+        ));
+
+        server_a.abort();
+        server_b.abort();
     }
 
     #[test]

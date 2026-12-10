@@ -94,8 +94,9 @@ impl Drop for LocalPlaybackState {
 
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
-    pub proxy_client: Mutex<HashMap<(bool, bool), crate::engine::stream_proxy::CachedProxyClients>>,
-    pub streaming_client: std::sync::RwLock<HashMap<(bool, bool, bool), reqwest::Client>>,
+    pub proxy_client:
+        std::sync::Mutex<HashMap<(bool, bool), crate::engine::stream_proxy::CachedProxyClients>>,
+    pub streaming_client: std::sync::RwLock<crate::engine::stream_proxy::StreamingClientCache>,
     /// Bound localhost streaming proxy port; `0` means no listener is alive.
     pub streaming_proxy_port: std::sync::atomic::AtomicU16,
     pub streaming_proxy_start_lock: Mutex<()>,
@@ -143,8 +144,10 @@ impl AppState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             settings: Mutex::new(AppSettings::default()),
-            proxy_client: Mutex::new(HashMap::new()),
-            streaming_client: std::sync::RwLock::new(HashMap::new()),
+            proxy_client: std::sync::Mutex::new(HashMap::new()),
+            streaming_client: std::sync::RwLock::new(
+                crate::engine::stream_proxy::StreamingClientCache::default(),
+            ),
             streaming_proxy_port: std::sync::atomic::AtomicU16::new(0),
             streaming_proxy_start_lock: Mutex::new(()),
             cast_state: Mutex::new(CastState::default()),

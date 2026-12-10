@@ -586,20 +586,29 @@ impl NoProxyEntry {
     }
 }
 
-fn parse_proxy_url_configured(raw: &str) -> bool {
+const MAX_CACHED_EXPLICIT_PROXY_CLIENTS: usize = 8;
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     if trimmed.contains("://") {
-        Url::parse(trimmed).is_ok_and(|parsed| {
-            matches!(
-                parsed.scheme(),
-                "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
-            ) && parsed.host().is_some()
-        })
+        Url::parse(trimmed)
+            .ok()
+            .filter(|parsed| {
+                matches!(
+                    parsed.scheme(),
+                    "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+                ) && parsed.host().is_some()
+            })
+            .map(|_| trimmed.to_string())
     } else {
-        Url::parse(&format!("http://{trimmed}")).is_ok_and(|parsed| parsed.host().is_some())
+        let candidate = format!("http://{trimmed}");
+        Url::parse(&candidate)
+            .ok()
+            .filter(|parsed| parsed.host().is_some())
+            .map(|_| candidate)
     }
 }
 
@@ -720,6 +729,37 @@ fn merge_macos_system_proxies(http: &mut String, https: &mut String) {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn apply_windows_proxy_server(raw: &str, http: &mut String, https: &mut String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.contains('=') {
+        for entry in trimmed.split(';') {
+            let entry = entry.trim();
+            if let Some((scheme, target)) = entry.split_once('=') {
+                let target = target.trim();
+                if target.is_empty() {
+                    continue;
+                }
+                if scheme.trim().eq_ignore_ascii_case("http") && http.is_empty() {
+                    *http = target.to_string();
+                } else if scheme.trim().eq_ignore_ascii_case("https") && https.is_empty() {
+                    *https = target.to_string();
+                }
+            }
+        }
+    } else {
+        if http.is_empty() {
+            *http = trimmed.to_string();
+        }
+        if https.is_empty() {
+            *https = trimmed.to_string();
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn merge_windows_system_proxies(http: &mut String, https: &mut String, no_proxy: &mut String) {
     use winreg::RegKey;
@@ -734,12 +774,7 @@ fn merge_windows_system_proxies(http: &mut String, https: &mut String, no_proxy:
         return;
     }
     if let Ok(val) = settings.get_value::<String, _>("ProxyServer") {
-        if http.is_empty() {
-            *http = val.clone();
-        }
-        if https.is_empty() {
-            *https = val;
-        }
+        apply_windows_proxy_server(&val, http, https);
     }
     if no_proxy.is_empty()
         && let Ok(val) = settings.get_value::<String, _>("ProxyOverride")
@@ -748,17 +783,21 @@ fn merge_windows_system_proxies(http: &mut String, https: &mut String, no_proxy:
     }
 }
 
-/// Mirrors `reqwest 0.13` / `hyper-util`'s `Matcher::from_system()` rules
-/// across env vars (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`) and
-/// native macOS/Windows system proxy settings so each redirect hop chooses
-/// between:
-/// - the direct client (`.no_proxy()` + `PublicOnlyDnsResolver`), or
-/// - the system-proxy client (proxy routing enabled, destination validated via
-///   `check_upstream_url`).
+/// Single authoritative proxy matcher across env vars
+/// (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`) and native
+/// macOS/Windows system proxy settings.
+///
+/// Every HTTP client disables reqwest's own implicit proxy matcher via
+/// `.no_proxy()`. For each hop, [`Self::proxy_for`] returns either:
+/// - `None`: routed through a cached `.no_proxy()` + `PublicOnlyDnsResolver`
+///   direct client (1 DNS lookup, zero DNS-rebinding gap, fails closed), or
+/// - `Some(proxy_url)`: destination explicitly validated via
+///   `check_upstream_url` and routed through a bounded-cache `.no_proxy()` +
+///   explicit `Proxy::all(proxy_url)` client.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SystemProxyRules {
-    http: bool,
-    https: bool,
+    http: Option<String>,
+    https: Option<String>,
     no_proxy: Vec<NoProxyEntry>,
 }
 
@@ -769,15 +808,17 @@ impl SystemProxyRules {
         all: Option<&str>,
         no_proxy: Option<&str>,
     ) -> Self {
-        let all_ok = all.is_some_and(parse_proxy_url_configured);
-        let http_ok = http.is_some_and(parse_proxy_url_configured) || all_ok;
-        let https_ok = https.is_some_and(parse_proxy_url_configured) || all_ok;
+        let all_url = all.and_then(normalize_proxy_url);
+        let http_url = http
+            .and_then(normalize_proxy_url)
+            .or_else(|| all_url.clone());
+        let https_url = https.and_then(normalize_proxy_url).or(all_url);
         let entries = no_proxy
             .map(|raw| raw.split(',').filter_map(NoProxyEntry::parse).collect())
             .unwrap_or_default();
         Self {
-            http: http_ok,
-            https: https_ok,
+            http: http_url,
+            https: https_url,
             no_proxy: entries,
         }
     }
@@ -804,40 +845,105 @@ impl SystemProxyRules {
         Self::from_parts(Some(&http), Some(&https), Some(&all), Some(&no_proxy))
     }
 
+    #[cfg(test)]
     pub(crate) fn has_any_proxy(&self) -> bool {
-        self.http || self.https
+        self.http.is_some() || self.https.is_some()
     }
 
-    pub(crate) fn matches(&self, url: &Url) -> bool {
-        let scheme_proxied = match url.scheme() {
-            "http" => self.http,
-            "https" => self.https,
-            _ => false,
-        };
-        if !scheme_proxied {
-            return false;
-        }
-        let Some(host) = url.host_str() else {
-            return false;
-        };
+    /// Returns the exact proxy URL for `url`, or `None` when the hop must
+    /// connect directly (no proxy configured for scheme, or matched by
+    /// `NO_PROXY`).
+    pub(crate) fn proxy_for(&self, url: &Url) -> Option<&str> {
+        let proxy_url = match url.scheme() {
+            "http" => self.http.as_deref(),
+            "https" => self.https.as_deref(),
+            _ => None,
+        }?;
+        let host = url.host_str()?;
         let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
-            !self.no_proxy.iter().any(|entry| entry.matches_ip(ip))
+        let bypassed = if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+            self.no_proxy.iter().any(|entry| entry.matches_ip(ip))
         } else {
-            !self
-                .no_proxy
+            self.no_proxy
                 .iter()
                 .any(|entry| entry.matches_domain(unbracketed))
-        }
+        };
+        (!bypassed).then_some(proxy_url)
     }
 }
 
-/// Cached direct + optional system-proxy clients sharing one cookie jar for
+/// Cached direct + bounded explicit-proxy clients sharing one cookie jar for
 /// `handle_proxy_request`.
 pub struct CachedProxyClients {
     jar: Arc<Jar>,
     direct: reqwest::Client,
-    system_proxy: Option<reqwest::Client>,
+    explicit_proxies: Vec<(String, reqwest::Client)>,
+}
+
+/// Cached cookie-less streaming clients for non-reconnecting `/stream`
+/// requests: direct clients keyed by `(accept_invalid_certs, allow_private)`
+/// plus a bounded explicit-proxy cache keyed by
+/// `(accept_invalid_certs, allow_private, proxy_url)`.
+#[derive(Default)]
+pub struct StreamingClientCache {
+    direct: std::collections::HashMap<(bool, bool), reqwest::Client>,
+    explicit_proxies: Vec<((bool, bool, String), reqwest::Client)>,
+}
+
+struct SessionProxyClients {
+    accept_invalid_certs: bool,
+    allow_private: bool,
+    jar: Arc<Jar>,
+    direct: reqwest::Client,
+    explicit_proxies: Vec<(String, reqwest::Client)>,
+}
+
+impl SessionProxyClients {
+    fn new(accept_invalid_certs: bool, allow_private: bool) -> Result<Self, SafeFetchError> {
+        let jar = Arc::new(Jar::default());
+        let direct = build_proxy_client(
+            accept_invalid_certs,
+            allow_private,
+            None,
+            Some(Arc::clone(&jar)),
+            PROXY_CONNECT_TIMEOUT,
+            PROXY_STARTUP_READ_TIMEOUT,
+        )?;
+        Ok(Self {
+            accept_invalid_certs,
+            allow_private,
+            jar,
+            direct,
+            explicit_proxies: Vec::new(),
+        })
+    }
+
+    fn client_for(&mut self, proxy_url: Option<&str>) -> Result<reqwest::Client, SafeFetchError> {
+        let Some(proxy_url) = proxy_url else {
+            return Ok(self.direct.clone());
+        };
+        if let Some((_, client)) = self
+            .explicit_proxies
+            .iter()
+            .find(|(cached, _)| cached == proxy_url)
+        {
+            return Ok(client.clone());
+        }
+        let client = build_proxy_client(
+            self.accept_invalid_certs,
+            self.allow_private,
+            Some(proxy_url),
+            Some(Arc::clone(&self.jar)),
+            PROXY_CONNECT_TIMEOUT,
+            PROXY_STARTUP_READ_TIMEOUT,
+        )?;
+        if self.explicit_proxies.len() >= MAX_CACHED_EXPLICIT_PROXY_CLIENTS {
+            self.explicit_proxies.remove(0);
+        }
+        self.explicit_proxies
+            .push((proxy_url.to_string(), client.clone()));
+        Ok(client)
+    }
 }
 
 async fn is_safe_upstream_url(url: &str, allow_private: bool) -> bool {
@@ -889,8 +995,8 @@ where
     F: Fn(&str) -> reqwest::RequestBuilder,
 {
     let check_all_hops = SystemProxyRules {
-        http: true,
-        https: true,
+        http: Some("http://127.0.0.1:1".to_string()),
+        https: Some("http://127.0.0.1:1".to_string()),
         no_proxy: Vec::new(),
     };
     fetch_with_hop_validation_routed(url, allow_private, &check_all_hops, false, |target, _| {
@@ -900,14 +1006,16 @@ where
 }
 
 /// Per-hop routed fetch validating every redirect hop against the private-IP
-/// blocklist while selecting the right client for each hop:
-/// - Direct hops (no proxy configured, `NO_PROXY` match, or non-matching
-///   scheme) use the direct client (`.no_proxy()` + [`PublicOnlyDnsResolver`]
-///   when `!allow_private`), validating DNS once at connect time with zero
-///   DNS-rebinding gap.
-/// - Proxied hops validate the destination explicitly via [`check_upstream_url`]
-///   and use the system-proxy client (without `PublicOnlyDnsResolver`, so
-///   private-IP corporate/local proxies stay reachable).
+/// blocklist using [`SystemProxyRules`] as the single authoritative proxy
+/// matcher:
+/// - Direct hops (`proxy_for == None`: no proxy configured, `NO_PROXY` match,
+///   or non-matching scheme) use a `.no_proxy()` + [`PublicOnlyDnsResolver`]
+///   client (when `!allow_private`), validating DNS once at connect time with
+///   zero DNS-rebinding gap.
+/// - Proxied hops (`proxy_for == Some(proxy_url)`) validate the destination
+///   explicitly via [`check_upstream_url`] and use a `.no_proxy()` + explicit
+///   `Proxy::all(proxy_url)` client, so reqwest never runs a second/stale
+///   matcher and private-IP corporate/local proxies stay reachable.
 /// - When `carry_redirect_cookies` is `true`, cookies set on 3xx responses are
 ///   forwarded across both direct and proxied hops strictly within this single
 ///   request via a request-local [`reqwest::cookie::Jar`].
@@ -919,17 +1027,17 @@ pub(crate) async fn fetch_with_hop_validation_routed<F>(
     mut build_request: F,
 ) -> Result<reqwest::Response, SafeFetchError>
 where
-    F: FnMut(&str, bool) -> Result<reqwest::RequestBuilder, SafeFetchError>,
+    F: FnMut(&str, Option<&str>) -> Result<reqwest::RequestBuilder, SafeFetchError>,
 {
     let mut current = url.to_string();
     let cookie_jar = carry_redirect_cookies.then(Jar::default);
     for _ in 0..=MAX_REDIRECT_HOPS {
         let parsed = validate_url_scheme_and_literal(&current, allow_private)?;
-        let hop_uses_proxy = proxy_rules.matches(&parsed);
-        if !allow_private && hop_uses_proxy {
+        let hop_proxy_url = proxy_rules.proxy_for(&parsed);
+        if !allow_private && hop_proxy_url.is_some() {
             check_upstream_url(&current, false).await?;
         }
-        let mut req = build_request(&current, hop_uses_proxy)?;
+        let mut req = build_request(&current, hop_proxy_url)?;
         if let Some(jar) = &cookie_jar
             && let Some(cookie_hdr) = jar.cookies(&parsed)
         {
@@ -1017,24 +1125,6 @@ pub async fn handle_proxy_request(
     };
 
     let proxy_rules = SystemProxyRules::from_system();
-    let (direct_client, system_proxy_client) = match get_or_create_proxy_clients(
-        state.inner(),
-        accept_invalid_certs,
-        allow_private,
-        proxy_rules.has_any_proxy(),
-    )
-    .await
-    {
-        Ok(clients) => clients,
-        Err(err) => {
-            log::error!(
-                "Stream proxy: failed to build HTTP client: {}",
-                err.into_message()
-            );
-            return error_response(502, "Upstream proxy unavailable");
-        }
-    };
-
     let user_agent_header = HeaderValue::from_str(&user_agent)
         .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
     let upstream_response = match fetch_with_hop_validation_routed(
@@ -1042,12 +1132,13 @@ pub async fn handle_proxy_request(
         allow_private,
         &proxy_rules,
         false,
-        |target, use_proxy| {
-            let client = if use_proxy {
-                system_proxy_client.as_ref().unwrap_or(&direct_client)
-            } else {
-                &direct_client
-            };
+        |target, proxy_url| {
+            let client = get_or_create_proxy_client(
+                state.inner(),
+                accept_invalid_certs,
+                allow_private,
+                proxy_url,
+            )?;
             let mut req_builder = client
                 .get(target)
                 .header(USER_AGENT, user_agent_header.clone())
@@ -1213,7 +1304,7 @@ fn error_response(status: u16, message: &str) -> tauri::http::Response<Vec<u8>> 
 fn build_proxy_client(
     accept_invalid_certs: bool,
     allow_private: bool,
-    use_system_proxy: bool,
+    explicit_proxy_url: Option<&str>,
     cookie_jar: Option<Arc<Jar>>,
     connect_timeout: std::time::Duration,
     read_timeout: std::time::Duration,
@@ -1222,79 +1313,86 @@ fn build_proxy_client(
         .danger_accept_invalid_certs(accept_invalid_certs)
         // Redirects are followed manually in fetch_with_hop_validation_routed so
         // each hop is re-checked against the private-network blocklist and
-        // routed through direct vs system-proxy client per hop.
+        // routed through direct vs explicit-proxy client per hop.
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)
+        // Always disable reqwest's implicit system-proxy matcher so
+        // `SystemProxyRules` is the single authoritative matcher and direct
+        // connections can never occur without `PublicOnlyDnsResolver`.
+        .no_proxy()
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout);
     if let Some(jar) = cookie_jar {
         builder = builder.cookie_provider(jar);
     }
-    if !use_system_proxy {
-        // Direct mode: force no proxy so PublicOnlyDnsResolver cannot be
-        // bypassed by OS/env proxy settings and always validates the exact
-        // destination IP hyper dials.
-        builder = builder.no_proxy();
-        if !allow_private {
-            builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
-        }
+    if let Some(proxy_url) = explicit_proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(SafeFetchError::Request)?;
+        builder = builder.proxy(proxy);
+    } else if !allow_private {
+        builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
     }
     builder.build().map_err(SafeFetchError::Request)
 }
 
-async fn get_or_create_proxy_clients(
+fn get_or_create_proxy_client(
     state: &AppState,
     accept_invalid_certs: bool,
     allow_private: bool,
-    need_system_proxy: bool,
-) -> Result<(reqwest::Client, Option<reqwest::Client>), SafeFetchError> {
+    explicit_proxy_url: Option<&str>,
+) -> Result<reqwest::Client, SafeFetchError> {
     let key = (accept_invalid_certs, allow_private);
-    let mut guard = state.proxy_client.lock().await;
-    if let Some(entry) = guard.get_mut(&key) {
-        if need_system_proxy && entry.system_proxy.is_none() {
-            entry.system_proxy = Some(build_proxy_client(
-                accept_invalid_certs,
-                allow_private,
-                true,
-                Some(Arc::clone(&entry.jar)),
-                PROXY_CONNECT_TIMEOUT,
-                PROXY_BUFFERED_READ_TIMEOUT,
-            )?);
-        }
-        return Ok((entry.direct.clone(), entry.system_proxy.clone()));
-    }
-
-    let jar = Arc::new(Jar::default());
-    let direct = build_proxy_client(
-        accept_invalid_certs,
-        allow_private,
-        false,
-        Some(Arc::clone(&jar)),
-        PROXY_CONNECT_TIMEOUT,
-        PROXY_BUFFERED_READ_TIMEOUT,
-    )?;
-    let system_proxy = if need_system_proxy {
-        Some(build_proxy_client(
+    let mut guard = state
+        .proxy_client
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = if let Some(entry) = guard.get_mut(&key) {
+        entry
+    } else {
+        let jar = Arc::new(Jar::default());
+        let direct = build_proxy_client(
             accept_invalid_certs,
             allow_private,
-            true,
+            None,
             Some(Arc::clone(&jar)),
             PROXY_CONNECT_TIMEOUT,
             PROXY_BUFFERED_READ_TIMEOUT,
-        )?)
-    } else {
-        None
+        )?;
+        guard.insert(
+            key,
+            CachedProxyClients {
+                jar,
+                direct,
+                explicit_proxies: Vec::new(),
+            },
+        );
+        guard.get_mut(&key).expect("just inserted")
     };
 
-    guard.insert(
-        key,
-        CachedProxyClients {
-            jar,
-            direct: direct.clone(),
-            system_proxy: system_proxy.clone(),
-        },
-    );
-    Ok((direct, system_proxy))
+    let Some(proxy_url) = explicit_proxy_url else {
+        return Ok(entry.direct.clone());
+    };
+    if let Some((_, client)) = entry
+        .explicit_proxies
+        .iter()
+        .find(|(cached, _)| cached == proxy_url)
+    {
+        return Ok(client.clone());
+    }
+    let client = build_proxy_client(
+        accept_invalid_certs,
+        allow_private,
+        Some(proxy_url),
+        Some(Arc::clone(&entry.jar)),
+        PROXY_CONNECT_TIMEOUT,
+        PROXY_BUFFERED_READ_TIMEOUT,
+    )?;
+    if entry.explicit_proxies.len() >= MAX_CACHED_EXPLICIT_PROXY_CLIENTS {
+        entry.explicit_proxies.remove(0);
+    }
+    entry
+        .explicit_proxies
+        .push((proxy_url.to_string(), client.clone()));
+    Ok(client)
 }
 
 /// Cached cookie-less streaming client for non-reconnecting `/stream` requests.
@@ -1304,25 +1402,53 @@ fn get_or_create_streaming_client(
     state: &AppState,
     accept_invalid_certs: bool,
     allow_private: bool,
-    use_system_proxy: bool,
+    explicit_proxy_url: Option<&str>,
 ) -> Result<reqwest::Client, SafeFetchError> {
-    let key = (accept_invalid_certs, allow_private, use_system_proxy);
-    if let Ok(guard) = state.streaming_client.read()
-        && let Some(client) = guard.get(&key)
-    {
-        return Ok(client.clone());
+    let direct_key = (accept_invalid_certs, allow_private);
+    if let Ok(guard) = state.streaming_client.read() {
+        match explicit_proxy_url {
+            None => {
+                if let Some(client) = guard.direct.get(&direct_key) {
+                    return Ok(client.clone());
+                }
+            }
+            Some(proxy_url) => {
+                if let Some((_, client)) = guard.explicit_proxies.iter().find(|((a, p, u), _)| {
+                    *a == accept_invalid_certs && *p == allow_private && u == proxy_url
+                }) {
+                    return Ok(client.clone());
+                }
+            }
+        }
     }
 
     let client = build_proxy_client(
         accept_invalid_certs,
         allow_private,
-        use_system_proxy,
+        explicit_proxy_url,
         None,
         PROXY_CONNECT_TIMEOUT,
         PROXY_STARTUP_READ_TIMEOUT,
     )?;
     if let Ok(mut guard) = state.streaming_client.write() {
-        guard.insert(key, client.clone());
+        match explicit_proxy_url {
+            None => {
+                guard.direct.insert(direct_key, client.clone());
+            }
+            Some(proxy_url) => {
+                if !guard.explicit_proxies.iter().any(|((a, p, u), _)| {
+                    *a == accept_invalid_certs && *p == allow_private && u == proxy_url
+                }) {
+                    if guard.explicit_proxies.len() >= MAX_CACHED_EXPLICIT_PROXY_CLIENTS {
+                        guard.explicit_proxies.remove(0);
+                    }
+                    guard.explicit_proxies.push((
+                        (accept_invalid_certs, allow_private, proxy_url.to_string()),
+                        client.clone(),
+                    ));
+                }
+            }
+        }
     }
     Ok(client)
 }
@@ -2242,86 +2368,47 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
 
                 // Non-reconnecting requests (such as ffprobe/ffmpeg probes)
                 // reuse cached cookie-less streaming clients (direct with
-                // `.no_proxy()` + `PublicOnlyDnsResolver`, and system-proxy when
-                // a hop matches system/env proxy rules) and carry redirect
-                // cookies locally per request. Reconnecting playback sessions
-                // isolate cookies in a per-session `Arc<Jar>` shared across
-                // direct and proxied hops.
-                let proxy_rules = SystemProxyRules::from_system();
-                let clients_result: Result<
-                    (reqwest::Client, Option<reqwest::Client>),
-                    SafeFetchError,
-                > = if reconnect {
-                    let session_jar = Arc::new(Jar::default());
-                    let direct = build_proxy_client(
-                        accept_invalid_certs,
-                        allow_private,
-                        false,
-                        Some(Arc::clone(&session_jar)),
-                        PROXY_CONNECT_TIMEOUT,
-                        PROXY_STARTUP_READ_TIMEOUT,
-                    );
-                    direct.and_then(|direct| {
-                        let proxied = if proxy_rules.has_any_proxy() {
-                            Some(build_proxy_client(
-                                accept_invalid_certs,
-                                allow_private,
-                                true,
-                                Some(session_jar),
-                                PROXY_CONNECT_TIMEOUT,
-                                PROXY_STARTUP_READ_TIMEOUT,
-                            )?)
-                        } else {
-                            None
-                        };
-                        Ok((direct, proxied))
-                    })
-                } else {
-                    get_or_create_streaming_client(
-                        state,
-                        accept_invalid_certs,
-                        allow_private,
-                        false,
-                    )
-                    .and_then(|direct| {
-                        let proxied = if proxy_rules.has_any_proxy() {
-                            Some(get_or_create_streaming_client(
-                                state,
-                                accept_invalid_certs,
-                                allow_private,
-                                true,
-                            )?)
-                        } else {
-                            None
-                        };
-                        Ok((direct, proxied))
-                    })
-                };
-                let (direct_client, system_proxy_client) = match clients_result {
-                    Ok(clients) => clients,
-                    Err(err) => {
-                        log::error!(
-                            "[StreamProxy] Failed to build upstream client for {}: {}",
-                            redact_url(&url),
-                            err.into_message()
-                        );
-                        let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 24\r\n\r\nUpstream proxy unavailable";
-                        let _ = socket.write_all(response.as_bytes()).await;
-                        return;
+                // `.no_proxy()` + `PublicOnlyDnsResolver`, or bounded explicit
+                // `Proxy::all(proxy_url)` clients matched by a fresh
+                // `SystemProxyRules` snapshot) and carry redirect cookies
+                // locally per request. Reconnecting playback sessions isolate
+                // cookies in a per-session `Arc<Jar>` shared across direct and
+                // explicit-proxy hops.
+                let mut session_clients = if reconnect {
+                    match SessionProxyClients::new(accept_invalid_certs, allow_private) {
+                        Ok(clients) => Some(clients),
+                        Err(err) => {
+                            log::error!(
+                                "[StreamProxy] Failed to build upstream client for {}: {}",
+                                redact_url(&url),
+                                err.into_message()
+                            );
+                            let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 24\r\n\r\nUpstream proxy unavailable";
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            return;
+                        }
                     }
+                } else {
+                    None
                 };
 
+                let proxy_rules = SystemProxyRules::from_system();
                 let carry_redirect_cookies = !reconnect;
                 let response = match fetch_with_hop_validation_routed(
                     &url,
                     allow_private,
                     &proxy_rules,
                     carry_redirect_cookies,
-                    |target, use_proxy| {
-                        let client = if use_proxy {
-                            system_proxy_client.as_ref().unwrap_or(&direct_client)
+                    |target, proxy_url| {
+                        let client = if let Some(session) = session_clients.as_mut() {
+                            session.client_for(proxy_url)?
                         } else {
-                            &direct_client
+                            get_or_create_streaming_client(
+                                state,
+                                accept_invalid_certs,
+                                allow_private,
+                                proxy_url,
+                            )?
                         };
                         Ok(client.get(target).header(USER_AGENT, user_agent.clone()))
                     },
@@ -2487,17 +2574,17 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                             telemetry.record("proxy_reconnect");
                             telemetry.flush();
                         }
+                        let reconnect_proxy_rules = SystemProxyRules::from_system();
                         match fetch_with_hop_validation_routed(
                             &url,
                             allow_private,
-                            &proxy_rules,
+                            &reconnect_proxy_rules,
                             false,
-                            |target, use_proxy| {
-                                let client = if use_proxy {
-                                    system_proxy_client.as_ref().unwrap_or(&direct_client)
-                                } else {
-                                    &direct_client
-                                };
+                            |target, proxy_url| {
+                                let client = session_clients
+                                    .as_mut()
+                                    .expect("reconnect session clients must exist")
+                                    .client_for(proxy_url)?;
                                 Ok(client.get(target).header(USER_AGENT, user_agent.clone()))
                             },
                         )
@@ -3158,7 +3245,7 @@ segment.ts
         let client = build_proxy_client(
             false,
             true,
-            false,
+            None,
             Some(Arc::new(Jar::default())),
             Duration::from_secs(1),
             read_timeout,
@@ -3200,7 +3287,7 @@ segment.ts
         let client = build_proxy_client(
             false,
             true,
-            false,
+            None,
             Some(Arc::new(Jar::default())),
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -3244,7 +3331,7 @@ segment.ts
         let client = build_proxy_client(
             false,
             true,
-            false,
+            None,
             Some(Arc::new(Jar::default())),
             Duration::from_secs(1),
             read_timeout,
@@ -3286,7 +3373,7 @@ segment.ts
         let client = build_proxy_client(
             false,
             true,
-            false,
+            None,
             Some(Arc::new(Jar::default())),
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -3718,7 +3805,7 @@ segment.ts
         });
 
         let state = AppState::new();
-        let client = get_or_create_streaming_client(&state, false, true, false)
+        let client = get_or_create_streaming_client(&state, false, true, None)
             .expect("streaming client should build");
         let rules = SystemProxyRules::default();
 
@@ -3765,7 +3852,7 @@ segment.ts
         let client = build_proxy_client(
             false,
             false,
-            false,
+            None,
             None,
             Duration::from_secs(1),
             Duration::from_secs(1),
@@ -3804,29 +3891,80 @@ segment.ts
             Some("direct.example, .internal.lan, 10.0.0.0/8, [2001:db8::]/32, 198.51.100.7"),
         );
         assert!(rules.has_any_proxy());
-        assert!(rules.matches(&Url::parse("http://8.8.8.8/live.ts").unwrap()));
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap()),
+            Some("http://127.0.0.1:8080")
+        );
         // Scheme mismatch: only HTTP_PROXY is configured, so HTTPS stays direct.
-        assert!(!rules.matches(&Url::parse("https://8.8.8.8/live.ts").unwrap()));
+        assert_eq!(
+            rules.proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap()),
+            None
+        );
         // NO_PROXY domain + subdomain boundaries.
-        assert!(!rules.matches(&Url::parse("http://direct.example/live.ts").unwrap()));
-        assert!(!rules.matches(&Url::parse("http://sub.direct.example/live.ts").unwrap()));
-        assert!(rules.matches(&Url::parse("http://notdirect.example/live.ts").unwrap()));
-        assert!(!rules.matches(&Url::parse("http://internal.lan/live.ts").unwrap()));
-        assert!(!rules.matches(&Url::parse("http://api.internal.lan/live.ts").unwrap()));
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://direct.example/live.ts").unwrap()),
+            None
+        );
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://sub.direct.example/live.ts").unwrap()),
+            None
+        );
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://notdirect.example/live.ts").unwrap()),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://internal.lan/live.ts").unwrap()),
+            None
+        );
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://api.internal.lan/live.ts").unwrap()),
+            None
+        );
         // NO_PROXY IPv4 exact, IPv4 CIDR, IPv6 CIDR.
-        assert!(!rules.matches(&Url::parse("http://10.1.2.3/live.ts").unwrap()));
-        assert!(!rules.matches(&Url::parse("http://198.51.100.7/live.ts").unwrap()));
-        assert!(rules.matches(&Url::parse("http://198.51.100.8/live.ts").unwrap()));
-        assert!(!rules.matches(&Url::parse("http://[2001:db8::1]/live.ts").unwrap()));
-        assert!(rules.matches(&Url::parse("http://[2001:db9::1]/live.ts").unwrap()));
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://10.1.2.3/live.ts").unwrap()),
+            None
+        );
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://198.51.100.7/live.ts").unwrap()),
+            None
+        );
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://198.51.100.8/live.ts").unwrap()),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://[2001:db8::1]/live.ts").unwrap()),
+            None
+        );
+        assert_eq!(
+            rules.proxy_for(&Url::parse("http://[2001:db9::1]/live.ts").unwrap()),
+            Some("http://127.0.0.1:8080")
+        );
 
         // Wildcard NO_PROXY forces every hop direct.
         let all_bypass =
             SystemProxyRules::from_parts(None, None, Some("socks5h://127.0.0.1:1080"), Some("*"));
-        assert!(!all_bypass.matches(&Url::parse("http://8.8.8.8/live.ts").unwrap()));
-        assert!(!all_bypass.matches(&Url::parse("https://8.8.8.8/live.ts").unwrap()));
+        assert_eq!(
+            all_bypass.proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap()),
+            None
+        );
+        assert_eq!(
+            all_bypass.proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap()),
+            None
+        );
 
-        // Windows ProxyOverride normalization.
+        // Windows ProxyServer and ProxyOverride normalization.
+        let mut win_http = String::new();
+        let mut win_https = String::new();
+        apply_windows_proxy_server(
+            "http=127.0.0.1:8080;https=127.0.0.1:8443",
+            &mut win_http,
+            &mut win_https,
+        );
+        assert_eq!(win_http, "127.0.0.1:8080");
+        assert_eq!(win_https, "127.0.0.1:8443");
         assert_eq!(
             normalize_windows_proxy_override("*.local;10.*;192.168.1.5"),
             "local,10.0.0.0/8,192.168.1.5"
@@ -3835,14 +3973,14 @@ segment.ts
 
     #[tokio::test]
     async fn proxy_configured_client_reaches_private_proxy_while_direct_hops_stay_dns_guarded() {
-        // Local mock HTTP proxy listening on loopback (127.0.0.1).
-        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = proxy_listener.local_addr().unwrap();
-        let proxied_targets = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let proxied_s = Arc::clone(&proxied_targets);
-        let proxy_server = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = proxy_listener.accept().await {
-                let targets = Arc::clone(&proxied_s);
+        // Local mock HTTP proxy A listening on loopback (127.0.0.1).
+        let proxy_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_a_addr = proxy_a_listener.local_addr().unwrap();
+        let proxied_a_targets = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let proxied_a_s = Arc::clone(&proxied_a_targets);
+        let proxy_a_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = proxy_a_listener.accept().await {
+                let targets = Arc::clone(&proxied_a_s);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -3875,7 +4013,7 @@ segment.ts
                     } else {
                         let _ = socket
                             .write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfrom-a",
                             )
                             .await;
                     }
@@ -3883,62 +4021,75 @@ segment.ts
             }
         });
 
-        // HTTP_PROXY set, NO HTTPS_PROXY, NO_PROXY excludes `direct.invalid`.
-        let proxy_rules = SystemProxyRules::from_parts(
-            Some(&format!("http://{proxy_addr}")),
+        // Second mock HTTP proxy B to verify live proxy reconfiguration never
+        // reuses a stale cached proxy client (S16).
+        let proxy_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_b_addr = proxy_b_listener.local_addr().unwrap();
+        let proxied_b_targets = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let proxied_b_s = Arc::clone(&proxied_b_targets);
+        let proxy_b_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = proxy_b_listener.accept().await {
+                let targets = Arc::clone(&proxied_b_s);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    targets.lock().unwrap().push(target);
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfrom-b",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let state = AppState::new();
+        let rules_a = SystemProxyRules::from_parts(
+            Some(&format!("http://{proxy_a_addr}")),
             None,
             None,
             Some("direct.invalid"),
         );
-        let direct_client = build_proxy_client(
-            false,
-            false,
-            false,
-            None,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-        )
-        .expect("direct client should build");
-        let proxy_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(2))
-            .build()
-            .expect("proxy client should build");
 
         let direct_hops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let proxy_hops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let route = |target: &str, use_proxy: bool| {
-            if use_proxy {
+        let route_with_state = |target: &str, proxy_url: Option<&str>| {
+            if proxy_url.is_some() {
                 proxy_hops.fetch_add(1, Ordering::Relaxed);
-                Ok(proxy_client.get(target))
             } else {
                 direct_hops.fetch_add(1, Ordering::Relaxed);
-                Ok(direct_client.get(target))
             }
+            let client = get_or_create_streaming_client(&state, false, false, proxy_url)?;
+            Ok(client.get(target))
         };
 
-        // 1. Public HTTP destination reaches the private-IP HTTP proxy without
-        //    PublicOnlyDnsResolver rejecting the proxy address.
-        let ok = fetch_with_hop_validation_routed(
+        // 1. Public HTTP destination reaches private-IP proxy A via explicit Proxy::all.
+        let ok_a = fetch_with_hop_validation_routed(
             "http://8.8.8.8/live.ts",
             false,
-            &proxy_rules,
+            &rules_a,
             false,
-            &route,
+            &route_with_state,
         )
         .await
-        .expect("public destination through local proxy should succeed");
-        assert_eq!(ok.status().as_u16(), 200);
+        .expect("public destination through proxy A should succeed");
+        assert_eq!(ok_a.status().as_u16(), 200);
+        assert_eq!(ok_a.text().await.unwrap(), "from-a");
 
         // 2. Private destination is blocked before touching the proxy.
         let blocked = fetch_with_hop_validation_routed(
             "http://127.0.0.1:9/secret",
             false,
-            &proxy_rules,
+            &rules_a,
             false,
-            &route,
+            &route_with_state,
         )
         .await
         .expect_err("private destination must be blocked even with proxy configured");
@@ -3948,9 +4099,9 @@ segment.ts
         let blocked_hop = fetch_with_hop_validation_routed(
             "http://8.8.8.8/redirect-private",
             false,
-            &proxy_rules,
+            &rules_a,
             false,
-            &route,
+            &route_with_state,
         )
         .await
         .expect_err("redirect to private host via proxy must be blocked");
@@ -3961,9 +4112,9 @@ segment.ts
         let no_proxy_hop = fetch_with_hop_validation_routed(
             "http://8.8.8.8/redirect-no-proxy",
             false,
-            &proxy_rules,
+            &rules_a,
             false,
-            &route,
+            &route_with_state,
         )
         .await
         .expect_err("NO_PROXY host must route through direct PublicOnlyDnsResolver");
@@ -3974,9 +4125,9 @@ segment.ts
         let https_hop = fetch_with_hop_validation_routed(
             "http://8.8.8.8/redirect-https-direct",
             false,
-            &proxy_rules,
+            &rules_a,
             false,
-            &route,
+            &route_with_state,
         )
         .await
         .expect_err(
@@ -3984,18 +4135,56 @@ segment.ts
         );
         assert!(matches!(https_hop, SafeFetchError::Unresolved));
 
-        proxy_server.abort();
+        // 6. Changing HTTP_PROXY from proxy A to proxy B on the SAME AppState
+        //    immediately selects proxy B's explicit client without reusing stale proxy A.
+        let rules_b =
+            SystemProxyRules::from_parts(Some(&format!("http://{proxy_b_addr}")), None, None, None);
+        let ok_b = fetch_with_hop_validation_routed(
+            "http://8.8.8.8/live.ts",
+            false,
+            &rules_b,
+            false,
+            &route_with_state,
+        )
+        .await
+        .expect("updated proxy B should be used immediately");
+        assert_eq!(ok_b.status().as_u16(), 200);
+        assert_eq!(ok_b.text().await.unwrap(), "from-b");
+
+        // 7. Removing HTTP_PROXY on the SAME AppState immediately falls back to
+        //    the cached direct `.no_proxy()` + `PublicOnlyDnsResolver` client.
+        let rules_none = SystemProxyRules::default();
+        let after_removal = fetch_with_hop_validation_routed(
+            "http://missing.invalid/live.ts",
+            false,
+            &rules_none,
+            false,
+            &route_with_state,
+        )
+        .await
+        .expect_err("removing proxy must fall back to direct PublicOnlyDnsResolver");
+        assert!(matches!(after_removal, SafeFetchError::Unresolved));
+
+        proxy_a_server.abort();
+        proxy_b_server.abort();
         assert_eq!(
             direct_hops.load(Ordering::Relaxed),
-            2,
-            "both NO_PROXY and scheme-mismatch hops must use the direct guarded client"
+            3,
+            "NO_PROXY, scheme-mismatch, and post-removal hops must use the direct guarded client"
         );
-        assert_eq!(proxy_hops.load(Ordering::Relaxed), 4);
-        let seen = proxied_targets.lock().unwrap().clone();
+        assert_eq!(proxy_hops.load(Ordering::Relaxed), 5);
+        let seen_a = proxied_a_targets.lock().unwrap().clone();
+        let seen_b = proxied_b_targets.lock().unwrap().clone();
+        assert_eq!(seen_b.len(), 1);
         assert!(
-            seen.iter()
+            seen_a
+                .iter()
                 .all(|t| !t.contains("direct.invalid") && !t.contains("missing.invalid")),
-            "direct hops must never be forwarded to the HTTP proxy, saw: {seen:?}"
+            "direct hops must never be forwarded to proxy A, saw: {seen_a:?}"
+        );
+        assert!(
+            seen_b.iter().all(|t| !t.contains("missing.invalid")),
+            "post-removal hop must never be forwarded to proxy B, saw: {seen_b:?}"
         );
     }
 
