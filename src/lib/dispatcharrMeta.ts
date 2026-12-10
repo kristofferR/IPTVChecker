@@ -288,20 +288,34 @@ export function loadDispatcharrModule(): Promise<DispatcharrModule> {
   return dispatcharrModulePromise;
 }
 
+export function hasDispatcharrWriteInFlight(
+  rowStates: Record<number, { kind: string } | undefined>,
+): boolean {
+  return Object.values(rowStates).some((row) => row?.kind === "writing");
+}
+
 export type DispatcharrScanLinkResult<TState> =
-  | { kind: "ok"; linked: number[] | null; freshState: TState }
+  | {
+      kind: "ok";
+      linked: number[] | null;
+      freshState: TState;
+      dispatcharrMod: Pick<DispatcharrModule, "dispatcharrLinkedIndices">;
+    }
   | { kind: "stale" }
+  | { kind: "writing" }
   | { kind: "load_failed"; error: unknown };
 
 /**
  * Loads the full Dispatcharr module for a scan and revalidates the committed
- * playlist and scan guards against fresh store state after the async import.
+ * playlist generation and scan guards against fresh store state after the async import.
  */
 export async function resolveDispatcharrLinkedForScan<
   TState extends {
     playlist: PlaylistPreview | null;
+    playlistSourceGeneration: number;
     resultChunks: ResultChunks;
     dispatcharrOrders: Record<number, number[]>;
+    dispatcharrRowStates: Record<number, { kind: string } | undefined>;
     scanState: string;
     archiveVerifyRun: unknown;
     archiveGuideTestRunning: boolean;
@@ -309,6 +323,7 @@ export async function resolveDispatcharrLinkedForScan<
     sampleCaptureActive: boolean;
   },
 >(options: {
+  initialSourceGeneration: number;
   initialSourceIdentity: string | null;
   getState: () => TState;
   isScanActive: (scanState: TState["scanState"]) => boolean;
@@ -328,6 +343,7 @@ export async function resolveDispatcharrLinkedForScan<
     : null;
   if (
     !freshState.playlist ||
+    freshState.playlistSourceGeneration !== options.initialSourceGeneration ||
     freshIdentity !== options.initialSourceIdentity ||
     options.isScanActive(freshState.scanState) ||
     freshState.archiveVerifyRun != null ||
@@ -338,8 +354,129 @@ export async function resolveDispatcharrLinkedForScan<
     return { kind: "stale" };
   }
 
+  if (hasDispatcharrWriteInFlight(freshState.dispatcharrRowStates)) {
+    return { kind: "writing" };
+  }
+
   const linked = hasDispatcharrSource(freshState.playlist, freshState.resultChunks)
     ? mod.dispatcharrLinkedIndices(freshState.resultChunks, freshState.dispatcharrOrders)
     : null;
-  return { kind: "ok", linked, freshState };
+  return { kind: "ok", linked, freshState, dispatcharrMod: mod };
+}
+
+export interface FinalizeScanLaunchState {
+  playlist: PlaylistPreview | null;
+  playlistSourceGeneration: number;
+  resultChunks: ResultChunks;
+  dispatcharrOrders: Record<number, number[]>;
+  dispatcharrRowStates: Record<number, { kind: string } | undefined>;
+  scanState: string;
+  archiveVerifyRun: unknown;
+  archiveGuideTestRunning: boolean;
+  runningArchiveProbeCount: number;
+  sampleCaptureActive: boolean;
+  channelSearch: string;
+  groupFilter: string;
+  settings: AppSettings;
+}
+
+export type FinalizeScanLaunchResult<TState extends FinalizeScanLaunchState> =
+  | {
+      kind: "ready";
+      state: TState;
+      playlist: PlaylistPreview;
+      linked: number[] | null;
+      effectiveSelection: number[];
+    }
+  | { kind: "stale" }
+  | { kind: "writing" }
+  | { kind: "blocked_playback" }
+  | { kind: "reload_to_scan_linked" }
+  | { kind: "selected_streams_removed" };
+
+/**
+ * Synchronously revalidates the committed source generation and every scan
+ * guard immediately before calling `scan.start(...)` with zero intervening
+ * `await`s, computing the scan selection from that exact store snapshot.
+ */
+export function finalizeScanLaunch<TState extends FinalizeScanLaunchState>(options: {
+  initialSourceGeneration: number;
+  initialSourceIdentity: string | null;
+  explicitSelection: number[];
+  dispatcharrMod: Pick<DispatcharrModule, "dispatcharrLinkedIndices"> | null;
+  getState: () => TState;
+  isScanActive: (scanState: TState["scanState"]) => boolean;
+  playbackHoldsProvider: () => boolean;
+}): FinalizeScanLaunchResult<TState> {
+  const checkPureGuards = (state: TState): "ok" | "stale" | "writing" => {
+    const playlist = state.playlist;
+    const identity = playlist ? (playlist.source_identity ?? playlist.file_path) : null;
+    if (
+      !playlist ||
+      state.playlistSourceGeneration !== options.initialSourceGeneration ||
+      identity !== options.initialSourceIdentity ||
+      options.isScanActive(state.scanState) ||
+      state.archiveVerifyRun != null ||
+      state.archiveGuideTestRunning ||
+      state.runningArchiveProbeCount > 0 ||
+      state.sampleCaptureActive
+    ) {
+      return "stale";
+    }
+    if (hasDispatcharrWriteInFlight(state.dispatcharrRowStates)) {
+      return "writing";
+    }
+    return "ok";
+  };
+
+  const preConfirm = checkPureGuards(options.getState());
+  if (preConfirm !== "ok") {
+    return { kind: preConfirm };
+  }
+
+  if (options.playbackHoldsProvider()) {
+    return { kind: "blocked_playback" };
+  }
+
+  const finalState = options.getState();
+  const postConfirm = checkPureGuards(finalState);
+  if (postConfirm !== "ok") {
+    return { kind: postConfirm };
+  }
+
+  const playlist = finalState.playlist!;
+  const needsDispatcharrLinks = hasDispatcharrSource(playlist, finalState.resultChunks);
+  if (needsDispatcharrLinks && !options.dispatcharrMod) {
+    return { kind: "stale" };
+  }
+  const linked =
+    needsDispatcharrLinks && options.dispatcharrMod
+      ? options.dispatcharrMod.dispatcharrLinkedIndices(
+          finalState.resultChunks,
+          finalState.dispatcharrOrders,
+        )
+      : null;
+
+  const linkedSet = linked ? new Set(linked) : null;
+  const effectiveSelection =
+    options.explicitSelection.length > 0
+      ? linkedSet
+        ? options.explicitSelection.filter((index) => linkedSet.has(index))
+        : options.explicitSelection
+      : (linked ?? []);
+
+  if (linked && linked.length === 0 && options.explicitSelection.length === 0) {
+    return { kind: "reload_to_scan_linked" };
+  }
+  if (options.explicitSelection.length > 0 && effectiveSelection.length === 0) {
+    return { kind: "selected_streams_removed" };
+  }
+
+  return {
+    kind: "ready",
+    state: finalState,
+    playlist,
+    linked,
+    effectiveSelection,
+  };
 }

@@ -235,17 +235,33 @@ export class LazyCastActionQueue {
 
 export type NativeCastReadiness = "unknown" | "active" | "stopped";
 
+export type NativeCastProbeResult =
+  | { status: "active" }
+  | { status: "stopped" }
+  | { status: "unknown"; error: unknown };
+
 export type CastStopOutcome =
   | { kind: "ready" }
   | { kind: "aborted_stale" }
   | { kind: "failed"; error: unknown };
+
+export type ConnectionCastCheckOutcome =
+  | { kind: "active" }
+  | { kind: "ready" }
+  | { kind: "aborted_stale" }
+  | { kind: "unknown"; error: unknown };
 
 /**
  * Tracks native Chromecast session readiness (`"unknown" | "active" | "stopped"`)
  * across cold start and webview reload before `PlaybackRuntime` mounts.
  *
  * - Coalesces concurrent `getCastStatus()` calls into a single in-flight probe.
- * - Never marks a rejected `getCastStatus()` probe as `"stopped"` (stays `"unknown"`).
+ * - Versions every authoritative observation (`syncFromRuntime`, `markActive`,
+ *   `markStopped`, `stopCast` settlement) so a delayed `null` probe reply can
+ *   never overwrite a newer `"active"` observation.
+ * - Fails closed when `getCastStatus()` rejects: readiness stays `"unknown"`,
+ *   `ensureStoppedForAction` returns `{ kind: "failed", error }`, and
+ *   `checkActiveForConnection` returns `{ kind: "unknown", error }`.
  * - Checks `isStillCurrent()` before and after `stopCast()` so stale actions
  *   never stop a cast for an old playlist or start playback after Stop/switch.
  * - Keeps readiness `"active"` and returns `{ kind: "failed" }` if `stopCast()`
@@ -253,7 +269,8 @@ export type CastStopOutcome =
  */
 export class NativeCastReadinessController {
   private readiness: NativeCastReadiness = "unknown";
-  private inFlightProbe: Promise<NativeCastReadiness> | null = null;
+  private version = 0;
+  private inFlightProbe: Promise<NativeCastProbeResult> | null = null;
 
   get state(): NativeCastReadiness {
     return this.readiness;
@@ -261,33 +278,51 @@ export class NativeCastReadinessController {
 
   syncFromRuntime(session: CastSession | null, statusSynced: boolean): void {
     if (!statusSynced) return;
+    this.version += 1;
     this.readiness = isCastSessionActive(session) ? "active" : "stopped";
   }
 
   markActive(): void {
+    this.version += 1;
     this.readiness = "active";
   }
 
   markStopped(): void {
+    this.version += 1;
     this.readiness = "stopped";
   }
 
-  probe(getCastStatus: () => Promise<CastSession | null>): Promise<NativeCastReadiness> {
-    if (this.readiness !== "unknown") {
-      return Promise.resolve(this.readiness);
+  probe(getCastStatus: () => Promise<CastSession | null>): Promise<NativeCastProbeResult> {
+    if (this.readiness === "active") {
+      return Promise.resolve({ status: "active" });
+    }
+    if (this.readiness === "stopped") {
+      return Promise.resolve({ status: "stopped" });
     }
     if (this.inFlightProbe) {
       return this.inFlightProbe;
     }
+    const probeVersion = this.version;
     const promise = getCastStatus()
-      .then<NativeCastReadiness>((session) => {
-        this.readiness = isCastSessionActive(session) ? "active" : "stopped";
-        return this.readiness;
+      .then<NativeCastProbeResult>((session) => {
+        const observed: "active" | "stopped" = isCastSessionActive(session) ? "active" : "stopped";
+        if (this.version === probeVersion) {
+          this.readiness = observed;
+          return { status: observed };
+        }
+        return this.readiness === "unknown"
+          ? { status: "unknown", error: new Error("Cast status probe superseded") }
+          : { status: this.readiness };
       })
-      .catch<NativeCastReadiness>(() => {
-        // Keep `"unknown"` on probe failure so a subsequent action retries.
-        this.readiness = "unknown";
-        return "unknown";
+      .catch<NativeCastProbeResult>((error) => {
+        if (this.version === probeVersion) {
+          // Keep `"unknown"` on probe failure so a subsequent action retries.
+          this.readiness = "unknown";
+          return { status: "unknown", error };
+        }
+        return this.readiness === "unknown"
+          ? { status: "unknown", error }
+          : { status: this.readiness };
       })
       .finally(() => {
         if (this.inFlightProbe === promise) {
@@ -314,8 +349,11 @@ export class NativeCastReadinessController {
       if (!options.isStillCurrent()) {
         return { kind: "aborted_stale" };
       }
-      if (probed !== "active") {
+      if (probed.status === "stopped") {
         return { kind: "ready" };
+      }
+      if (probed.status === "unknown") {
+        return { kind: "failed", error: probed.error };
       }
     }
     if (!options.isStillCurrent()) {
@@ -323,8 +361,10 @@ export class NativeCastReadinessController {
     }
     try {
       await options.stopCast();
+      this.version += 1;
       this.readiness = "stopped";
     } catch (error) {
+      this.version += 1;
       this.readiness = "active";
       return { kind: "failed", error };
     }
@@ -337,17 +377,21 @@ export class NativeCastReadinessController {
   async checkActiveForConnection(options: {
     getCastStatus: () => Promise<CastSession | null>;
     isStillCurrent: () => boolean;
-  }): Promise<"active" | "ready" | "aborted_stale"> {
+  }): Promise<ConnectionCastCheckOutcome> {
     if (!options.isStillCurrent()) {
-      return "aborted_stale";
+      return { kind: "aborted_stale" };
     }
     if (this.readiness === "unknown") {
-      await this.probe(options.getCastStatus);
+      const probed = await this.probe(options.getCastStatus);
       if (!options.isStillCurrent()) {
-        return "aborted_stale";
+        return { kind: "aborted_stale" };
       }
+      if (probed.status === "unknown") {
+        return { kind: "unknown", error: probed.error };
+      }
+      return probed.status === "active" ? { kind: "active" } : { kind: "ready" };
     }
-    return this.readiness === "active" ? "active" : "ready";
+    return this.readiness === "active" ? { kind: "active" } : { kind: "ready" };
   }
 }
 
@@ -358,8 +402,11 @@ export async function ensureNativeCastStoppedIfUnknown(options: {
 }): Promise<boolean> {
   if (options.castStatusKnown) return false;
   const controller = new NativeCastReadinessController();
-  const status = await controller.probe(options.getCastStatus);
-  if (status !== "active") return false;
+  const result = await controller.probe(options.getCastStatus);
+  if (result.status === "unknown") {
+    throw result.error;
+  }
+  if (result.status !== "active") return false;
   await options.stopCast();
   controller.markStopped();
   return true;

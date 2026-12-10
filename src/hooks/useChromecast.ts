@@ -16,7 +16,14 @@ export interface UseChromecastResult {
   stop: () => Promise<void>;
 }
 
-export function useChromecast(): UseChromecastResult {
+export interface UseChromecastDeps {
+  getCastStatus?: () => Promise<CastSession | null>;
+  listen?: typeof listen;
+}
+
+export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
+  const getCastStatusFn = deps?.getCastStatus ?? getCastStatus;
+  const listenFn = deps?.listen ?? listen;
   const [devices, setDevices] = useState<ChromecastDevice[]>([]);
   const [discovering, setDiscovering] = useState(false);
   const [session, setSession] = useState<CastSession | null>(null);
@@ -37,26 +44,35 @@ export function useChromecast(): UseChromecastResult {
     }
   }, []);
 
-  const cast = useCallback(async (device: ChromecastDevice, request: CastMediaRequest) => {
-    setError(null);
-    try {
-      const next = await castToDevice(device, request);
-      if (!cancelledRef.current) setSession(next);
-    } catch (err) {
-      if (!cancelledRef.current) {
-        setError(String(err));
-        // A same-device redirect may fail after the backend has restored the
-        // previous cast. Reconcile instead of assuming the receiver stopped.
-        try {
-          const current = await getCastStatus();
-          if (!cancelledRef.current) setSession(current);
-        } catch {
-          // Keep the last known session when status cannot be refreshed.
+  const cast = useCallback(
+    async (device: ChromecastDevice, request: CastMediaRequest) => {
+      setError(null);
+      try {
+        const next = await castToDevice(device, request);
+        if (!cancelledRef.current) {
+          setSession(next);
+          setStatusSynced(true);
         }
+      } catch (err) {
+        if (!cancelledRef.current) {
+          setError(String(err));
+          // A same-device redirect may fail after the backend has restored the
+          // previous cast. Reconcile instead of assuming the receiver stopped.
+          try {
+            const current = await getCastStatusFn();
+            if (!cancelledRef.current) {
+              setSession(current);
+              setStatusSynced(true);
+            }
+          } catch {
+            // Keep the last known session when status cannot be refreshed.
+          }
+        }
+        throw err;
       }
-      throw err;
-    }
-  }, []);
+    },
+    [getCastStatusFn],
+  );
 
   const stop = useCallback(async () => {
     try {
@@ -68,6 +84,7 @@ export function useChromecast(): UseChromecastResult {
       if (!cancelledRef.current) {
         setError(null);
         setSession(null);
+        setStatusSynced(true);
       }
     } catch (err) {
       if (!cancelledRef.current) setError(String(err));
@@ -82,16 +99,19 @@ export function useChromecast(): UseChromecastResult {
 
     (async () => {
       try {
-        const initial = await getCastStatus();
-        if (mounted && !cancelledRef.current) setSession(initial);
+        const initial = await getCastStatusFn();
+        if (mounted && !cancelledRef.current) {
+          setSession(initial);
+          setStatusSynced(true);
+        }
       } catch {
-        // ignore — no active session is the norm
-      } finally {
-        if (mounted && !cancelledRef.current) setStatusSynced(true);
+        // Keep statusSynced false when the initial probe rejects so callers
+        // fail closed and retry instead of assuming no native cast is active.
       }
       try {
-        const off = await listen<CastSession>("cast://status", (event) => {
+        const off = await listenFn<CastSession>("cast://status", (event) => {
           if (!mounted || cancelledRef.current) return;
+          setStatusSynced(true);
           const next = event.payload;
           if (next.state === "stopped") {
             setSession(null);
@@ -125,7 +145,7 @@ export function useChromecast(): UseChromecastResult {
       cancelledRef.current = true;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [getCastStatusFn, listenFn]);
 
   // Memoize so consumers keyed on this object (ThumbnailPanel, CastMenu)
   // don't see a new identity on every render of the owning component.

@@ -1253,32 +1253,38 @@ const ToolbarFull = memo(function ToolbarFull({
               loader={exportMenuLazy}
               featureName="ExportMenu"
               suspenseFallback={exportButtonFallback}
-              errorFallback={(retry) => (
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={retry}
-                    title={t("app.errorBoundary.tryAgain")}
-                    className={
-                      showButtonText
-                        ? isMac
-                          ? "flex flex-col items-center justify-center gap-1 px-3 py-[6px] min-h-[3.05rem] text-[11px] leading-none text-center whitespace-nowrap toolbar-btn"
-                          : "flex flex-col items-center justify-center gap-1 px-3 py-1.5 min-h-[3.15rem] text-[11px] leading-none text-center whitespace-nowrap rounded-md toolbar-btn"
-                        : isMac
-                          ? "flex items-center justify-center px-3 py-[6px] toolbar-btn"
-                          : "flex items-center justify-center px-2.5 py-1.5 min-h-9 text-[14px] rounded-md toolbar-btn"
-                    }
-                    aria-label={t("app.errorBoundary.tryAgain")}
-                  >
-                    <IconExport className={isMac ? "w-[22px] h-[22px]" : "w-4 h-4"} />
-                    {showButtonText && (
-                      <span className="inline-flex items-center gap-1 leading-none">
-                        <span>{t("app.errorBoundary.tryAgain")}</span>
-                      </span>
-                    )}
-                  </button>
-                </div>
-              )}
+              errorFallback={(retry, _error, { attempt, reload }) => {
+                const useReload = attempt >= 1;
+                const label = useReload
+                  ? t("banners.providerDown.reload")
+                  : t("app.errorBoundary.tryAgain");
+                return (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={useReload ? reload : retry}
+                      title={label}
+                      className={
+                        showButtonText
+                          ? isMac
+                            ? "flex flex-col items-center justify-center gap-1 px-3 py-[6px] min-h-[3.05rem] text-[11px] leading-none text-center whitespace-nowrap toolbar-btn"
+                            : "flex flex-col items-center justify-center gap-1 px-3 py-1.5 min-h-[3.15rem] text-[11px] leading-none text-center whitespace-nowrap rounded-md toolbar-btn"
+                          : isMac
+                            ? "flex items-center justify-center px-3 py-[6px] toolbar-btn"
+                            : "flex items-center justify-center px-2.5 py-1.5 min-h-9 text-[14px] rounded-md toolbar-btn"
+                      }
+                      aria-label={label}
+                    >
+                      <IconExport className={isMac ? "w-[22px] h-[22px]" : "w-4 h-4"} />
+                      {showButtonText && (
+                        <span className="inline-flex items-center gap-1 leading-none">
+                          <span>{label}</span>
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                );
+              }}
               componentProps={{
                 scopeCounts: exportScopeCounts,
                 defaultScope: exportDefaultScope,

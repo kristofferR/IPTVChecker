@@ -15,15 +15,28 @@ import { logger } from "../lib/logger";
 // biome-ignore lint/suspicious/noExplicitAny: matches React.lazy's generic component constraint.
 type AnyComponent = ComponentType<any>;
 
+export interface FeatureErrorRecovery {
+  attempt: number;
+  reload: () => void;
+}
+
+export type FeatureErrorFallback =
+  | ReactNode
+  | ((retry: () => void, error: Error | null, recovery: FeatureErrorRecovery) => ReactNode);
+
 interface FeatureErrorBoundaryProps {
   children: ReactNode;
   featureName: string;
   /** Render nothing on failure (e.g. headless runtime hosts that report via store/toast). */
   silent?: boolean;
-  /** Optional custom fallback; receives a retry handler that resets the boundary. */
-  fallback?: ReactNode | ((retry: () => void, error: Error | null) => ReactNode);
+  /** Number of in-place retry attempts already performed for this feature. */
+  attempt?: number;
+  /** Optional custom fallback; receives retry, error, and reload recovery metadata. */
+  fallback?: FeatureErrorFallback;
   onError?: (error: Error) => void;
-  onRetry?: () => void;
+  /** Returning `false` skips resetting boundary state (e.g. when escalating to reload). */
+  onRetry?: () => boolean | undefined;
+  onReload?: () => void;
 }
 
 interface FeatureErrorBoundaryState {
@@ -33,7 +46,9 @@ interface FeatureErrorBoundaryState {
 
 /**
  * Local error boundary for lazily loaded UI panels and headless runtimes so a
- * rejected chunk load stays contained and supports working retry recovery.
+ * rejected chunk load stays contained and supports both fresh `React.lazy`
+ * retry recovery and a full-page reload path for older webviews that cache
+ * failed ESM URLs.
  */
 export class FeatureErrorBoundary extends Component<
   FeatureErrorBoundaryProps,
@@ -53,8 +68,17 @@ export class FeatureErrorBoundary extends Component<
     this.props.onError?.(error);
   }
 
+  private handleReload = () => {
+    if (this.props.onReload) {
+      this.props.onReload();
+    } else {
+      window.location.reload();
+    }
+  };
+
   private handleRetry = () => {
-    this.props.onRetry?.();
+    const shouldReset = this.props.onRetry?.();
+    if (shouldReset === false) return;
     this.setState({ hasError: false, error: null });
   };
 
@@ -67,13 +91,20 @@ export class FeatureErrorBoundary extends Component<
       return null;
     }
 
+    const attempt = this.props.attempt ?? 0;
+
     if (typeof this.props.fallback === "function") {
-      return this.props.fallback(this.handleRetry, this.state.error);
+      return this.props.fallback(this.handleRetry, this.state.error, {
+        attempt,
+        reload: this.handleReload,
+      });
     }
 
     if (this.props.fallback !== undefined) {
       return this.props.fallback;
     }
+
+    const useReload = attempt >= 1;
 
     return (
       <div className="flex flex-1 items-center justify-center p-6 text-center text-text-secondary">
@@ -86,10 +117,10 @@ export class FeatureErrorBoundary extends Component<
           </p>
           <button
             type="button"
-            onClick={this.handleRetry}
+            onClick={useReload ? this.handleReload : this.handleRetry}
             className="px-3 py-1.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
           >
-            {t("app.errorBoundary.tryAgain")}
+            {useReload ? t("banners.providerDown.reload") : t("app.errorBoundary.tryAgain")}
           </button>
         </div>
       </div>
@@ -102,9 +133,10 @@ interface LazyFeatureProps<T extends AnyComponent> {
   componentProps: ComponentProps<T>;
   featureName: string;
   suspenseFallback?: ReactNode;
-  errorFallback?: ReactNode | ((retry: () => void, error: Error | null) => ReactNode);
+  errorFallback?: FeatureErrorFallback;
   silent?: boolean;
   onError?: (error: Error) => void;
+  onReload?: () => void;
 }
 
 interface LazyFeatureState<T extends AnyComponent> {
@@ -114,8 +146,9 @@ interface LazyFeatureState<T extends AnyComponent> {
 
 /**
  * Combines `FeatureErrorBoundary`, `Suspense`, and a `RetryableLazy` loader so
- * clicking "Try again" swaps in a fresh `React.lazy` wrapper instead of
- * re-rendering a permanently rejected module promise.
+ * the first retry swaps in a fresh `React.lazy` wrapper and a subsequent
+ * failure offers full-page reload recovery for webviews that cache failed ESM
+ * module URLs.
  */
 export class LazyFeature<T extends AnyComponent> extends Component<
   LazyFeatureProps<T>,
@@ -129,9 +162,22 @@ export class LazyFeature<T extends AnyComponent> extends Component<
     };
   }
 
-  private handleRetry = () => {
+  private handleReload = () => {
+    if (this.props.onReload) {
+      this.props.onReload();
+    } else {
+      window.location.reload();
+    }
+  };
+
+  private handleRetry = (): boolean => {
+    if (this.state.attempt >= 1) {
+      this.handleReload();
+      return false;
+    }
     const next = this.props.loader.reset();
     this.setState((prev) => ({ Component: next, attempt: prev.attempt + 1 }));
+    return true;
   };
 
   render() {
@@ -140,9 +186,11 @@ export class LazyFeature<T extends AnyComponent> extends Component<
       <FeatureErrorBoundary
         featureName={this.props.featureName}
         silent={this.props.silent}
+        attempt={attempt}
         fallback={this.props.errorFallback}
         onError={this.props.onError}
         onRetry={this.handleRetry}
+        onReload={this.handleReload}
       >
         <Suspense fallback={this.props.suspenseFallback ?? null}>
           {createElement(LazyComponent, { ...this.props.componentProps, key: attempt })}

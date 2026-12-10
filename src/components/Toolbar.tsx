@@ -66,6 +66,7 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
   onManageSavedPlaylists,
   onOpenSettings,
   onRetryToolbar,
+  retryToolbarLabel,
 }: Pick<
   ToolbarProps,
   | "onOpen"
@@ -77,6 +78,7 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
   | "onOpenSettings"
 > & {
   onRetryToolbar?: () => void;
+  retryToolbarLabel?: string;
 }) {
   const platform = useAppStore((s) => s.platform);
   const showHeaderButtonText = useAppStore((s) => s.settings.show_header_button_text);
@@ -366,7 +368,7 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
               onClick={onRetryToolbar}
               className="px-2.5 py-1 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
             >
-              {t("app.errorBoundary.tryAgain")}
+              {retryToolbarLabel ?? t("app.errorBoundary.tryAgain")}
             </button>
           )}
         </div>
@@ -399,18 +401,24 @@ export const Toolbar = memo(function Toolbar(props: ToolbarProps) {
       componentProps={props}
       featureName="ToolbarFull"
       suspenseFallback={fallback}
-      errorFallback={(retry) => (
-        <StartScreenToolbar
-          onOpen={props.onOpen}
-          onOpenFolder={props.onOpenFolder}
-          onOpenUrl={props.onOpenUrl}
-          onOpenXtream={props.onOpenXtream}
-          onOpenDispatcharr={props.onOpenDispatcharr}
-          onManageSavedPlaylists={props.onManageSavedPlaylists}
-          onOpenSettings={props.onOpenSettings}
-          onRetryToolbar={retry}
-        />
-      )}
+      errorFallback={(retry, _error, { attempt, reload }) => {
+        const useReload = attempt >= 1;
+        return (
+          <StartScreenToolbar
+            onOpen={props.onOpen}
+            onOpenFolder={props.onOpenFolder}
+            onOpenUrl={props.onOpenUrl}
+            onOpenXtream={props.onOpenXtream}
+            onOpenDispatcharr={props.onOpenDispatcharr}
+            onManageSavedPlaylists={props.onManageSavedPlaylists}
+            onOpenSettings={props.onOpenSettings}
+            onRetryToolbar={useReload ? reload : retry}
+            retryToolbarLabel={
+              useReload ? t("banners.providerDown.reload") : t("app.errorBoundary.tryAgain")
+            }
+          />
+        );
+      }}
     />
   );
 });

@@ -2,9 +2,15 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { initI18n } from "./i18n";
+import { handleVitePreloadError } from "./lib/lazyWithRetry";
 import { startMainLogBridge } from "./lib/logBridge";
 import { getUiLocale } from "./lib/tauri";
 import "./index.css";
+
+// Recover once per chunk error signature if an older webview caches a failed ESM URL.
+window.addEventListener("vite:preloadError", (event) => {
+  handleVitePreloadError(event as Event & { payload?: unknown });
+});
 
 // Initialize MCP plugin listeners for AI agent debugging (dev builds only)
 if (import.meta.env.DEV) {
