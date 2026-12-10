@@ -18,11 +18,15 @@ export interface UseChromecastResult {
 
 export interface UseChromecastDeps {
   getCastStatus?: () => Promise<CastSession | null>;
+  castToDevice?: typeof castToDevice;
+  stopCast?: typeof stopCast;
   listen?: typeof listen;
 }
 
 export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
   const getCastStatusFn = deps?.getCastStatus ?? getCastStatus;
+  const castToDeviceFn = deps?.castToDevice ?? castToDevice;
+  const stopCastFn = deps?.stopCast ?? stopCast;
   const listenFn = deps?.listen ?? listen;
   const [devices, setDevices] = useState<ChromecastDevice[]>([]);
   const [discovering, setDiscovering] = useState(false);
@@ -30,6 +34,9 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
   const [error, setError] = useState<string | null>(null);
   const [statusSynced, setStatusSynced] = useState(false);
   const cancelledRef = useRef(false);
+  // Monotonic observation version so a delayed initial `getCastStatus()` null
+  // reply cannot overwrite a newer successful `cast()`, `stop()`, or event.
+  const statusVersionRef = useRef(0);
 
   const refreshDevices = useCallback(async () => {
     setDiscovering(true);
@@ -48,8 +55,9 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
     async (device: ChromecastDevice, request: CastMediaRequest) => {
       setError(null);
       try {
-        const next = await castToDevice(device, request);
+        const next = await castToDeviceFn(device, request);
         if (!cancelledRef.current) {
+          statusVersionRef.current += 1;
           setSession(next);
           setStatusSynced(true);
         }
@@ -58,9 +66,11 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
           setError(String(err));
           // A same-device redirect may fail after the backend has restored the
           // previous cast. Reconcile instead of assuming the receiver stopped.
+          const reconcileVersion = statusVersionRef.current;
           try {
             const current = await getCastStatusFn();
-            if (!cancelledRef.current) {
+            if (!cancelledRef.current && statusVersionRef.current === reconcileVersion) {
+              statusVersionRef.current += 1;
               setSession(current);
               setStatusSynced(true);
             }
@@ -71,17 +81,18 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
         throw err;
       }
     },
-    [getCastStatusFn],
+    [castToDeviceFn, getCastStatusFn],
   );
 
   const stop = useCallback(async () => {
     try {
-      await stopCast();
+      await stopCastFn();
       // Only clear locally on a successful backend stop. If the call rejects
       // (transport down, command error, …) the receiver may still be
       // playing — clearing here would lie to the rest of the UI and break
       // follow-up flows like cast-redirect that gate on isCastSessionActive.
       if (!cancelledRef.current) {
+        statusVersionRef.current += 1;
         setError(null);
         setSession(null);
         setStatusSynced(true);
@@ -90,17 +101,19 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
       if (!cancelledRef.current) setError(String(err));
       throw err;
     }
-  }, []);
+  }, [stopCastFn]);
 
   useEffect(() => {
     cancelledRef.current = false;
     let unlisten: UnlistenFn | null = null;
     let mounted = true;
+    const initialVersion = statusVersionRef.current;
 
     (async () => {
       try {
         const initial = await getCastStatusFn();
-        if (mounted && !cancelledRef.current) {
+        if (mounted && !cancelledRef.current && statusVersionRef.current === initialVersion) {
+          statusVersionRef.current += 1;
           setSession(initial);
           setStatusSynced(true);
         }
@@ -111,6 +124,7 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
       try {
         const off = await listenFn<CastSession>("cast://status", (event) => {
           if (!mounted || cancelledRef.current) return;
+          statusVersionRef.current += 1;
           setStatusSynced(true);
           const next = event.payload;
           if (next.state === "stopped") {

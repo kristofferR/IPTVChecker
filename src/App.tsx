@@ -44,6 +44,7 @@ import {
 } from "./lib/dispatcharrMeta";
 import {
   blockPlaybackDuringArchiveVerification,
+  hasPendingExternalLaunch,
   isArchiveVerificationBlockingPlayback,
   openExternalWithGuards,
 } from "./lib/externalPlayback";
@@ -1016,6 +1017,12 @@ export default function App() {
   const playbackHoldsProvider = useCallback(() => {
     const state = getStore();
     if (!state.playlist?.dispatcharr_limited_accounts) return false;
+    // Never offer "confirm closed" while an external player launch IPC is still
+    // in flight; block immediately until the launch settles.
+    if (hasPendingExternalLaunch()) {
+      state.setScanInputError(t("app.scan.stopPlaybackFirst"));
+      return true;
+    }
     // The app cannot see an external player close; ask, as catch-up does.
     if (
       state.externalPlaybackActive &&

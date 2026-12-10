@@ -90,6 +90,13 @@ export class LazyPlaybackCommandQueue {
     this.commands.push(command);
   }
 
+  /** Drops queued playback starts/controls superseded by a live stop, keeping volume/mute. */
+  cancelPendingStarts(): void {
+    this.commands = this.commands.filter(
+      (existing) => existing.kind === "setVolume" || existing.kind === "toggleMute",
+    );
+  }
+
   /** Drops source-bound commands from older playlists while keeping source-independent controls. */
   invalidateSource(currentSourceEpoch: number): void {
     this.commands = this.commands.filter((command) => {
@@ -349,11 +356,20 @@ export class NativeCastReadinessController {
       if (!options.isStillCurrent()) {
         return { kind: "aborted_stale" };
       }
-      if (probed.status === "stopped") {
+      // Inspect live readiness (not the captured probe snapshot) so a concurrent
+      // `markActive()` landing after `probe()` resolved cannot be bypassed.
+      const current = this.state;
+      if (current === "stopped") {
         return { kind: "ready" };
       }
-      if (probed.status === "unknown") {
-        return { kind: "failed", error: probed.error };
+      if (current === "unknown") {
+        return {
+          kind: "failed",
+          error:
+            probed.status === "unknown"
+              ? probed.error
+              : new Error("Cast status could not be confirmed"),
+        };
       }
     }
     if (!options.isStillCurrent()) {
@@ -386,10 +402,20 @@ export class NativeCastReadinessController {
       if (!options.isStillCurrent()) {
         return { kind: "aborted_stale" };
       }
-      if (probed.status === "unknown") {
-        return { kind: "unknown", error: probed.error };
+      const current = this.state;
+      if (current === "active") {
+        return { kind: "active" };
       }
-      return probed.status === "active" ? { kind: "active" } : { kind: "ready" };
+      if (current === "stopped") {
+        return { kind: "ready" };
+      }
+      return {
+        kind: "unknown",
+        error:
+          probed.status === "unknown"
+            ? probed.error
+            : new Error("Cast status could not be confirmed"),
+      };
     }
     return this.readiness === "active" ? { kind: "active" } : { kind: "ready" };
   }

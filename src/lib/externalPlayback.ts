@@ -10,7 +10,17 @@ import { isScanActive } from "./scanState";
 import { openChannelInPlayer } from "./tauri";
 import type { ChannelResult } from "./types";
 
-let externalReservationToken = 0;
+let pendingExternalLaunchCount = 0;
+
+/**
+ * True while one or more `openChannelInPlayer` IPC calls are currently in
+ * flight. Kept separate from confirmed `externalPlaybackActive` so a scan's
+ * "confirm closed" prompt cannot clear a pending reservation and overlapping
+ * failed launches never leave `externalPlaybackActive` stuck `true`.
+ */
+export function hasPendingExternalLaunch(): boolean {
+  return pendingExternalLaunchCount > 0;
+}
 
 function sourceIdentityOf(
   playlist: { source_identity?: string | null; file_path: string } | null,
@@ -120,11 +130,10 @@ export async function openExternalWithGuards(options: {
     }
   }
 
-  // Reserve external playback synchronously BEFORE the IPC call so a
-  // connection-limited scan cannot start while `openChannelInPlayer` is in flight.
-  const wasAlreadyExternalActive = freshState.externalPlaybackActive;
-  const reservationToken = ++externalReservationToken;
-  freshState.setExternalPlaybackActive(true);
+  // Reserve a pending external launch synchronously BEFORE IPC so a
+  // connection-limited scan or archive verify cannot bypass or clear it via a
+  // "confirm closed" prompt while `openChannelInPlayer` is still in flight.
+  pendingExternalLaunchCount += 1;
 
   try {
     await launchExternal({
@@ -132,13 +141,16 @@ export async function openExternalWithGuards(options: {
       metadata_lines: result.metadata_lines,
       url: result.url,
     });
+    const postLaunch = readStore();
+    if (postLaunch.playlistSourceGeneration === capturedGen) {
+      postLaunch.setExternalPlaybackActive(true);
+    }
     return true;
   } catch (err) {
-    if (!wasAlreadyExternalActive && externalReservationToken === reservationToken) {
-      readStore().setExternalPlaybackActive(false);
-    }
     logger.error("[Player] Failed to open channel in external player:", errorToString(err));
     readStore().setPlaybackError(errorToString(err));
     return false;
+  } finally {
+    pendingExternalLaunchCount = Math.max(0, pendingExternalLaunchCount - 1);
   }
 }
