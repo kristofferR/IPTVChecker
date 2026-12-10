@@ -9,7 +9,9 @@ use crate::engine::ffmpeg;
 use crate::engine::remote_cache::{
     PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT, PLAYLIST_DOWNLOAD_USER_AGENT,
 };
-use crate::engine::stream_proxy::{SafeFetchError, fetch_with_hop_validation};
+use crate::engine::stream_proxy::{
+    SafeFetchError, SystemProxyRules, fetch_with_hop_validation_routed,
+};
 use crate::engine::xtream::{
     XTREAM_JSON_API_TIMEOUT, XTREAM_PLAYER_API_TIMEOUT, build_xtream_player_api_action_url,
     build_xtream_player_api_url, build_xtream_stream_url, extract_xtream_account_info,
@@ -37,18 +39,45 @@ const SERVER_TEST_MAX_SCREENSHOTS: usize = 2;
 const SERVER_TEST_PROBE_CHANNELS: usize = 2;
 const SERVER_TEST_MAX_CONCURRENT_SERVERS: usize = 4;
 
-#[cfg(test)]
-fn build_server_test_client(
-    timeout: Duration,
-    accept_invalid_certs: bool,
-) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .danger_accept_invalid_certs(accept_invalid_certs)
-        .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT)
-        .build()
+#[derive(Clone)]
+struct ServerTestClients {
+    direct: reqwest::Client,
+    system_proxy: Option<reqwest::Client>,
+    proxy_rules: Arc<SystemProxyRules>,
+}
+
+impl ServerTestClients {
+    fn build(accept_invalid_certs: bool) -> Result<Self, reqwest::Error> {
+        Self::build_with_rules(accept_invalid_certs, SystemProxyRules::from_system())
+    }
+
+    fn build_with_rules(
+        accept_invalid_certs: bool,
+        proxy_rules: SystemProxyRules,
+    ) -> Result<Self, reqwest::Error> {
+        let direct = build_shared_server_test_client_with_proxy_mode(accept_invalid_certs, false)?;
+        let system_proxy = if proxy_rules.has_any_proxy() {
+            Some(build_shared_server_test_client_with_proxy_mode(
+                accept_invalid_certs,
+                true,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            direct,
+            system_proxy,
+            proxy_rules: Arc::new(proxy_rules),
+        })
+    }
+
+    fn client_for_hop(&self, use_proxy: bool) -> &reqwest::Client {
+        if use_proxy {
+            self.system_proxy.as_ref().unwrap_or(&self.direct)
+        } else {
+            &self.direct
+        }
+    }
 }
 
 fn build_shared_server_test_client_with_proxy_mode(
@@ -68,29 +97,32 @@ fn build_shared_server_test_client_with_proxy_mode(
     builder.build()
 }
 
-fn build_shared_server_test_client(
-    accept_invalid_certs: bool,
-) -> Result<reqwest::Client, reqwest::Error> {
-    build_shared_server_test_client_with_proxy_mode(
-        accept_invalid_certs,
-        crate::engine::stream_proxy::has_env_proxy_config(),
-    )
-}
-
 #[cfg(test)]
 async fn server_test_get(
-    client: &reqwest::Client,
+    clients: &ServerTestClients,
     url: &str,
 ) -> Result<reqwest::Response, SafeFetchError> {
-    fetch_with_hop_validation(url, false, |target| client.get(target)).await
+    server_test_get_with_timeout(clients, url, SERVER_TEST_STREAM_TIMEOUT).await
 }
 
 async fn server_test_get_with_timeout(
-    client: &reqwest::Client,
+    clients: &ServerTestClients,
     url: &str,
     timeout: Duration,
 ) -> Result<reqwest::Response, SafeFetchError> {
-    fetch_with_hop_validation(url, false, |target| client.get(target).timeout(timeout)).await
+    fetch_with_hop_validation_routed(
+        url,
+        false,
+        &clients.proxy_rules,
+        false,
+        |target, use_proxy| {
+            Ok(clients
+                .client_for_hop(use_proxy)
+                .get(target)
+                .timeout(timeout))
+        },
+    )
+    .await
 }
 
 fn deserialize_stream_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -425,7 +457,7 @@ fn emit_server_test_progress(app: &tauri::AppHandle, message: &str) {
 }
 
 async fn fetch_xtream_stream_ids(
-    client: &reqwest::Client,
+    client: &ServerTestClients,
     server: &Url,
     username: &str,
     password: &str,
@@ -504,7 +536,7 @@ async fn fetch_xtream_stream_ids(
 
 async fn discover_working_channels(
     app: &tauri::AppHandle,
-    client: &reqwest::Client,
+    client: &ServerTestClients,
     server: &Url,
     username: &str,
     password: &str,
@@ -586,7 +618,7 @@ async fn read_file_as_base64_data_uri(path: &std::path::Path) -> Option<String> 
 
 async fn probe_server_channels(
     app: &tauri::AppHandle,
-    client: &reqwest::Client,
+    client: &ServerTestClients,
     server: &Url,
     username: &str,
     password: &str,
@@ -694,7 +726,7 @@ async fn probe_server_channels(
 }
 
 async fn test_single_server_api(
-    client: &reqwest::Client,
+    client: &ServerTestClients,
     server: &Url,
     username: &str,
     password: &str,
@@ -805,9 +837,11 @@ async fn test_xtream_servers_inner(
         })
         .collect::<Result<Vec<_>, AppError>>()?;
 
-    // Build one shared HTTP client across Phases 1–3; per-request timeouts are
-    // applied on each RequestBuilder.
-    let shared_client = build_shared_server_test_client(accept_invalid_certs)
+    // Build shared HTTP clients across Phases 1–3 (direct `.no_proxy()` +
+    // `PublicOnlyDnsResolver` for direct hops, plus optional system-proxy
+    // client for proxy-matched hops); per-request timeouts are applied on each
+    // RequestBuilder.
+    let shared_client = ServerTestClients::build(accept_invalid_certs)
         .map_err(|e| AppError::Other(format!("Failed to build HTTP client: {}", e)))?;
 
     // Phase 1: API test (parallel)
@@ -1044,8 +1078,8 @@ async fn test_xtream_servers_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        SERVER_TEST_MAX_CONCURRENT_SERVERS, SERVER_TEST_STREAM_TIMEOUT, XtreamChannelProbe,
-        build_server_test_client, probe_concurrency, server_test_get, stream_probe_succeeded,
+        SERVER_TEST_MAX_CONCURRENT_SERVERS, ServerTestClients, XtreamChannelProbe,
+        probe_concurrency, server_test_get, stream_probe_succeeded,
     };
 
     fn empty_probe() -> XtreamChannelProbe {
@@ -1088,24 +1122,51 @@ mod tests {
 
     #[tokio::test]
     async fn server_test_rejects_private_network_targets() {
-        let client = build_server_test_client(SERVER_TEST_STREAM_TIMEOUT, false)
-            .expect("client should build");
+        let clients = ServerTestClients::build_with_rules(
+            false,
+            crate::engine::stream_proxy::SystemProxyRules::default(),
+        )
+        .expect("direct shared client should build");
         let url =
             url::Url::parse("http://169.254.169.254/latest/meta-data/").expect("URL should parse");
 
-        let error = server_test_get(&client, url.as_str())
+        let error = server_test_get(&clients, url.as_str())
             .await
             .expect_err("metadata endpoint should be blocked");
-
         assert!(error.into_message().contains("private or local"));
 
-        // Direct shared client (no system proxy) also blocks localhost/private targets.
-        let direct_client = super::build_shared_server_test_client_with_proxy_mode(false, false)
-            .expect("direct shared client should build");
-        let direct_err = server_test_get(&direct_client, "http://localhost:9/player_api.php")
+        let direct_err = server_test_get(&clients, "http://localhost:9/player_api.php")
             .await
             .expect_err("direct shared client must block localhost");
         assert!(direct_err.into_message().contains("private or local"));
+
+        // Even when HTTP_PROXY is configured, NO_PROXY and HTTPS hops still use
+        // the direct `.no_proxy()` + `PublicOnlyDnsResolver` client, while
+        // private destinations are blocked before touching the proxy.
+        let proxied_rules = crate::engine::stream_proxy::SystemProxyRules::from_parts(
+            Some("http://127.0.0.1:8080"),
+            None,
+            None,
+            Some("direct.invalid"),
+        );
+        let proxied_clients = ServerTestClients::build_with_rules(false, proxied_rules)
+            .expect("proxied shared clients should build");
+        assert!(proxied_clients.system_proxy.is_some());
+        let no_proxy_err =
+            server_test_get(&proxied_clients, "http://direct.invalid/player_api.php")
+                .await
+                .expect_err("NO_PROXY hop must resolve directly and fail closed");
+        assert!(matches!(
+            no_proxy_err,
+            crate::engine::stream_proxy::SafeFetchError::Unresolved
+        ));
+        let https_err = server_test_get(&proxied_clients, "https://missing.invalid/player_api.php")
+            .await
+            .expect_err("HTTPS hop without HTTPS_PROXY must resolve directly and fail closed");
+        assert!(matches!(
+            https_err,
+            crate::engine::stream_proxy::SafeFetchError::Unresolved
+        ));
     }
 
     #[test]

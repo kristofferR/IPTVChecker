@@ -94,7 +94,7 @@ impl Drop for LocalPlaybackState {
 
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
-    pub proxy_client: Mutex<HashMap<(bool, bool, bool), reqwest::Client>>,
+    pub proxy_client: Mutex<HashMap<(bool, bool), crate::engine::stream_proxy::CachedProxyClients>>,
     pub streaming_client: std::sync::RwLock<HashMap<(bool, bool, bool), reqwest::Client>>,
     /// Bound localhost streaming proxy port; `0` means no listener is alive.
     pub streaming_proxy_port: std::sync::atomic::AtomicU16,

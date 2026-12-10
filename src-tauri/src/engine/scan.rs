@@ -5061,9 +5061,15 @@ mod tests {
                 let ffmpeg_reqs = Arc::clone(&ffmpeg_s);
                 let ts = Arc::clone(&ts_s);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut raw = Vec::with_capacity(512);
+                    let mut buf = [0u8; 1024];
+                    while !raw.windows(4).any(|window| window == b"\r\n\r\n") && raw.len() < 8192 {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
                     if req.contains(COMBINED_FFMPEG_UA) {
                         let attempt = ffmpeg_reqs.fetch_add(1, Ordering::AcqRel);
                         if attempt == 0 {
