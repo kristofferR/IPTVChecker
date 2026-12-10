@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
 
@@ -17,10 +18,13 @@ fn epg_sources_for_channels(
     epg_sources_by_playlist: &BTreeMap<String, Vec<String>>,
     channels: &[Channel],
 ) -> (Vec<String>, BTreeMap<String, Vec<String>>) {
-    let represented_playlists = channels
-        .iter()
-        .map(|channel| channel.playlist.as_str())
-        .collect::<BTreeSet<_>>();
+    if epg_sources.is_empty() && epg_sources_by_playlist.is_empty() {
+        return (Vec::new(), BTreeMap::new());
+    }
+    let mut represented_playlists = HashSet::new();
+    for channel in channels {
+        represented_playlists.insert(channel.playlist.as_str());
+    }
     let filtered_by_playlist = epg_sources_by_playlist
         .iter()
         .filter(|(playlist, _)| represented_playlists.contains(playlist.as_str()))
@@ -30,7 +34,7 @@ fn epg_sources_for_channels(
         .values()
         .flatten()
         .map(String::as_str)
-        .collect::<BTreeSet<_>>();
+        .collect::<HashSet<_>>();
     let filtered_sources = epg_sources
         .iter()
         .filter(|source| represented_sources.contains(source.as_str()))
@@ -39,19 +43,72 @@ fn epg_sources_for_channels(
     (filtered_sources, filtered_by_playlist)
 }
 
+/// Stream provider-supplied text escaped for an EXTINF quoted attribute directly
+/// into `out`. Newlines are flattened so a value cannot inject extra playlist tags.
+pub(crate) fn push_escaped_extinf_value(out: &mut String, value: &str) {
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let replacement = match b {
+            b'\\' => "\\\\",
+            b'"' => "\\\"",
+            b'\r' | b'\n' => " ",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&value[start..i]);
+        }
+        out.push_str(replacement);
+        start = i + 1;
+    }
+    if start < value.len() {
+        out.push_str(&value[start..]);
+    }
+}
+
 /// Escape provider-supplied text before embedding it in a generated EXTINF
 /// line. Newlines are flattened so a value cannot inject extra playlist tags.
 pub(crate) fn escape_extinf_value(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace(['\r', '\n'], " ")
+    if !value
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'"' | b'\r' | b'\n'))
+    {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 8);
+    push_escaped_extinf_value(&mut out, value);
+    out
+}
+
+/// Stream an EXTINF display title with line breaks flattened into `out` without
+/// changing visible quotes or backslashes, which are not special after the comma.
+pub(crate) fn push_flattened_extinf_title(out: &mut String, value: &str) {
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'\r' && b != b'\n' {
+            continue;
+        }
+        if start < i {
+            out.push_str(&value[start..i]);
+        }
+        out.push(' ');
+        start = i + 1;
+    }
+    if start < value.len() {
+        out.push_str(&value[start..]);
+    }
 }
 
 /// Flatten line breaks in an EXTINF display title without changing visible
 /// quotes or backslashes, which are not special after the metadata comma.
 pub(crate) fn flatten_extinf_title(value: &str) -> String {
-    value.replace(['\r', '\n'], " ")
+    if !value.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    push_flattened_extinf_title(&mut out, value);
+    out
 }
 
 pub fn find_unquoted_comma(input: &str) -> Option<usize> {
@@ -81,10 +138,32 @@ pub fn find_unquoted_comma(input: &str) -> Option<usize> {
     None
 }
 
-fn parse_attributes(payload: &str, comma_terminates_unquoted_value: bool) -> Vec<(String, String)> {
+fn unescape_quoted_attribute(raw: &str, quote: u8) -> String {
+    let mut unescaped = if quote == b'"' {
+        raw.replace("\\\"", "\"")
+    } else {
+        raw.replace("\\'", "'")
+    };
+    unescaped = unescaped.replace("\\\\", "\\");
+    let trimmed = unescaped.trim();
+    if trimmed.len() == unescaped.len() {
+        unescaped
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Single-pass zero-allocation attribute scanner. Keys are yielded as borrowed
+/// slices (not lowercased); unescaped values borrow straight from `payload`.
+/// All byte indices used for slicing sit strictly at ASCII delimiters or `0`/`len`,
+/// preserving UTF-8 char boundaries on arbitrary input.
+fn scan_attributes<'a>(
+    payload: &'a str,
+    comma_terminates_unquoted_value: bool,
+    mut on_attr: impl FnMut(&'a str, Cow<'a, str>),
+) {
     let bytes = payload.as_bytes();
     let mut i = 0usize;
-    let mut attrs = Vec::new();
 
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -128,11 +207,12 @@ fn parse_attributes(payload: &str, comma_terminates_unquoted_value: bool) -> Vec
             continue;
         }
 
-        let value = if bytes[i] == b'"' || bytes[i] == b'\'' {
+        let value: Cow<'a, str> = if bytes[i] == b'"' || bytes[i] == b'\'' {
             let quote = bytes[i];
             i += 1;
             let value_start = i;
             let mut escaped = false;
+            let mut has_backslash = false;
             while i < bytes.len() {
                 let byte = bytes[i];
                 if escaped {
@@ -142,6 +222,7 @@ fn parse_attributes(payload: &str, comma_terminates_unquoted_value: bool) -> Vec
                 }
                 if byte == b'\\' {
                     escaped = true;
+                    has_backslash = true;
                     i += 1;
                     continue;
                 }
@@ -151,18 +232,15 @@ fn parse_attributes(payload: &str, comma_terminates_unquoted_value: bool) -> Vec
                 i += 1;
             }
 
-            let mut raw = payload[value_start..i].to_string();
-            if quote == b'"' {
-                raw = raw.replace("\\\"", "\"");
-            } else {
-                raw = raw.replace("\\'", "'");
-            }
-            raw = raw.replace("\\\\", "\\");
-
+            let raw = &payload[value_start..i];
             if i < bytes.len() && bytes[i] == quote {
                 i += 1;
             }
-            raw.trim().to_string()
+            if has_backslash {
+                Cow::Owned(unescape_quoted_attribute(raw, quote))
+            } else {
+                Cow::Borrowed(raw.trim())
+            }
         } else {
             let value_start = i;
             while i < bytes.len()
@@ -171,15 +249,21 @@ fn parse_attributes(payload: &str, comma_terminates_unquoted_value: bool) -> Vec
             {
                 i += 1;
             }
-            payload[value_start..i].trim().to_string()
+            Cow::Borrowed(payload[value_start..i].trim())
         };
 
-        let key = payload[key_start..key_end].trim().to_ascii_lowercase();
+        let key = payload[key_start..key_end].trim();
         if !key.is_empty() && !value.is_empty() {
-            attrs.push((key, value));
+            on_attr(key, value);
         }
     }
+}
 
+fn parse_attributes(payload: &str, comma_terminates_unquoted_value: bool) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    scan_attributes(payload, comma_terminates_unquoted_value, |key, value| {
+        attrs.push((key.to_ascii_lowercase(), value.into_owned()));
+    });
     attrs
 }
 
@@ -291,12 +375,49 @@ fn parse_header_epg_sources(header_line: &str) -> Vec<String> {
 }
 
 fn parse_catchup_days(raw: &str) -> Option<u32> {
-    let digits: String = raw
-        .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<u32>().ok().filter(|days| *days > 0)
+    let trimmed = raw.trim();
+    let digit_end = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    trimmed[..digit_end]
+        .parse::<u32>()
+        .ok()
+        .filter(|days| *days > 0)
+}
+
+#[derive(Clone, Copy)]
+struct LanguageCode {
+    bytes: [u8; 3],
+    len: u8,
+}
+
+impl LanguageCode {
+    fn from_ascii_upper(src: &str) -> Self {
+        let mut bytes = [0u8; 3];
+        let src_bytes = src.as_bytes();
+        let len = src_bytes.len().min(3);
+        for (dst, &src_byte) in bytes.iter_mut().zip(&src_bytes[..len]) {
+            *dst = src_byte.to_ascii_uppercase();
+        }
+        Self {
+            bytes,
+            len: len as u8,
+        }
+    }
+
+    fn from_static_two(code: [u8; 2]) -> Self {
+        Self {
+            bytes: [code[0], code[1], 0],
+            len: 2,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        // SAFETY: `bytes[..len]` is always populated from ASCII bytes.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("language code is ASCII")
+    }
+
+    fn into_string(self) -> String {
+        self.as_str().to_string()
+    }
 }
 
 /// Extract advertised catch-up metadata: `(type, days, source template)`.
@@ -305,6 +426,7 @@ fn parse_catchup_days(raw: &str) -> Option<u32> {
 /// days depending on the provider. A depth or source without an explicit type
 /// still means the channel advertises catch-up, so the type defaults to
 /// `default`; an explicitly disabled type suppresses everything.
+#[cfg(test)]
 fn catchup_metadata_from_attrs(
     attrs: &[(String, String)],
 ) -> (Option<String>, Option<u32>, Option<String>) {
@@ -327,7 +449,16 @@ fn catchup_metadata_from_attrs(
     (kind, days, source)
 }
 
-fn normalize_language_candidate(raw: &str) -> Option<String> {
+fn is_disabled_catchup_kind(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("none")
+        || kind.eq_ignore_ascii_case("no")
+        || kind.eq_ignore_ascii_case("false")
+        || kind.eq_ignore_ascii_case("off")
+        || kind == "0"
+        || kind.eq_ignore_ascii_case("disabled")
+}
+
+fn normalize_language_candidate_code(raw: &str) -> Option<LanguageCode> {
     let first = raw
         .split(['|', ',', ';', '/'])
         .next()
@@ -351,28 +482,38 @@ fn normalize_language_candidate(raw: &str) -> Option<String> {
         .next()
         .map(str::trim)
         .unwrap_or(bracket_trimmed);
-    if primary.len() >= 2 && primary.len() <= 3 && primary.chars().all(|c| c.is_ascii_alphabetic())
-    {
-        return Some(primary.to_ascii_uppercase());
+    if (2..=3).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Some(LanguageCode::from_ascii_upper(primary));
     }
 
-    match primary.to_ascii_lowercase().as_str() {
-        "english" => Some("EN".to_string()),
-        "french" => Some("FR".to_string()),
-        "arabic" => Some("AR".to_string()),
-        "german" => Some("DE".to_string()),
-        "spanish" => Some("ES".to_string()),
-        "italian" => Some("IT".to_string()),
-        "portuguese" => Some("PT".to_string()),
-        "russian" => Some("RU".to_string()),
-        "turkish" => Some("TR".to_string()),
-        "dutch" => Some("NL".to_string()),
-        "polish" => Some("PL".to_string()),
-        _ => None,
+    if primary.eq_ignore_ascii_case("english") {
+        Some(LanguageCode::from_static_two(*b"EN"))
+    } else if primary.eq_ignore_ascii_case("french") {
+        Some(LanguageCode::from_static_two(*b"FR"))
+    } else if primary.eq_ignore_ascii_case("arabic") {
+        Some(LanguageCode::from_static_two(*b"AR"))
+    } else if primary.eq_ignore_ascii_case("german") {
+        Some(LanguageCode::from_static_two(*b"DE"))
+    } else if primary.eq_ignore_ascii_case("spanish") {
+        Some(LanguageCode::from_static_two(*b"ES"))
+    } else if primary.eq_ignore_ascii_case("italian") {
+        Some(LanguageCode::from_static_two(*b"IT"))
+    } else if primary.eq_ignore_ascii_case("portuguese") {
+        Some(LanguageCode::from_static_two(*b"PT"))
+    } else if primary.eq_ignore_ascii_case("russian") {
+        Some(LanguageCode::from_static_two(*b"RU"))
+    } else if primary.eq_ignore_ascii_case("turkish") {
+        Some(LanguageCode::from_static_two(*b"TR"))
+    } else if primary.eq_ignore_ascii_case("dutch") {
+        Some(LanguageCode::from_static_two(*b"NL"))
+    } else if primary.eq_ignore_ascii_case("polish") {
+        Some(LanguageCode::from_static_two(*b"PL"))
+    } else {
+        None
     }
 }
 
-fn extract_prefixed_language(text: &str) -> Option<String> {
+fn extract_prefixed_language_code(text: &str) -> Option<LanguageCode> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -381,28 +522,21 @@ fn extract_prefixed_language(text: &str) -> Option<String> {
     if let Some(rest) = trimmed.strip_prefix('[')
         && let Some((token, _)) = rest.split_once(']')
     {
-        return normalize_language_candidate(token);
+        return normalize_language_candidate_code(token);
     }
     if let Some(rest) = trimmed.strip_prefix('(')
         && let Some((token, _)) = rest.split_once(')')
     {
-        return normalize_language_candidate(token);
+        return normalize_language_candidate_code(token);
     }
 
-    let mut token = String::new();
+    let bytes = trimmed.as_bytes();
     let mut end = 0usize;
-    for (index, ch) in trimmed.char_indices() {
-        if !ch.is_ascii_alphabetic() {
-            break;
-        }
-        if token.len() >= 3 {
-            break;
-        }
-        token.push(ch);
-        end = index + ch.len_utf8();
+    while end < bytes.len() && end < 3 && bytes[end].is_ascii_alphabetic() {
+        end += 1;
     }
 
-    if token.len() < 2 || token.len() > 3 {
+    if end < 2 {
         return None;
     }
 
@@ -421,7 +555,13 @@ fn extract_prefixed_language(text: &str) -> Option<String> {
         return None;
     }
 
-    normalize_language_candidate(&token)
+    Some(LanguageCode::from_ascii_upper(&trimmed[..end]))
+}
+
+pub(crate) fn detect_language_from_group_and_name(group: &str, name: &str) -> Option<String> {
+    extract_prefixed_language_code(group)
+        .or_else(|| extract_prefixed_language_code(name))
+        .map(LanguageCode::into_string)
 }
 
 fn language_from_attrs(attrs: &[(String, String)], group: &str, name: &str) -> Option<String> {
@@ -429,13 +569,13 @@ fn language_from_attrs(attrs: &[(String, String)], group: &str, name: &str) -> O
         if matches!(
             key.as_str(),
             "tvg-language" | "tvg-lang" | "language" | "lang" | "tvg-country"
-        ) && let Some(language) = normalize_language_candidate(value)
+        ) && let Some(language) = normalize_language_candidate_code(value)
         {
-            return Some(language);
+            return Some(language.into_string());
         }
     }
 
-    extract_prefixed_language(group).or_else(|| extract_prefixed_language(name))
+    detect_language_from_group_and_name(group, name)
 }
 
 pub fn detect_channel_language(group: &str, name: &str, extinf_line: &str) -> Option<String> {
@@ -454,50 +594,72 @@ pub fn get_channel_id(url: &str) -> String {
     segment.replace(".ts", "")
 }
 
-/// Check if an #EXTINF line matches the group filter and channel name pattern.
-fn is_line_needed(
-    line: &str,
-    group_name: &str,
-    group_filter: &Option<String>,
-    pattern: &Option<ChannelSearchPattern>,
-) -> Result<bool, AppError> {
-    if !line.starts_with("#EXTINF") {
-        return Ok(false);
-    }
-    if let Some(group) = group_filter
-        && group_name.trim().to_lowercase() != group.trim().to_lowercase()
-    {
-        return Ok(false);
-    }
-    if let Some(pat) = pattern {
-        let channel_name = get_channel_name(line);
-        if !pat.is_match(&channel_name)? {
-            return Ok(false);
+#[inline]
+fn eq_lowercase(candidate: &str, expected_lower: &str, expected_is_ascii: bool) -> bool {
+    if expected_is_ascii {
+        if candidate.eq_ignore_ascii_case(expected_lower) {
+            return true;
+        }
+        if candidate.is_ascii() {
+            return false;
         }
     }
-    Ok(true)
+    candidate.to_lowercase() == expected_lower
+}
+
+#[inline]
+fn trim_ascii_fast(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if first > b' ' && first < 0x7F && last > b' ' && last < 0x7F {
+            return s;
+        }
+    }
+    s.trim()
+}
+
+#[inline]
+fn trim_line_and_bom(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if first > b' ' && first < 0x7F && last > b' ' && last < 0x7F {
+            return s;
+        }
+    }
+    s.trim().trim_start_matches('\u{feff}')
+}
+
+#[inline]
+fn eq_trimmed_lowercase(candidate: &str, expected_lower: &str, expected_is_ascii: bool) -> bool {
+    eq_lowercase(
+        trim_ascii_fast(candidate),
+        expected_lower,
+        expected_is_ascii,
+    )
+}
+
+fn playlist_group_matches(playlist: &str, expected_lower: &str, expected_is_ascii: bool) -> bool {
+    if !expected_lower.starts_with("playlist:") {
+        return false;
+    }
+    let trimmed_end = playlist.trim_end();
+    if trimmed_end.is_empty() {
+        expected_lower == "playlist:"
+    } else {
+        expected_lower
+            .strip_prefix("playlist: ")
+            .is_some_and(|suffix| eq_lowercase(trimmed_end, suffix, expected_is_ascii))
+    }
 }
 
 fn compile_channel_search_pattern(
     channel_search: &Option<String>,
 ) -> Result<Option<ChannelSearchPattern>, AppError> {
     ChannelSearchPattern::compile(channel_search)
-}
-
-fn content_type_totals(channels: &[Channel]) -> (usize, usize, usize) {
-    let mut live = 0usize;
-    let mut movie = 0usize;
-    let mut series = 0usize;
-
-    for channel in channels {
-        match channel.content_type {
-            ContentType::Live => live += 1,
-            ContentType::Movie => movie += 1,
-            ContentType::Series => series += 1,
-        }
-    }
-
-    (live, movie, series)
 }
 
 /// Derive a filtered preview from an already-parsed source while preserving
@@ -513,17 +675,18 @@ pub fn filter_playlist_preview(
         .as_deref()
         .map(str::trim)
         .map(str::to_lowercase);
+    let selected_is_ascii = selected_group.as_deref().is_some_and(str::is_ascii);
     let source_is_directory = Path::new(&preview.file_path).is_dir();
 
     let mut channels = Vec::new();
+    let mut live_count = 0usize;
+    let mut movie_count = 0usize;
+    let mut series_count = 0usize;
     for channel in &preview.channels {
         let include_group = selected_group.as_ref().is_none_or(|selected| {
-            channel.group.trim().to_lowercase() == *selected
+            eq_trimmed_lowercase(&channel.group, selected, selected_is_ascii)
                 || (source_is_directory
-                    && format!("{PLAYLIST_GROUP_PREFIX}{}", channel.playlist)
-                        .trim()
-                        .to_lowercase()
-                        == *selected)
+                    && playlist_group_matches(&channel.playlist, selected, selected_is_ascii))
         });
         if !include_group {
             continue;
@@ -534,10 +697,14 @@ pub fn filter_playlist_preview(
         {
             continue;
         }
+        match channel.content_type {
+            ContentType::Live => live_count += 1,
+            ContentType::Movie => movie_count += 1,
+            ContentType::Series => series_count += 1,
+        }
         channels.push(channel.clone());
     }
 
-    let (live_count, movie_count, series_count) = content_type_totals(&channels);
     let (epg_sources, epg_sources_by_playlist) = if source_is_directory {
         epg_sources_for_channels(
             &preview.epg_sources,
@@ -580,9 +747,329 @@ pub struct ParseProgress {
     pub series_found: usize,
 }
 
-/// An `#EXTINF` line awaiting its URL: `(raw line, parsed attributes, group)`.
-/// Attributes are parsed once here rather than again per channel.
-type PendingExtinf = (String, Vec<(String, String)>, String);
+#[derive(Default)]
+struct ExtinfFields<'a> {
+    group_title: Option<Cow<'a, str>>,
+    tvg_id: Option<Cow<'a, str>>,
+    tvg_name: Option<Cow<'a, str>>,
+    tvg_logo: Option<Cow<'a, str>>,
+    tvg_chno: Option<Cow<'a, str>>,
+    language: Option<LanguageCode>,
+    catchup: Option<Cow<'a, str>>,
+    catchup_type: Option<Cow<'a, str>>,
+    catchup_days: Option<Option<u32>>,
+    tvg_rec: Option<Option<u32>>,
+    timeshift: Option<Option<u32>>,
+    catchup_source: Option<Cow<'a, str>>,
+    saw_dispatcharr_stream_id: bool,
+    saw_dispatcharr_max_streams: bool,
+}
+
+#[inline]
+fn record_extinf_attr<'a>(fields: &mut ExtinfFields<'a>, key: &'a str, value: Cow<'a, str>) {
+    match key.len() {
+        4 => {
+            if fields.language.is_none() && key.eq_ignore_ascii_case("lang") {
+                fields.language = normalize_language_candidate_code(&value);
+            }
+        }
+        6 => {
+            if fields.tvg_id.is_none() && key.eq_ignore_ascii_case("tvg-id") {
+                fields.tvg_id = Some(value);
+            }
+        }
+        7 => {
+            if fields.catchup.is_none() && key.eq_ignore_ascii_case("catchup") {
+                fields.catchup = Some(value);
+            } else if fields.tvg_rec.is_none() && key.eq_ignore_ascii_case("tvg-rec") {
+                fields.tvg_rec = Some(parse_catchup_days(&value));
+            }
+        }
+        8 => {
+            if fields.tvg_name.is_none() && key.eq_ignore_ascii_case("tvg-name") {
+                fields.tvg_name = Some(value);
+            } else if fields.tvg_logo.is_none() && key.eq_ignore_ascii_case("tvg-logo") {
+                fields.tvg_logo = Some(value);
+            } else if fields.tvg_chno.is_none() && key.eq_ignore_ascii_case("tvg-chno") {
+                fields.tvg_chno = Some(value);
+            } else if fields.language.is_none()
+                && (key.eq_ignore_ascii_case("tvg-lang") || key.eq_ignore_ascii_case("language"))
+            {
+                fields.language = normalize_language_candidate_code(&value);
+            }
+        }
+        9 => {
+            if fields.timeshift.is_none() && key.eq_ignore_ascii_case("timeshift") {
+                fields.timeshift = Some(parse_catchup_days(&value));
+            }
+        }
+        11 => {
+            if fields.group_title.is_none() && key.eq_ignore_ascii_case("group-title") {
+                fields.group_title = Some(value);
+            } else if fields.language.is_none() && key.eq_ignore_ascii_case("tvg-country") {
+                fields.language = normalize_language_candidate_code(&value);
+            }
+        }
+        12 => {
+            if key.eq_ignore_ascii_case("tvg-language") {
+                if fields.language.is_none() {
+                    fields.language = normalize_language_candidate_code(&value);
+                }
+            } else if fields.catchup_type.is_none() && key.eq_ignore_ascii_case("catchup-type") {
+                fields.catchup_type = Some(value);
+            } else if fields.catchup_days.is_none() && key.eq_ignore_ascii_case("catchup-days") {
+                fields.catchup_days = Some(parse_catchup_days(&value));
+            }
+        }
+        14 => {
+            if fields.catchup_source.is_none() && key.eq_ignore_ascii_case("catchup-source") {
+                fields.catchup_source = Some(value);
+            }
+        }
+        23 => {
+            if key == crate::engine::dispatcharr::ATTR_STREAM_ID {
+                fields.saw_dispatcharr_stream_id = true;
+            }
+        }
+        25 if key == crate::engine::dispatcharr::ATTR_MAX_STREAMS => {
+            fields.saw_dispatcharr_max_streams = true;
+        }
+        _ => {}
+    }
+}
+
+fn scan_extinf_fields_fallback<'a>(header: &'a str) -> ExtinfFields<'a> {
+    let payload = header
+        .split_once(':')
+        .map(|(_, after_colon)| after_colon)
+        .unwrap_or(header);
+    let mut fields = ExtinfFields::default();
+    scan_attributes(payload, true, |key, value| {
+        record_extinf_attr(&mut fields, key, value);
+    });
+    fields
+}
+
+/// Fused single-pass `#EXTINF` scanner that extracts attributes and finds the
+/// unquoted title comma in one byte sweep. Falls back to `find_unquoted_comma`
+/// + `scan_attributes` on unusual/malformed inputs (missing `:`, bare quotes).
+fn scan_extinf_line<'a>(line: &'a str) -> (Option<usize>, ExtinfFields<'a>) {
+    let bytes = line.as_bytes();
+    if bytes.len() < 8 || bytes[7] != b':' {
+        let comma = find_unquoted_comma(line);
+        let header = comma.map_or(line, |pos| &line[..pos]);
+        return (comma, scan_extinf_fields_fallback(header));
+    }
+
+    let mut fields = ExtinfFields::default();
+    let mut i = 8usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b',' {
+            return (Some(i), fields);
+        }
+
+        let key_start = i;
+        let mut saw_quote_in_key = false;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b','
+        {
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                saw_quote_in_key = true;
+            }
+            i += 1;
+        }
+        if saw_quote_in_key {
+            let comma = find_unquoted_comma(line);
+            let header = comma.map_or(line, |pos| &line[..pos]);
+            return (comma, scan_extinf_fields_fallback(header));
+        }
+        let key_end = i;
+
+        let mut eq_pos = i;
+        while eq_pos < bytes.len() && bytes[eq_pos].is_ascii_whitespace() {
+            eq_pos += 1;
+        }
+        if eq_pos >= bytes.len() || bytes[eq_pos] != b'=' {
+            i = key_end;
+            continue;
+        }
+        i = eq_pos + 1;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if key_start == key_end {
+            continue;
+        }
+        if bytes[i] == b',' {
+            return (Some(i), fields);
+        }
+
+        let value: Cow<'a, str> = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let value_start = i;
+            let mut escaped = false;
+            let mut has_backslash = false;
+            while i < bytes.len() {
+                let byte = bytes[i];
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if byte == b'\\' {
+                    escaped = true;
+                    has_backslash = true;
+                    i += 1;
+                    continue;
+                }
+                if byte == quote {
+                    break;
+                }
+                i += 1;
+            }
+
+            let raw = &line[value_start..i];
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+            }
+            if has_backslash {
+                Cow::Owned(unescape_quoted_attribute(raw, quote))
+            } else {
+                Cow::Borrowed(trim_ascii_fast(raw))
+            }
+        } else {
+            let value_start = i;
+            let mut saw_quote = false;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b',' {
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    saw_quote = true;
+                }
+                i += 1;
+            }
+            if saw_quote {
+                let comma = find_unquoted_comma(line);
+                let header = comma.map_or(line, |pos| &line[..pos]);
+                return (comma, scan_extinf_fields_fallback(header));
+            }
+            Cow::Borrowed(trim_ascii_fast(&line[value_start..i]))
+        };
+
+        let key = trim_ascii_fast(&line[key_start..key_end]);
+        if !key.is_empty() && !value.is_empty() {
+            record_extinf_attr(&mut fields, key, value);
+        }
+    }
+
+    (None, fields)
+}
+
+impl ExtinfFields<'_> {
+    fn catchup_metadata(self) -> (Option<String>, Option<u32>, Option<String>) {
+        let kind_raw = self.catchup.or(self.catchup_type);
+        if let Some(ref kind) = kind_raw
+            && is_disabled_catchup_kind(kind)
+        {
+            return (None, None, None);
+        }
+
+        let days = self
+            .catchup_days
+            .flatten()
+            .or_else(|| self.tvg_rec.flatten())
+            .or_else(|| self.timeshift.flatten());
+        let source = self.catchup_source.map(Cow::into_owned);
+        let kind = kind_raw
+            .map(|value| value.to_ascii_lowercase())
+            .or_else(|| (days.is_some() || source.is_some()).then(|| "default".to_string()));
+        (kind, days, source)
+    }
+}
+
+/// An `#EXTINF` line that matched filters and is awaiting its stream URL.
+struct PendingChannel {
+    extinf_line: String,
+    name: String,
+    group: String,
+    language: Option<String>,
+    tvg_id: Option<String>,
+    tvg_name: Option<String>,
+    tvg_logo: Option<String>,
+    tvg_chno: Option<String>,
+    catchup: Option<String>,
+    catchup_days: Option<u32>,
+    catchup_source: Option<String>,
+    is_dispatcharr_row: bool,
+    saw_dispatcharr_max_streams: bool,
+}
+
+/// Zero-copy line iterator over a `BufRead`: yields slices directly from the
+/// reader's internal buffer whenever `\n` falls inside the current chunk, and
+/// only copies into `overflow` for lines spanning buffer boundaries.
+fn for_each_line_bytes<R: BufRead>(
+    mut reader: R,
+    mut on_line: impl FnMut(&[u8]) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let mut overflow = Vec::with_capacity(512);
+    loop {
+        let buf = reader.fill_buf().map_err(AppError::Io)?;
+        if buf.is_empty() {
+            if !overflow.is_empty() {
+                let line = overflow.strip_suffix(b"\r").unwrap_or(&overflow);
+                on_line(line)?;
+                overflow.clear();
+            }
+            break;
+        }
+
+        let mut consumed = 0usize;
+        if !overflow.is_empty() {
+            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                overflow.extend_from_slice(&buf[..nl]);
+                consumed = nl + 1;
+                let line = overflow.strip_suffix(b"\r").unwrap_or(&overflow);
+                on_line(line)?;
+                overflow.clear();
+            } else {
+                overflow.extend_from_slice(buf);
+                let len = buf.len();
+                reader.consume(len);
+                continue;
+            }
+        }
+
+        while consumed < buf.len() {
+            let rest = &buf[consumed..];
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                let mut line = &rest[..nl];
+                if line.ends_with(b"\r") {
+                    line = &line[..line.len() - 1];
+                }
+                consumed += nl + 1;
+                on_line(line)?;
+            } else {
+                overflow.extend_from_slice(rest);
+                consumed = buf.len();
+                break;
+            }
+        }
+        reader.consume(consumed);
+    }
+    Ok(())
+}
 
 fn parse_playlist_reader<R: BufRead>(
     reader: R,
@@ -591,34 +1078,43 @@ fn parse_playlist_reader<R: BufRead>(
     group_filter: &Option<String>,
     pattern: &Option<ChannelSearchPattern>,
     on_channel_parsed: Option<&dyn Fn(ParseProgress)>,
+    estimated_channels: usize,
 ) -> Result<PlaylistPreview, AppError> {
-    let mut channels = Vec::new();
-    let mut groups = BTreeSet::new();
+    let group_filter_lower = group_filter
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_lowercase);
+    let group_filter_is_ascii = group_filter_lower.as_deref().is_some_and(str::is_ascii);
+    let mut channels = Vec::with_capacity(estimated_channels);
+    let mut groups = HashSet::<String>::new();
     let mut source_index = 0usize;
     let mut live_found = 0usize;
     let mut movie_found = 0usize;
     let mut series_found = 0usize;
+    let mut live_count = 0usize;
+    let mut movie_count = 0usize;
+    let mut series_count = 0usize;
+    let mut dispatcharr_limited_accounts = false;
     let mut pending_channel = false;
-    let mut pending_extinf: Option<PendingExtinf> = None;
+    let mut pending_extinf: Option<PendingChannel> = None;
     let mut pending_metadata: Vec<String> = Vec::new();
     let mut orphaned_extinf = 0u32;
     let mut epg_sources: Vec<String> = Vec::new();
 
-    for raw_line in reader.split(b'\n') {
-        let raw_line = raw_line.map_err(AppError::Io)?;
-        let mut line = String::from_utf8_lossy(&raw_line).to_string();
-        if line.ends_with('\r') {
-            line.pop();
-        }
-        let line = line.trim().trim_start_matches('\u{feff}').to_string();
+    for_each_line_bytes(reader, |slice| {
+        let line_cow = match std::str::from_utf8(slice) {
+            Ok(valid) => Cow::Borrowed(valid),
+            Err(_) => String::from_utf8_lossy(slice),
+        };
+        let line = trim_line_and_bom(line_cow.as_ref());
 
         if !pending_channel && line.starts_with("#EXTM3U") {
-            for source in parse_header_epg_sources(&line) {
+            for source in parse_header_epg_sources(line) {
                 if !epg_sources.contains(&source) {
                     epg_sources.push(source);
                 }
             }
-            continue;
+            return Ok(());
         }
 
         if line.starts_with("#EXTINF") {
@@ -630,64 +1126,132 @@ fn parse_playlist_reader<R: BufRead>(
             pending_extinf = None;
             pending_metadata.clear();
 
-            let attrs = parse_extinf_attributes(&line);
-            let group = group_name_from_attrs(&attrs);
+            let (comma, mut fields) = scan_extinf_line(line);
+            let group_cow = fields
+                .group_title
+                .take()
+                .unwrap_or(Cow::Borrowed("Unknown Group"));
             // Always collect groups for the filter dropdown, even for skipped channels.
-            groups.insert(group.clone());
-
-            if is_line_needed(&line, &group, group_filter, pattern)? {
-                pending_extinf = Some((line, attrs, group));
+            if !groups.contains(group_cow.as_ref()) {
+                groups.insert(group_cow.as_ref().to_string());
             }
-            continue;
+
+            if let Some(ref selected_group) = group_filter_lower
+                && !eq_trimmed_lowercase(group_cow.as_ref(), selected_group, group_filter_is_ascii)
+            {
+                return Ok(());
+            }
+
+            let name_str = comma
+                .map(|pos| trim_ascii_fast(&line[pos + 1..]))
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Unknown Channel");
+
+            if let Some(pat) = pattern
+                && !pat.is_match(name_str)?
+            {
+                return Ok(());
+            }
+
+            let language = fields
+                .language
+                .take()
+                .or_else(|| extract_prefixed_language_code(group_cow.as_ref()))
+                .or_else(|| extract_prefixed_language_code(name_str))
+                .map(LanguageCode::into_string);
+            let tvg_id = fields.tvg_id.take().map(Cow::into_owned);
+            let tvg_name = fields.tvg_name.take().map(Cow::into_owned);
+            let tvg_logo = fields.tvg_logo.take().map(Cow::into_owned);
+            let tvg_chno = fields.tvg_chno.take().map(Cow::into_owned);
+            let is_dispatcharr_row = fields.saw_dispatcharr_stream_id
+                || (name_str.len() >= crate::engine::dispatcharr::ATTR_STREAM_ID.len()
+                    && name_str.contains(crate::engine::dispatcharr::ATTR_STREAM_ID));
+            let saw_dispatcharr_max_streams = fields.saw_dispatcharr_max_streams;
+            let (catchup, catchup_days, catchup_source) = fields.catchup_metadata();
+
+            pending_extinf = Some(PendingChannel {
+                extinf_line: line.to_string(),
+                name: name_str.to_string(),
+                group: group_cow.into_owned(),
+                language,
+                tvg_id,
+                tvg_name,
+                tvg_logo,
+                tvg_chno,
+                catchup,
+                catchup_days,
+                catchup_source,
+                is_dispatcharr_row,
+                saw_dispatcharr_max_streams,
+            });
+            return Ok(());
         }
 
         if pending_channel {
             if line.is_empty() || line.starts_with('#') {
                 if pending_extinf.is_some() {
-                    pending_metadata.push(line);
+                    pending_metadata.push(line.to_string());
                 }
-                continue;
+                return Ok(());
             }
 
             // Rows synthesized from Dispatcharr's channel list are live
-            // channels whatever their stream URL looks like.
-            let content_type = match &pending_extinf {
-                Some((extinf_line, _, _))
-                    if crate::engine::dispatcharr::is_dispatcharr_row(extinf_line) =>
-                {
+            // channels whatever their stream URL looks like. When a channel is
+            // filtered out and no progress callback is listening, skip URL
+            // classification entirely.
+            if let Some(pending) = pending_extinf.take() {
+                let content_type = if pending.is_dispatcharr_row {
                     ContentType::Live
+                } else {
+                    ContentType::detect_from_url(line)
+                };
+                match content_type {
+                    ContentType::Live => {
+                        live_found += 1;
+                        live_count += 1;
+                    }
+                    ContentType::Movie => {
+                        movie_found += 1;
+                        movie_count += 1;
+                    }
+                    ContentType::Series => {
+                        series_found += 1;
+                        series_count += 1;
+                    }
                 }
-                _ => ContentType::detect_from_url(&line),
-            };
-            match content_type {
-                ContentType::Live => live_found += 1,
-                ContentType::Movie => movie_found += 1,
-                ContentType::Series => series_found += 1,
-            }
-
-            if let Some((extinf_line, attrs, group)) = pending_extinf.take() {
-                let name = get_channel_name(&extinf_line);
-                let language = language_from_attrs(&attrs, &group, &name);
-                let (tvg_id, tvg_name, tvg_logo, tvg_chno) = tvg_metadata_from_attrs(&attrs);
-                let (catchup, catchup_days, catchup_source) = catchup_metadata_from_attrs(&attrs);
+                if !dispatcharr_limited_accounts
+                    && pending.saw_dispatcharr_max_streams
+                    && crate::engine::dispatcharr::dispatcharr_connection_limit(
+                        &pending.extinf_line,
+                    )
+                    .is_some()
+                {
+                    dispatcharr_limited_accounts = true;
+                }
                 channels.push(Channel {
                     index: source_index,
                     playlist: playlist_name.clone(),
-                    name,
-                    group,
-                    language,
-                    tvg_id,
-                    tvg_name,
-                    tvg_logo,
-                    tvg_chno,
-                    catchup,
-                    catchup_days,
-                    catchup_source,
-                    url: line,
+                    name: pending.name,
+                    group: pending.group,
+                    language: pending.language,
+                    tvg_id: pending.tvg_id,
+                    tvg_name: pending.tvg_name,
+                    tvg_logo: pending.tvg_logo,
+                    tvg_chno: pending.tvg_chno,
+                    catchup: pending.catchup,
+                    catchup_days: pending.catchup_days,
+                    catchup_source: pending.catchup_source,
+                    url: line.to_string(),
                     content_type,
-                    extinf_line,
+                    extinf_line: pending.extinf_line,
                     metadata_lines: std::mem::take(&mut pending_metadata),
                 });
+            } else if on_channel_parsed.is_some() {
+                match ContentType::detect_from_url(line) {
+                    ContentType::Live => live_found += 1,
+                    ContentType::Movie => movie_found += 1,
+                    ContentType::Series => series_found += 1,
+                }
             }
 
             pending_channel = false;
@@ -701,7 +1265,8 @@ fn parse_playlist_reader<R: BufRead>(
                 });
             }
         }
-    }
+        Ok(())
+    })?;
 
     if pending_channel && pending_extinf.is_some() {
         orphaned_extinf += 1;
@@ -717,7 +1282,8 @@ fn parse_playlist_reader<R: BufRead>(
         channels.len(),
         groups.len()
     );
-    let (live_count, movie_count, series_count) = content_type_totals(&channels);
+    let mut sorted_groups: Vec<String> = groups.into_iter().collect();
+    sorted_groups.sort();
     let epg_sources_by_playlist = BTreeMap::from([(playlist_name.clone(), epg_sources.clone())]);
     Ok(PlaylistPreview {
         file_path: file_path.to_string(),
@@ -732,14 +1298,12 @@ fn parse_playlist_reader<R: BufRead>(
         xtream_account_info: None,
         dispatcharr_connection: None,
         // Reopened Dispatcharr exports keep their account limits.
-        dispatcharr_limited_accounts: channels.iter().any(|channel| {
-            crate::engine::dispatcharr::dispatcharr_connection_limit(&channel.extinf_line).is_some()
-        }),
+        dispatcharr_limited_accounts,
         total_channels: channels.len(),
         live_count,
         movie_count,
         series_count,
-        groups: groups.into_iter().collect(),
+        groups: sorted_groups,
         channels,
     })
 }
@@ -774,7 +1338,15 @@ pub fn parse_playlist_with_progress(
 
     log::info!("Parsing playlist: {}", file_path);
     let file = std::fs::File::open(path).map_err(AppError::Io)?;
-    let reader = std::io::BufReader::new(file);
+    let estimated_channels = if group_filter.is_none() && channel_search.is_none() {
+        file.metadata()
+            .ok()
+            .map(|m| ((m.len() as usize) / 200).min(500_000))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
     let playlist_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -788,6 +1360,7 @@ pub fn parse_playlist_with_progress(
         group_filter,
         &pattern,
         on_channel_parsed,
+        estimated_channels,
     )
 }
 
@@ -799,7 +1372,12 @@ pub fn parse_m3u(
     channel_search: &Option<String>,
 ) -> Result<PlaylistPreview, AppError> {
     let pattern = compile_channel_search_pattern(channel_search)?;
-    let reader = std::io::BufReader::new(std::io::Cursor::new(input));
+    let estimated_channels = if group_filter.is_none() && channel_search.is_none() {
+        (input.len() / 200).min(500_000)
+    } else {
+        0
+    };
+    let reader = std::io::Cursor::new(input);
     parse_playlist_reader(
         reader,
         "<memory>",
@@ -807,6 +1385,7 @@ pub fn parse_m3u(
         group_filter,
         &pattern,
         None,
+        estimated_channels,
     )
 }
 
@@ -824,10 +1403,19 @@ fn parse_playlist_directory(
     }
 
     let pattern = compile_channel_search_pattern(channel_search)?;
+    let group_filter_lower = group_filter
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_lowercase);
+    let group_filter_is_ascii = group_filter_lower.as_deref().is_some_and(str::is_ascii);
 
     let mut channels = Vec::new();
-    let mut groups = BTreeSet::new();
+    let mut groups = HashSet::<String>::new();
     let mut source_index = 0usize;
+    let mut live_count = 0usize;
+    let mut movie_count = 0usize;
+    let mut series_count = 0usize;
+    let mut dispatcharr_limited_accounts = false;
     let mut parsed_progress = ParseProgress::default();
     let mut epg_sources: Vec<String> = Vec::new();
     let mut epg_sources_by_playlist = BTreeMap::new();
@@ -857,7 +1445,7 @@ fn parse_playlist_directory(
                 epg_sources.push(source.clone());
             }
         }
-        epg_sources_by_playlist.insert(playlist_id.clone(), parsed.epg_sources.clone());
+        epg_sources_by_playlist.insert(playlist_id.clone(), parsed.epg_sources);
         let last = last_reported.get();
         parsed_progress = ParseProgress {
             channels_found: base_progress.channels_found + last.channels_found,
@@ -865,18 +1453,30 @@ fn parse_playlist_directory(
             movie_found: base_progress.movie_found + last.movie_found,
             series_found: base_progress.series_found + last.series_found,
         };
+
+        if parsed.channels.is_empty() {
+            continue;
+        }
+        let playlist_group = format!("{PLAYLIST_GROUP_PREFIX}{playlist_id}");
+        let playlist_group_matches_filter = group_filter_lower.as_deref().is_some_and(|selected| {
+            eq_trimmed_lowercase(&playlist_group, selected, group_filter_is_ascii)
+        });
+        if !groups.contains(playlist_group.as_str()) {
+            groups.insert(playlist_group);
+        }
+
         for mut channel in parsed.channels {
             channel.playlist.clone_from(&playlist_id);
-            let playlist_group = format!("{}{}", PLAYLIST_GROUP_PREFIX, channel.playlist);
-            groups.insert(channel.group.clone());
-            groups.insert(playlist_group.clone());
+            if !groups.contains(channel.group.as_str()) {
+                groups.insert(channel.group.clone());
+            }
 
-            let include_group = if let Some(selected_group) = group_filter {
-                let selected = selected_group.trim().to_lowercase();
-                channel.group.trim().to_lowercase() == selected
-                    || playlist_group.trim().to_lowercase() == selected
-            } else {
-                true
+            let include_group = match group_filter_lower.as_deref() {
+                Some(selected) => {
+                    playlist_group_matches_filter
+                        || eq_trimmed_lowercase(&channel.group, selected, group_filter_is_ascii)
+                }
+                None => true,
             };
 
             let include_search = if let Some(ref pat) = pattern {
@@ -889,6 +1489,19 @@ fn parse_playlist_directory(
             source_index += 1;
 
             if include_group && include_search {
+                match channel.content_type {
+                    ContentType::Live => live_count += 1,
+                    ContentType::Movie => movie_count += 1,
+                    ContentType::Series => series_count += 1,
+                }
+                if !dispatcharr_limited_accounts
+                    && crate::engine::dispatcharr::dispatcharr_connection_limit(
+                        &channel.extinf_line,
+                    )
+                    .is_some()
+                {
+                    dispatcharr_limited_accounts = true;
+                }
                 channels.push(channel);
             }
         }
@@ -899,7 +1512,8 @@ fn parse_playlist_directory(
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| dir_path.to_string());
 
-    let (live_count, movie_count, series_count) = content_type_totals(&channels);
+    let mut sorted_groups: Vec<String> = groups.into_iter().collect();
+    sorted_groups.sort();
     let (epg_sources, epg_sources_by_playlist) =
         epg_sources_for_channels(&epg_sources, &epg_sources_by_playlist, &channels);
     Ok(PlaylistPreview {
@@ -915,14 +1529,12 @@ fn parse_playlist_directory(
         xtream_account_info: None,
         dispatcharr_connection: None,
         // Reopened Dispatcharr exports keep their account limits.
-        dispatcharr_limited_accounts: channels.iter().any(|channel| {
-            crate::engine::dispatcharr::dispatcharr_connection_limit(&channel.extinf_line).is_some()
-        }),
+        dispatcharr_limited_accounts,
         total_channels: channels.len(),
         live_count,
         movie_count,
         series_count,
-        groups: groups.into_iter().collect(),
+        groups: sorted_groups,
         channels,
     })
 }
@@ -1629,5 +2241,45 @@ http://example.com/series/one.mkv
         );
 
         std::fs::remove_dir_all(root).expect("fixture directory should be removable");
+    }
+
+    #[test]
+    fn test_parser_handles_adversarial_utf8_escapes_and_malformed_lines() {
+        // Lone backslash before multi-byte UTF-8, unclosed quote, invalid UTF-8 bytes,
+        // mixed-case attributes, duplicate attributes (first wins), escaped quotes, CRLF.
+        let inputs: &[&[u8]] = &[
+            b"#EXTINF:-1 tvg-name=\"\\\xc3\xa9\" group-title=\"A\\\"B\\\\C\",Ch \xc3\xa9\nhttp://example.com/1.ts\n",
+            b"#EXTINF:-1 tvg-name=\"unclosed\\",
+            b"#EXTINF:-1 tvg-name='unclosed\\\xf0\x9f\x93\xba",
+            b"#EXTINF:-1 \xc2\xa0group-title=\"NBSP\",Test\r\nhttp://example.com/2.ts",
+            b"\xff\xfe#EXTINF:-1 group-title=\"Bad\xffBytes\",Name\xff\nhttp://example.com/3.ts\n",
+            b"#EXTINF:-1 GROUP-TITLE=\"First\" group-title=\"Second\" CATCHUP-DAYS=\"0\" TVG-REC=\"bad\" TIMESHIFT=\"5\" TVG-LANGUAGE=\"invalid\" LANG=\"german\",Ch\nhttp://example.com/4.ts\n",
+            b"#EXTINF:-1 catchup=\"OFF\" catchup-days=\"7\",Disabled\nhttp://example.com/5.ts\n",
+        ];
+
+        for raw in inputs {
+            let text = String::from_utf8_lossy(raw);
+            let _ = parse_extinf_attributes(&text);
+            let _ = get_channel_name(&text);
+            let _ = get_group_name(&text);
+            let _ = parse_m3u(raw, "adv.m3u8", &None, &None);
+        }
+
+        let escaped = parse_m3u(inputs[0], "esc.m3u8", &None, &None).expect("escaped parse");
+        assert_eq!(escaped.channels.len(), 1);
+        assert_eq!(escaped.channels[0].group, "A\"B\\C");
+        assert_eq!(escaped.channels[0].tvg_name.as_deref(), Some("\\é"));
+        assert_eq!(escaped.channels[0].name, "Ch é");
+
+        let mixed = parse_m3u(inputs[5], "mixed.m3u8", &None, &None).expect("mixed parse");
+        assert_eq!(mixed.channels.len(), 1);
+        assert_eq!(mixed.channels[0].group, "First");
+        assert_eq!(mixed.channels[0].catchup.as_deref(), Some("default"));
+        assert_eq!(mixed.channels[0].catchup_days, Some(5));
+        assert_eq!(mixed.channels[0].language.as_deref(), Some("DE"));
+
+        let disabled = parse_m3u(inputs[6], "disabled.m3u8", &None, &None).expect("disabled parse");
+        assert_eq!(disabled.channels[0].catchup, None);
+        assert_eq!(disabled.channels[0].catchup_days, None);
     }
 }

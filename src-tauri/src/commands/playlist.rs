@@ -289,20 +289,29 @@ fn extract_host_fast(url: &str) -> Option<&str> {
         .or_else(|| url.strip_prefix("https://"))
         .or_else(|| url.strip_prefix("rtsp://"))
         .or_else(|| url.strip_prefix("rtmp://"))?;
-    // Skip userinfo if present (user:pass@)
-    let after_userinfo = after_scheme
-        .rfind('@')
-        .map(|pos| &after_scheme[pos + 1..])
-        .unwrap_or(after_scheme);
-    let host = if let Some(bracketed) = after_userinfo.strip_prefix('[') {
+
+    // Find end of authority (first `/`, `?`, or `#`) and last `@` inside it in
+    // one forward pass instead of scanning the whole URL path/query backwards.
+    let bytes = after_scheme.as_bytes();
+    let mut auth_end = bytes.len();
+    let mut last_at = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'/' || b == b'?' || b == b'#' {
+            auth_end = i;
+            break;
+        }
+        if b == b'@' {
+            last_at = Some(i);
+        }
+    }
+    let host_start = last_at.map_or(0, |pos| pos + 1);
+    let authority = &after_scheme[host_start..auth_end];
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
         let end = bracketed.find(']')?;
         &bracketed[..end]
     } else {
-        // Host ends at first '/', ':', '?', or '#' (port, path, query, or fragment)
-        let end = after_userinfo
-            .find(['/', ':', '?', '#'])
-            .unwrap_or(after_userinfo.len());
-        &after_userinfo[..end]
+        let end = authority.find(':').unwrap_or(authority.len());
+        &authority[..end]
     };
     if host.is_empty() {
         return None;
@@ -310,13 +319,57 @@ fn extract_host_fast(url: &str) -> Option<&str> {
     Some(host)
 }
 
+fn add_host_count(
+    counts: &mut HashMap<String, usize>,
+    host: &str,
+    delta: usize,
+    stack_buf: &mut [u8; 256],
+) {
+    if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+        if let Some(count) = counts.get_mut(host) {
+            *count += delta;
+        } else {
+            counts.insert(host.to_string(), delta);
+        }
+    } else if host.len() <= stack_buf.len() {
+        for (dst, src) in stack_buf.iter_mut().zip(host.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&stack_buf[..host.len()])
+            .expect("ASCII lowercasing preserves UTF-8");
+        if let Some(count) = counts.get_mut(lower) {
+            *count += delta;
+        } else {
+            counts.insert(lower.to_string(), delta);
+        }
+    } else {
+        *counts.entry(host.to_ascii_lowercase()).or_insert(0) += delta;
+    }
+}
+
 fn channel_host_counts(channels: &[Channel]) -> HashMap<String, usize> {
     let mut counts = HashMap::<String, usize>::new();
+    let mut stack_buf = [0u8; 256];
+    // Most playlists reference only 1–4 distinct hosts; accumulate in a tiny
+    // stack table before flushing to the HashMap to avoid per-row SipHash.
+    let mut hot: [(&str, usize); 4] = [("", 0); 4];
+    let mut hot_len = 0usize;
+
     for channel in channels {
         let Some(host) = extract_host_fast(channel.url.trim()) else {
             continue;
         };
-        *counts.entry(host.to_ascii_lowercase()).or_insert(0) += 1;
+        if let Some(slot) = hot[..hot_len].iter_mut().find(|(h, _)| *h == host) {
+            slot.1 += 1;
+        } else if hot_len < hot.len() {
+            hot[hot_len] = (host, 1);
+            hot_len += 1;
+        } else {
+            add_host_count(&mut counts, host, 1, &mut stack_buf);
+        }
+    }
+    for &(host, count) in &hot[..hot_len] {
+        add_host_count(&mut counts, host, count, &mut stack_buf);
     }
     counts
 }
@@ -331,7 +384,7 @@ fn dominant_host_from_counts(counts: &HashMap<String, usize>) -> Option<String> 
 }
 
 /// Returns `true` when ≥90% of parseable channel URLs share the same hostname.
-pub(crate) fn is_single_provider_check(channels: &[Channel]) -> bool {
+pub fn is_single_provider_check(channels: &[Channel]) -> bool {
     is_single_provider(channels)
 }
 
@@ -1153,10 +1206,7 @@ pub(crate) async fn open_playlist_dispatcharr_inner(
     // Sessions are keyed by connection, not source identity: a saved source's
     // identity stays the same when its server or account is edited.
     dispatcharr::register_session(&source_key, client);
-    preview.dispatcharr_limited_accounts = preview
-        .channels
-        .iter()
-        .any(|channel| dispatcharr::dispatcharr_connection_limit(&channel.extinf_line).is_some());
+    // `parse_playlist_off_thread` already sets `dispatcharr_limited_accounts`.
     preview.dispatcharr_connection = Some(source_key);
     preview.source_identity = Some(source_identity);
     Ok(preview)

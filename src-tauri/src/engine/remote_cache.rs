@@ -267,11 +267,12 @@ async fn download_playlist_to_file(
     // Stream chunks straight to the temp file so peak memory stays at chunk
     // size instead of the full download (up to the 200 MiB cap).
     let download_result = async {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncWriteExt, BufWriter};
 
-        let mut file = tokio::fs::File::create(tmp_path)
+        let file = tokio::fs::File::create(tmp_path)
             .await
             .map_err(AppError::Io)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
         let mut total = 0u64;
         let mut stream = response.bytes_stream();
         let download_start = Instant::now();
@@ -287,7 +288,7 @@ async fn download_playlist_to_file(
                     max_bytes / (1024 * 1024)
                 )));
             }
-            file.write_all(&chunk).await.map_err(AppError::Io)?;
+            writer.write_all(&chunk).await.map_err(AppError::Io)?;
             if last_progress.elapsed() >= PROGRESS_THROTTLE {
                 emit_load_progress(
                     host,
@@ -299,7 +300,7 @@ async fn download_playlist_to_file(
                 last_progress = Instant::now();
             }
         }
-        file.flush().await.map_err(AppError::Io)?;
+        writer.flush().await.map_err(AppError::Io)?;
 
         // Final progress emission to ensure the UI shows the complete size.
         let elapsed = download_start.elapsed().as_secs_f64();

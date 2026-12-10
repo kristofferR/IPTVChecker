@@ -8,7 +8,10 @@
 //! order, deletes) key off those IDs.
 
 use crate::engine::ffmpeg::parse_kbps;
-use crate::engine::parser::{escape_extinf_value, flatten_extinf_title, parse_extinf_attributes};
+use crate::engine::parser::{
+    escape_extinf_value, parse_extinf_attributes, push_escaped_extinf_value,
+    push_flattened_extinf_title,
+};
 use crate::engine::remote_cache::{
     PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT, PLAYLIST_DOWNLOAD_USER_AGENT, parse_http_url,
 };
@@ -22,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -217,7 +221,7 @@ pub(crate) fn dispatcharr_host_label(base: &Url) -> String {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct DispatcharrChannel {
+pub struct DispatcharrChannel {
     pub id: i64,
     pub uuid: Option<String>,
     pub name: String,
@@ -253,10 +257,12 @@ impl DispatcharrChannel {
     /// The channel's ID in Dispatcharr's `/output/epg`, which with
     /// `tvg_id_source=channel_number` (requested in `build_m3u`) keys channels
     /// by number, falling back to the channel ID.
-    fn guide_id(&self) -> String {
-        self.number()
-            .map(format_channel_number)
-            .unwrap_or_else(|| self.id.to_string())
+    fn push_guide_id(&self, out: &mut String) {
+        if let Some(number) = self.number() {
+            push_channel_number(out, number);
+        } else {
+            let _ = write!(out, "{}", self.id);
+        }
     }
 
     fn logo_id(&self) -> Option<i64> {
@@ -275,7 +281,7 @@ impl DispatcharrChannel {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub(crate) struct DispatcharrStream {
+pub struct DispatcharrStream {
     pub id: i64,
     pub name: String,
     pub tvg_id: Option<String>,
@@ -319,7 +325,7 @@ pub(crate) struct DispatcharrGroup {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct DispatcharrM3uAccount {
+pub struct DispatcharrM3uAccount {
     pub id: i64,
     pub name: String,
     /// Concurrent streams the provider allows; 0 means unlimited.
@@ -331,7 +337,7 @@ pub(crate) struct DispatcharrM3uAccount {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
-pub(crate) struct DispatcharrM3uProfile {
+pub struct DispatcharrM3uProfile {
     pub id: i64,
     pub max_streams: u32,
     pub is_active: bool,
@@ -345,18 +351,19 @@ impl DispatcharrM3uAccount {
     /// of them is unlimited. Falls back to the account's own limit when it
     /// reports no active profiles.
     pub(crate) fn connection_limit(&self) -> u32 {
-        let active = self
-            .profiles
-            .iter()
-            .filter(|profile| profile.is_active)
-            .collect::<Vec<_>>();
-        if active.is_empty() {
-            return self.max_streams;
+        let mut has_active = false;
+        let mut total = 0u32;
+        for profile in &self.profiles {
+            if !profile.is_active {
+                continue;
+            }
+            has_active = true;
+            if profile.max_streams == 0 {
+                return 0;
+            }
+            total += profile.max_streams;
         }
-        if active.iter().any(|profile| profile.max_streams == 0) {
-            return 0;
-        }
-        active.iter().map(|profile| profile.max_streams).sum()
+        if has_active { total } else { self.max_streams }
     }
 
     /// The panel's timezone from the default profile's Xtream login, as
@@ -938,38 +945,64 @@ impl DispatcharrClient {
         &self,
         ids: &[i64],
     ) -> Result<Vec<DispatcharrStream>, AppError> {
-        let mut streams = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(STREAMS_BY_IDS_CHUNK) {
-            let body = json!({ "ids": chunk });
-            // Current servers answer with a bare list; follow pages in case
-            // a server paginates, repeating the request body for each page.
-            let mut url = Some(self.endpoint("/api/channels/streams/by-ids/")?);
-            let mut pages = 0;
-            while let Some(current) = url.take() {
-                pages += 1;
-                if pages > MAX_PAGES {
-                    return Err(AppError::Other(format!(
-                        "Dispatcharr stream lookup exceeded {} pages",
-                        MAX_PAGES
-                    )));
-                }
-                let bytes = self
-                    .send(Method::POST, current, Some(&body))
-                    .await?
-                    .bytes()
-                    .await?;
-                match serde_json::from_slice::<ListPage<DispatcharrStream>>(&bytes).map_err(
-                    |error| {
-                        AppError::Parse(format!("Unexpected Dispatcharr stream lookup: {}", error))
-                    },
-                )? {
-                    ListPage::Bare(items) => streams.extend(items),
-                    ListPage::Paginated { results, next } => {
-                        streams.extend(results);
-                        url = next.as_deref().and_then(|next| self.rewrite_next(next));
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chunk_requests: Vec<(usize, usize, Value)> = ids
+            .chunks(STREAMS_BY_IDS_CHUNK)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| (chunk_idx, chunk.len(), json!({ "ids": chunk })))
+            .collect();
+        let chunk_results = stream::iter(chunk_requests)
+            .map(|(chunk_idx, chunk_len, body)| async move {
+                let mut chunk_streams = Vec::with_capacity(chunk_len);
+                // Current servers answer with a bare list; follow pages in case
+                // a server paginates, repeating the request body for each page.
+                let mut url = Some(self.endpoint("/api/channels/streams/by-ids/")?);
+                let mut pages = 0;
+                while let Some(current) = url.take() {
+                    pages += 1;
+                    if pages > MAX_PAGES {
+                        return Err(AppError::Other(format!(
+                            "Dispatcharr stream lookup exceeded {} pages",
+                            MAX_PAGES
+                        )));
+                    }
+                    let bytes = self
+                        .send(Method::POST, current, Some(&body))
+                        .await?
+                        .bytes()
+                        .await?;
+                    match serde_json::from_slice::<ListPage<DispatcharrStream>>(&bytes).map_err(
+                        |error| {
+                            AppError::Parse(format!(
+                                "Unexpected Dispatcharr stream lookup: {}",
+                                error
+                            ))
+                        },
+                    )? {
+                        ListPage::Bare(items) => chunk_streams.extend(items),
+                        ListPage::Paginated { results, next } => {
+                            chunk_streams.extend(results);
+                            url = next.as_deref().and_then(|next| self.rewrite_next(next));
+                        }
                     }
                 }
-            }
+                Ok::<(usize, Vec<DispatcharrStream>), AppError>((chunk_idx, chunk_streams))
+            })
+            .buffer_unordered(CHANNEL_STREAMS_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut ordered = Vec::with_capacity(chunk_results.len());
+        for result in chunk_results {
+            ordered.push(result?);
+        }
+        ordered.sort_unstable_by_key(|(idx, _)| *idx);
+
+        let mut streams = Vec::with_capacity(ids.len());
+        for (_, chunk_streams) in ordered {
+            streams.extend(chunk_streams);
         }
         Ok(streams)
     }
@@ -1380,24 +1413,36 @@ pub(crate) fn dispatcharr_ids_from_extinf(extinf_line: &str) -> Option<Dispatcha
     if !extinf_line.contains(ATTR_STREAM_ID) {
         return None;
     }
-    let attrs = parse_extinf_attributes(extinf_line)
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    let number = |key: &str| attrs.get(key).and_then(|value| value.trim().parse().ok());
+    let mut channel_id = None;
+    let mut stream_id = None;
+    let mut stream_order = None;
+    let mut stream_count = None;
+    let mut channel_uuid = None;
+    for (key, value) in parse_extinf_attributes(extinf_line) {
+        match key.as_str() {
+            ATTR_CHANNEL_ID => channel_id = Some(value),
+            ATTR_STREAM_ID => stream_id = Some(value),
+            ATTR_STREAM_ORDER => stream_order = Some(value),
+            ATTR_STREAM_COUNT => stream_count = Some(value),
+            ATTR_CHANNEL_UUID => channel_uuid = Some(value),
+            _ => {}
+        }
+    }
+    let parse_i64 = |val: Option<String>| val.and_then(|v| v.trim().parse::<i64>().ok());
     Some(DispatcharrStreamRef {
-        channel_id: number(ATTR_CHANNEL_ID)?,
-        stream_id: number(ATTR_STREAM_ID)?,
-        stream_order: number(ATTR_STREAM_ORDER).unwrap_or(0) as usize,
-        stream_count: number(ATTR_STREAM_COUNT).unwrap_or(1) as usize,
-        channel_uuid: attrs
-            .get(ATTR_CHANNEL_UUID)
-            .filter(|value| !value.is_empty())
-            .cloned(),
+        channel_id: parse_i64(channel_id)?,
+        stream_id: parse_i64(stream_id)?,
+        stream_order: parse_i64(stream_order).unwrap_or(0) as usize,
+        stream_count: parse_i64(stream_count).unwrap_or(1) as usize,
+        channel_uuid: channel_uuid.filter(|value| !value.is_empty()),
     })
 }
 
 /// The Dispatcharr server a row came from (empty when it carries none).
 pub(crate) fn dispatcharr_server(extinf_line: &str) -> String {
+    if !extinf_line.contains(ATTR_SERVER) {
+        return String::new();
+    }
     parse_extinf_attributes(extinf_line)
         .into_iter()
         .find_map(|(key, value)| (key == ATTR_SERVER).then_some(value))
@@ -1405,18 +1450,23 @@ pub(crate) fn dispatcharr_server(extinf_line: &str) -> String {
 }
 
 /// A row's provider account name, for messages.
-pub(crate) fn account_label(extinf_line: &str) -> String {
-    let attrs = parse_extinf_attributes(extinf_line)
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    attrs
-        .get(ATTR_ACCOUNT)
-        .cloned()
-        .or_else(|| {
-            attrs
-                .get(ATTR_ACCOUNT_ID)
-                .map(|id| format!("Account {}", id))
-        })
+pub fn account_label(extinf_line: &str) -> String {
+    // Fast-reject non-Dispatcharr rows without parsing EXTINF attributes.
+    // `ATTR_ACCOUNT` (`x-dispatcharr-account`) is also a prefix of `ATTR_ACCOUNT_ID`.
+    if !extinf_line.contains(ATTR_ACCOUNT) {
+        return "Provider".to_string();
+    }
+    let mut account = None;
+    let mut account_id = None;
+    for (key, value) in parse_extinf_attributes(extinf_line) {
+        if key == ATTR_ACCOUNT {
+            account = Some(value);
+        } else if key == ATTR_ACCOUNT_ID {
+            account_id = Some(value);
+        }
+    }
+    account
+        .or_else(|| account_id.map(|id| format!("Account {}", id)))
         .unwrap_or_else(|| "Provider".to_string())
 }
 
@@ -1437,12 +1487,17 @@ pub(crate) fn dispatcharr_connection_limit(extinf_line: &str) -> Option<(i64, us
     if !extinf_line.contains(ATTR_MAX_STREAMS) {
         return None;
     }
-    let attrs = parse_extinf_attributes(extinf_line)
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    let account_id = attrs.get(ATTR_ACCOUNT_ID)?.trim().parse().ok()?;
-    let limit = attrs
-        .get(ATTR_MAX_STREAMS)?
+    let mut account_id = None;
+    let mut max_streams = None;
+    for (key, value) in parse_extinf_attributes(extinf_line) {
+        if key == ATTR_ACCOUNT_ID {
+            account_id = Some(value);
+        } else if key == ATTR_MAX_STREAMS {
+            max_streams = Some(value);
+        }
+    }
+    let account_id = account_id?.trim().parse().ok()?;
+    let limit = max_streams?
         .trim()
         .parse::<usize>()
         .ok()
@@ -1450,11 +1505,44 @@ pub(crate) fn dispatcharr_connection_limit(extinf_line: &str) -> Option<(i64, us
     Some((account_id, limit))
 }
 
-fn format_channel_number(number: f64) -> String {
+fn push_channel_number(out: &mut String, number: f64) {
     if number.fract() == 0.0 {
-        format!("{}", number as i64)
+        let _ = write!(out, "{}", number as i64);
     } else {
-        format!("{}", number)
+        let _ = write!(out, "{}", number);
+    }
+}
+
+#[inline]
+fn push_attr_str(out: &mut String, key: &str, value: &str) {
+    out.push(' ');
+    out.push_str(key);
+    out.push_str("=\"");
+    push_escaped_extinf_value(out, value);
+    out.push('"');
+}
+
+#[inline]
+fn push_attr_raw(out: &mut String, key: &str, pre_escaped_value: &str) {
+    out.push(' ');
+    out.push_str(key);
+    out.push_str("=\"");
+    out.push_str(pre_escaped_value);
+    out.push('"');
+}
+
+#[inline]
+fn push_attr_display<V: std::fmt::Display>(out: &mut String, key: &str, value: V) {
+    let _ = write!(out, " {key}=\"{value}\"");
+}
+
+fn push_url_stripped(out: &mut String, url: &str) {
+    if !url.bytes().any(|b| b == b'\r' || b == b'\n') {
+        out.push_str(url);
+        return;
+    }
+    for part in url.split(['\r', '\n']) {
+        out.push_str(part);
     }
 }
 
@@ -1463,7 +1551,7 @@ const GUIDE_MAX_PREV_DAYS: u32 = 14;
 
 /// Build an M3U with one entry per channel x stream, in channel-number order
 /// and failover order within each channel.
-pub(crate) fn build_m3u(
+pub fn build_m3u(
     base: &Url,
     channels: &[DispatcharrChannel],
     streams: &HashMap<i64, DispatcharrStream>,
@@ -1471,6 +1559,7 @@ pub(crate) fn build_m3u(
     accounts: &HashMap<i64, DispatcharrM3uAccount>,
 ) -> String {
     let base = base_string(base);
+    let escaped_base = escape_extinf_value(&base);
     let mut ordered = channels.iter().collect::<Vec<_>>();
     ordered.sort_by(|a, b| {
         a.number()
@@ -1478,6 +1567,21 @@ pub(crate) fn build_m3u(
             .total_cmp(&b.number().unwrap_or(f64::MAX))
             .then_with(|| a.display_name().cmp(b.display_name()))
     });
+
+    // Precompute per-account metadata once instead of recomputing per row.
+    let account_meta: HashMap<i64, (&str, u32, Option<&str>)> = accounts
+        .iter()
+        .map(|(&id, account)| {
+            (
+                id,
+                (
+                    account.name.as_str(),
+                    account.connection_limit(),
+                    account.timezone(),
+                ),
+            )
+        })
+        .collect();
 
     // Dispatcharr's guide leaves out ended programmes unless asked for them
     // (`prev_days`, capped by the server). Ask for the deepest catch-up archive
@@ -1492,29 +1596,36 @@ pub(crate) fn build_m3u(
         .max()
         .unwrap_or(0)
         .clamp(1, GUIDE_MAX_PREV_DAYS);
+
+    let estimated_rows: usize = ordered.iter().map(|c| c.streams.len().max(1)).sum();
+    let mut m3u = String::with_capacity(estimated_rows.saturating_mul(450) + 128);
     // The ID source is Dispatcharr's default, pinned because `guide_id`
     // depends on it.
-    let mut m3u = format!(
-        "#EXTM3U x-tvg-url=\"{}\"\n",
-        escape_extinf_value(&format!(
-            "{}/output/epg?prev_days={}&tvg_id_source=channel_number",
-            base, prev_days
-        ))
+    let _ = writeln!(
+        m3u,
+        "#EXTM3U x-tvg-url=\"{escaped_base}/output/epg?prev_days={prev_days}&tvg_id_source=channel_number\""
     );
+
+    let mut channel_streams = String::with_capacity(64);
     for channel in ordered {
         let count = channel.streams.len();
-        let channel_streams = channel
-            .streams
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
+        channel_streams.clear();
+        for (idx, sid) in channel.streams.iter().enumerate() {
+            if idx > 0 {
+                channel_streams.push(',');
+            }
+            let _ = write!(channel_streams, "{sid}");
+        }
         let group = channel
             .group_id()
             .and_then(|id| groups.get(&id))
             .map(String::as_str)
             .unwrap_or("");
+        let title = channel.display_name();
+        let number = channel.number();
+        let logo_id = channel.logo_id();
         let mut rows = 0;
+
         for (order, stream_id) in channel.streams.iter().enumerate() {
             let Some(stream) = streams.get(stream_id) else {
                 continue;
@@ -1522,68 +1633,68 @@ pub(crate) fn build_m3u(
             let Some(url) = stream.checkable_url() else {
                 continue;
             };
-            let account = stream.m3u_account.and_then(|id| accounts.get(&id));
-            let title = channel.display_name();
+            let account = stream
+                .m3u_account
+                .and_then(|id| account_meta.get(&id).copied().map(|meta| (id, meta)));
 
-            m3u.push_str("#EXTINF:-1");
-            let mut attr = |key: &str, value: &str| {
-                m3u.push_str(&format!(" {}=\"{}\"", key, escape_extinf_value(value)));
-            };
-            attr("tvg-id", &channel.guide_id());
-            if let Some(number) = channel.number() {
-                attr("tvg-chno", &format_channel_number(number));
+            m3u.push_str("#EXTINF:-1 tvg-id=\"");
+            channel.push_guide_id(&mut m3u);
+            m3u.push('"');
+            if let Some(num) = number {
+                m3u.push_str(" tvg-chno=\"");
+                push_channel_number(&mut m3u, num);
+                m3u.push('"');
             }
-            if let Some(logo_id) = channel.logo_id() {
-                attr(
-                    "tvg-logo",
-                    &format!("{}/api/channels/logos/{}/cache/", base, logo_id),
+            if let Some(lid) = logo_id {
+                let _ = write!(
+                    m3u,
+                    " tvg-logo=\"{escaped_base}/api/channels/logos/{lid}/cache/\""
                 );
             }
-            attr("group-title", group);
-            attr(ATTR_CHANNEL_ID, &channel.id.to_string());
-            attr(ATTR_STREAM_ID, &stream.id.to_string());
-            attr(ATTR_STREAM_ORDER, &order.to_string());
-            attr(ATTR_STREAM_COUNT, &count.to_string());
-            attr(ATTR_STREAM_NAME, &stream.name);
+            push_attr_str(&mut m3u, "group-title", group);
+            push_attr_display(&mut m3u, ATTR_CHANNEL_ID, channel.id);
+            push_attr_display(&mut m3u, ATTR_STREAM_ID, stream.id);
+            push_attr_display(&mut m3u, ATTR_STREAM_ORDER, order);
+            push_attr_display(&mut m3u, ATTR_STREAM_COUNT, count);
+            push_attr_str(&mut m3u, ATTR_STREAM_NAME, &stream.name);
             if let Some(uuid) = channel.uuid.as_deref() {
-                attr(ATTR_CHANNEL_UUID, uuid);
+                push_attr_str(&mut m3u, ATTR_CHANNEL_UUID, uuid);
             }
-            attr(ATTR_CHANNEL_STREAMS, &channel_streams);
+            push_attr_raw(&mut m3u, ATTR_CHANNEL_STREAMS, &channel_streams);
             // Every row names its server: channel and account ids are only
             // unique within one.
-            attr(ATTR_SERVER, &base);
+            push_attr_raw(&mut m3u, ATTR_SERVER, &escaped_base);
             match (account, stream.m3u_account) {
-                (Some(account), _) => {
-                    attr(ATTR_ACCOUNT, &account.name);
-                    attr(ATTR_ACCOUNT_ID, &account.id.to_string());
-                    let limit = account.connection_limit();
+                (Some((account_id, (account_name, limit, _))), _) => {
+                    push_attr_str(&mut m3u, ATTR_ACCOUNT, account_name);
+                    push_attr_display(&mut m3u, ATTR_ACCOUNT_ID, account_id);
                     if limit > 0 {
-                        attr(ATTR_MAX_STREAMS, &limit.to_string());
+                        push_attr_display(&mut m3u, ATTR_MAX_STREAMS, limit);
                     }
                 }
                 // Account details did not load: assume the strictest limit
                 // rather than scanning the provider without one.
                 (None, Some(account_id)) => {
-                    attr(ATTR_ACCOUNT_ID, &account_id.to_string());
-                    attr(ATTR_MAX_STREAMS, "1");
+                    push_attr_display(&mut m3u, ATTR_ACCOUNT_ID, account_id);
+                    push_attr_raw(&mut m3u, ATTR_MAX_STREAMS, "1");
                 }
-                (None, None) if stream.is_custom => attr(ATTR_ACCOUNT, "Custom"),
+                (None, None) if stream.is_custom => push_attr_raw(&mut m3u, ATTR_ACCOUNT, "Custom"),
                 (None, None) => {}
             }
             // Dispatcharr's catch-up flags come from Xtream `tv_archive`.
             if stream.is_catchup {
-                attr("catchup", "xc");
+                push_attr_raw(&mut m3u, "catchup", "xc");
                 if stream.catchup_days > 0 {
-                    attr("catchup-days", &stream.catchup_days.to_string());
+                    push_attr_display(&mut m3u, "catchup-days", stream.catchup_days);
                 }
-                if let Some(timezone) = account.and_then(DispatcharrM3uAccount::timezone) {
-                    attr(ATTR_TIMEZONE, timezone);
+                if let Some((_, (_, _, Some(timezone)))) = account {
+                    push_attr_str(&mut m3u, ATTR_TIMEZONE, timezone);
                 }
             }
             m3u.push(',');
-            m3u.push_str(&flatten_extinf_title(title));
+            push_flattened_extinf_title(&mut m3u, title);
             m3u.push('\n');
-            m3u.push_str(&url.replace(['\r', '\n'], ""));
+            push_url_stripped(&mut m3u, url);
             m3u.push('\n');
             rows += 1;
         }
@@ -1591,39 +1702,42 @@ pub(crate) fn build_m3u(
         // and Find streams can give it some. Its URL is the channel's own
         // Dispatcharr proxy link; scans never probe it.
         if rows == 0 {
-            m3u.push_str("#EXTINF:-1");
-            let mut attr = |key: &str, value: &str| {
-                m3u.push_str(&format!(" {}=\"{}\"", key, escape_extinf_value(value)));
-            };
-            attr("tvg-id", &channel.guide_id());
-            if let Some(number) = channel.number() {
-                attr("tvg-chno", &format_channel_number(number));
+            m3u.push_str("#EXTINF:-1 tvg-id=\"");
+            channel.push_guide_id(&mut m3u);
+            m3u.push('"');
+            if let Some(num) = number {
+                m3u.push_str(" tvg-chno=\"");
+                push_channel_number(&mut m3u, num);
+                m3u.push('"');
             }
-            if let Some(logo_id) = channel.logo_id() {
-                attr(
-                    "tvg-logo",
-                    &format!("{}/api/channels/logos/{}/cache/", base, logo_id),
+            if let Some(lid) = logo_id {
+                let _ = write!(
+                    m3u,
+                    " tvg-logo=\"{escaped_base}/api/channels/logos/{lid}/cache/\""
                 );
             }
-            attr("group-title", group);
-            attr(ATTR_CHANNEL_ID, &channel.id.to_string());
-            attr(ATTR_STREAM_ID, "0");
-            attr(ATTR_STREAM_ORDER, "0");
-            attr(ATTR_STREAM_COUNT, "0");
+            push_attr_str(&mut m3u, "group-title", group);
+            push_attr_display(&mut m3u, ATTR_CHANNEL_ID, channel.id);
+            push_attr_raw(&mut m3u, ATTR_STREAM_ID, "0");
+            push_attr_raw(&mut m3u, ATTR_STREAM_ORDER, "0");
+            push_attr_raw(&mut m3u, ATTR_STREAM_COUNT, "0");
             if let Some(uuid) = channel.uuid.as_deref() {
-                attr(ATTR_CHANNEL_UUID, uuid);
+                push_attr_str(&mut m3u, ATTR_CHANNEL_UUID, uuid);
             }
-            attr(ATTR_CHANNEL_STREAMS, &channel_streams);
-            attr(ATTR_SERVER, &base);
-            attr(ATTR_EMPTY, "1");
+            push_attr_raw(&mut m3u, ATTR_CHANNEL_STREAMS, &channel_streams);
+            push_attr_raw(&mut m3u, ATTR_SERVER, &escaped_base);
+            push_attr_raw(&mut m3u, ATTR_EMPTY, "1");
             m3u.push(',');
-            m3u.push_str(&flatten_extinf_title(channel.display_name()));
+            push_flattened_extinf_title(&mut m3u, title);
             m3u.push('\n');
-            let key = channel
-                .uuid
-                .clone()
-                .unwrap_or_else(|| format!("channel-{}", channel.id));
-            m3u.push_str(&format!("{}/proxy/ts/stream/{}\n", base, key));
+            m3u.push_str(&base);
+            m3u.push_str("/proxy/ts/stream/");
+            if let Some(uuid) = channel.uuid.as_deref() {
+                m3u.push_str(uuid);
+            } else {
+                let _ = write!(m3u, "channel-{}", channel.id);
+            }
+            m3u.push('\n');
         }
     }
     m3u
@@ -2647,5 +2761,120 @@ mod tests {
             Value::Object(merged),
             json!({"video_codec": "hevc", "pixel_format": "yuv420p"})
         );
+    }
+
+    #[test]
+    fn account_label_fast_rejects_plain_extinf_and_resolves_dispatcharr_attrs() {
+        assert_eq!(
+            account_label("#EXTINF:-1 tvg-id=\"ch1\" group-title=\"News\",Plain Channel"),
+            "Provider"
+        );
+        assert_eq!(
+            account_label(
+                "#EXTINF:-1 x-dispatcharr-account=\"Acme TV\" x-dispatcharr-account-id=\"7\",Ch"
+            ),
+            "Acme TV"
+        );
+        assert_eq!(
+            account_label("#EXTINF:-1 x-dispatcharr-account-id=\"7\",Ch"),
+            "Account 7"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_streams_by_ids_fetches_multiple_chunks_concurrently_in_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Hold the first chunk until a second chunk arrives in parallel, proving
+        // true concurrent overlap and out-of-order response reassembly.
+        let overlap = Arc::new(tokio::sync::Barrier::new(2));
+        let server = tokio::spawn(async move {
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let overlap = Arc::clone(&overlap);
+                handles.push(tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut content_length = None;
+                    let mut header_end = None;
+                    loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                        if let (Some(h_end), Some(len)) = (header_end, content_length)
+                            && raw.len() >= h_end + len
+                        {
+                            break;
+                        }
+                    }
+                    let body_bytes = &raw[header_end.unwrap()..];
+                    let req: Value = serde_json::from_slice(body_bytes).unwrap();
+                    let ids: Vec<i64> = req["ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_i64().unwrap())
+                        .collect();
+                    if ids.first() == Some(&1) || ids.first() == Some(&501) {
+                        overlap.wait().await;
+                        if ids.first() == Some(&1) {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    }
+                    let items: Vec<Value> = ids
+                        .into_iter()
+                        .map(|id| {
+                            json!({
+                                "id": id,
+                                "name": format!("S{id}"),
+                                "url": format!("http://s/{id}.ts")
+                            })
+                        })
+                        .collect();
+                    let resp_body = serde_json::to_string(&items).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                }));
+            }
+            for handle in handles {
+                handle.await.unwrap();
+            }
+        });
+
+        let client = DispatcharrClient::new(
+            Url::parse(&format!("http://{addr}")).unwrap(),
+            DispatcharrAuth::ApiKey("test-key".into()),
+            false,
+        )
+        .unwrap();
+        let ids: Vec<i64> = (1..=1100).collect();
+        let streams =
+            tokio::time::timeout(Duration::from_secs(5), client.fetch_streams_by_ids(&ids))
+                .await
+                .expect("concurrent chunks must not deadlock")
+                .unwrap();
+        assert_eq!(streams.len(), 1100);
+        assert_eq!(streams.iter().map(|s| s.id).collect::<Vec<_>>(), ids);
+        server.await.unwrap();
     }
 }

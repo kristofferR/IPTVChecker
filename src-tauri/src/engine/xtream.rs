@@ -3,6 +3,7 @@
 //! Server URL normalization, endpoint/URL builders, account-info retrieval,
 //! and a JSON-API fallback that builds an M3U playlist when /get.php fails.
 
+use crate::engine::parser::{push_escaped_extinf_value, push_flattened_extinf_title};
 use crate::engine::remote_cache::{
     PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT, PLAYLIST_DOWNLOAD_USER_AGENT, parse_http_url,
     unreachable_reason,
@@ -11,7 +12,11 @@ use crate::error::AppError;
 use crate::models::channel::{Channel, ChannelResult, ContentType};
 use crate::models::playlist::{XtreamAccountInfo, XtreamAccountState};
 use regex::Regex;
+use serde::Deserialize;
+use serde::de::{self, DeserializeOwned, IgnoredAny, Visitor};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
 use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
@@ -345,14 +350,366 @@ fn describe_read_capped_error(error: crate::engine::proxy_common::ReadCappedErro
     }
 }
 
+/// Compact stream/category identifier that avoids heap allocations for the
+/// common integer case during deserialization.
+#[derive(Debug, Clone)]
+pub(crate) enum XtreamId {
+    Int(i64),
+    Str(String),
+}
+
+impl XtreamId {
+    fn trimmed_non_empty(&self) -> Option<String> {
+        match self {
+            Self::Int(n) => Some(n.to_string()),
+            Self::Str(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+        }
+    }
+
+    fn lookup_category<'a>(&self, cat_map: &'a HashMap<String, String>) -> &'a str {
+        match self {
+            Self::Str(s) => cat_map.get(s.as_str()).map(String::as_str).unwrap_or(""),
+            Self::Int(n) => {
+                let mut buf = [0u8; 24];
+                let key = format_i64_stack(*n, &mut buf);
+                cat_map.get(key).map(String::as_str).unwrap_or("")
+            }
+        }
+    }
+
+    fn push_to(&self, out: &mut String) {
+        match self {
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Str(s) => out.push_str(s),
+        }
+    }
+}
+
+fn format_i64_stack(value: i64, buf: &mut [u8; 24]) -> &str {
+    use std::io::Write as _;
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cursor, "{value}");
+    let len = cursor.position() as usize;
+    std::str::from_utf8(&buf[..len]).expect("integer digits are ASCII")
+}
+
+fn de_opt_str_lossy<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    struct OptStrVisitor;
+
+    impl<'de> Visitor<'de> for OptStrVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string or ignored value")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptStrVisitor)
+}
+
+fn de_opt_id<'de, D>(deserializer: D) -> Result<Option<XtreamId>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    struct OptIdVisitor;
+
+    impl<'de> Visitor<'de> for OptIdVisitor {
+        type Value = Option<XtreamId>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string or integer identifier")
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(XtreamId::Int(v)))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            if let Ok(signed) = i64::try_from(v) {
+                Ok(Some(XtreamId::Int(signed)))
+            } else {
+                Ok(Some(XtreamId::Str(v.to_string())))
+            }
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Some(XtreamId::Str(v.to_string())))
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(XtreamId::Str(v.to_string())))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(XtreamId::Str(v)))
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptIdVisitor)
+}
+
+fn de_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    struct OptI64Visitor;
+
+    impl<'de> Visitor<'de> for OptI64Visitor {
+        type Value = Option<i64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional integer or numeric string")
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(i64::try_from(v).ok())
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.trim().parse::<i64>().ok())
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(OptI64Visitor)
+}
+
+/// Typed Xtream stream catalog entry (`get_live_streams` / `get_vod_streams`).
+/// Skips unused fields during deserialization instead of building untyped JSON
+/// maps for every stream.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct XtreamStreamEntry {
+    #[serde(deserialize_with = "de_opt_str_lossy")]
+    pub name: Option<String>,
+    #[serde(deserialize_with = "de_opt_id")]
+    pub stream_id: Option<XtreamId>,
+    #[serde(deserialize_with = "de_opt_str_lossy")]
+    pub epg_channel_id: Option<String>,
+    #[serde(deserialize_with = "de_opt_str_lossy")]
+    pub stream_icon: Option<String>,
+    #[serde(deserialize_with = "de_opt_id")]
+    pub category_id: Option<XtreamId>,
+    #[serde(deserialize_with = "de_opt_str_lossy")]
+    pub container_extension: Option<String>,
+    #[serde(deserialize_with = "de_opt_i64")]
+    pub tv_archive: Option<i64>,
+    #[serde(deserialize_with = "de_opt_i64")]
+    pub tv_archive_duration: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct XtreamCategoryEntry {
+    #[serde(deserialize_with = "de_opt_str_lossy")]
+    category_id: Option<String>,
+    #[serde(deserialize_with = "de_opt_str_lossy")]
+    category_name: Option<String>,
+}
+
+/// Deserializes a JSON array of object entries while silently skipping any
+/// non-object elements (`null`, primitives, nested arrays) instead of aborting
+/// the whole catalog fetch.
+fn parse_tolerant_json_array<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<Vec<T>, serde_json::Error> {
+    use serde::Deserializer as _;
+
+    struct TolerantEntry<T>(Option<T>);
+
+    impl<'de, T: DeserializeOwned> Deserialize<'de> for TolerantEntry<T> {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct EntryVisitor<T>(std::marker::PhantomData<T>);
+
+            impl<'de, T: DeserializeOwned> Visitor<'de> for EntryVisitor<T> {
+                type Value = TolerantEntry<T>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object or ignored non-object element")
+                }
+
+                fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    T::deserialize(de::value::MapAccessDeserializer::new(map))
+                        .map(Some)
+                        .map(TolerantEntry)
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(TolerantEntry(None))
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(TolerantEntry(None))
+                }
+
+                fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                    Ok(TolerantEntry(None))
+                }
+
+                fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                    Ok(TolerantEntry(None))
+                }
+
+                fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                    Ok(TolerantEntry(None))
+                }
+
+                fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                    Ok(TolerantEntry(None))
+                }
+
+                fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                    Ok(TolerantEntry(None))
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(TolerantEntry(None))
+                }
+            }
+
+            deserializer.deserialize_any(EntryVisitor(std::marker::PhantomData))
+        }
+    }
+
+    struct ArrayVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: DeserializeOwned> Visitor<'de> for ArrayVisitor<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(TolerantEntry(entry)) = seq.next_element::<TolerantEntry<T>>()? {
+                if let Some(entry) = entry {
+                    items.push(entry);
+                }
+            }
+            Ok(items)
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let items = deserializer.deserialize_seq(ArrayVisitor(std::marker::PhantomData))?;
+    deserializer.end()?;
+    Ok(items)
+}
+
 /// Fetch a single Xtream JSON API endpoint, returning a parsed JSON array.
 /// Returns `None` on non-2xx or parse failures so callers can distinguish a
 /// failed request from a successful empty catalog.
-async fn fetch_xtream_json_array(
+async fn fetch_xtream_json_array<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: reqwest::Url,
     label: &str,
-) -> Option<Vec<serde_json::Value>> {
+) -> Option<Vec<T>> {
     match client
         .get(url)
         .header(reqwest::header::USER_AGENT, PLAYLIST_DOWNLOAD_USER_AGENT)
@@ -366,7 +723,7 @@ async fn fetch_xtream_json_array(
             )
             .await
             {
-                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(bytes) => match parse_tolerant_json_array(&bytes) {
                     Ok(entries) => Some(entries),
                     Err(e) => {
                         log::warn!("Failed to parse Xtream {} JSON response: {}", label, e);
@@ -392,15 +749,14 @@ async fn fetch_xtream_json_array(
 }
 
 /// Build category_id -> category_name lookup from a JSON categories array.
-fn build_category_map(categories: &[serde_json::Value]) -> HashMap<String, String> {
-    categories
-        .iter()
-        .filter_map(|cat| {
-            let id = cat.get("category_id")?.as_str()?.to_string();
-            let name = cat.get("category_name")?.as_str()?.to_string();
-            Some((id, name))
-        })
-        .collect()
+fn build_category_map(categories: Vec<XtreamCategoryEntry>) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(categories.len());
+    for cat in categories {
+        if let (Some(id), Some(name)) = (cat.category_id, cat.category_name) {
+            map.insert(id, name);
+        }
+    }
+    map
 }
 
 /// Build base stream URL for a given content type path segment.
@@ -414,34 +770,15 @@ fn build_xtream_stream_base(server: &Url, segment: &str, username: &str, passwor
     base.to_string()
 }
 
-/// Read a numeric Xtream field that servers return as either number or string.
-fn xtream_numeric_field(entry: &serde_json::Value, key: &str) -> Option<i64> {
-    match entry.get(key) {
-        Some(serde_json::Value::Number(n)) => n.as_i64(),
-        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
-/// Build the catch-up attributes for a stream entry, or an empty string.
+/// Stream catch-up attributes for a stream entry directly into `m3u`.
 /// Xtream advertises archives via `tv_archive` / `tv_archive_duration` (days).
-fn xtream_catchup_attrs(entry: &serde_json::Value) -> String {
-    if xtream_numeric_field(entry, "tv_archive") != Some(1) {
-        return String::new();
+fn push_xtream_catchup_attrs(m3u: &mut String, entry: &XtreamStreamEntry) {
+    if entry.tv_archive != Some(1) {
+        return;
     }
-    match xtream_numeric_field(entry, "tv_archive_duration").filter(|days| *days > 0) {
-        Some(days) => format!(" catchup=\"xc\" catchup-days=\"{}\"", days),
-        None => " catchup=\"xc\"".to_string(),
-    }
-}
-
-fn xtream_stream_id(entry: &serde_json::Value) -> Option<String> {
-    match entry.get("stream_id") {
-        Some(serde_json::Value::Number(number)) => Some(number.to_string()),
-        Some(serde_json::Value::String(raw)) if !raw.trim().is_empty() => {
-            Some(raw.trim().to_string())
-        }
-        _ => None,
+    m3u.push_str(" catchup=\"xc\"");
+    if let Some(days) = entry.tv_archive_duration.filter(|days| *days > 0) {
+        let _ = write!(m3u, " catchup-days=\"{days}\"");
     }
 }
 
@@ -450,7 +787,7 @@ pub(crate) async fn fetch_xtream_live_streams(
     username: &str,
     password: &str,
     accept_invalid_certs: bool,
-) -> Option<Vec<serde_json::Value>> {
+) -> Option<Vec<XtreamStreamEntry>> {
     let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
@@ -466,14 +803,15 @@ pub(crate) async fn fetch_xtream_live_streams(
 }
 
 pub(crate) fn xtream_archive_flags(
-    live_streams: &[serde_json::Value],
+    live_streams: &[XtreamStreamEntry],
 ) -> HashMap<String, Option<u32>> {
     live_streams
         .iter()
-        .filter(|entry| xtream_numeric_field(entry, "tv_archive") == Some(1))
+        .filter(|entry| entry.tv_archive == Some(1))
         .filter_map(|entry| {
-            let stream_id = xtream_stream_id(entry)?;
-            let days = xtream_numeric_field(entry, "tv_archive_duration")
+            let stream_id = entry.stream_id.as_ref()?.trimmed_non_empty()?;
+            let days = entry
+                .tv_archive_duration
                 .filter(|days| *days > 0)
                 .and_then(|days| u32::try_from(days).ok());
             Some((stream_id, days))
@@ -481,7 +819,15 @@ pub(crate) fn xtream_archive_flags(
         .collect()
 }
 
-pub(crate) fn apply_xtream_archive_flags(
+pub fn parse_xtream_archive_flags_json(
+    bytes: &[u8],
+) -> Result<HashMap<String, Option<u32>>, AppError> {
+    let entries: Vec<XtreamStreamEntry> = parse_tolerant_json_array(bytes)
+        .map_err(|e| AppError::Parse(format!("Failed to parse Xtream live streams JSON: {e}")))?;
+    Ok(xtream_archive_flags(&entries))
+}
+
+pub fn apply_xtream_archive_flags(
     channels: &mut [Channel],
     archive_flags: &HashMap<String, Option<u32>>,
 ) {
@@ -547,10 +893,37 @@ impl XtreamArchiveTarget for ChannelResult {
     }
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let end = haystack.len() - nlen + 1;
+    let mut i = 0;
+    while i < end {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn apply_archive_flags<T: XtreamArchiveTarget>(
     targets: &mut [T],
     archive_flags: &HashMap<String, Option<u32>>,
 ) {
+    if archive_flags.is_empty() {
+        return;
+    }
     for target in targets {
         let (content_type, url, catchup, catchup_days, extinf_line) = target.archive_fields();
         apply_xtream_archive_fields(
@@ -572,51 +945,76 @@ pub(crate) fn apply_xtream_archive_fields(
     extinf_line: &mut String,
     archive_flags: &HashMap<String, Option<u32>>,
 ) -> bool {
-    if content_type != ContentType::Live || extinf_explicitly_disables_catchup(extinf_line) {
+    if content_type != ContentType::Live
+        || archive_flags.is_empty()
+        || (catchup.is_some() && catchup_days.is_some())
+    {
         return false;
     }
     let Some(stream_id) = xtream_stream_id_from_url(url) else {
         return false;
     };
-    let Some(days) = archive_flags.get(&stream_id) else {
+    let Some(&days) = archive_flags.get(stream_id.as_ref()) else {
         return false;
     };
 
     let added_catchup = catchup.is_none();
+    let added_days = catchup_days.is_none().then_some(days).flatten();
+    if !added_catchup && added_days.is_none() {
+        return false;
+    }
+    if extinf_explicitly_disables_catchup(extinf_line) {
+        return false;
+    }
+
     if added_catchup {
         *catchup = Some("xc".to_string());
     }
-    let added_days = catchup_days.is_none().then_some(*days).flatten();
     if catchup_days.is_none() {
-        *catchup_days = *days;
+        *catchup_days = days;
     }
     append_xtream_archive_attrs(extinf_line, added_catchup, added_days);
-    added_catchup || added_days.is_some()
+    true
 }
 
-fn xtream_stream_id_from_url(url: &str) -> Option<String> {
-    let url = Url::parse(url).ok()?;
-    let file_name = url.path_segments()?.next_back()?;
-    Some(
+fn xtream_stream_id_from_url(url: &str) -> Option<Cow<'_, str>> {
+    if let Some((path, _)) = crate::models::channel::fast_split_http_path_query(url) {
+        let path_str = std::str::from_utf8(path).ok()?;
+        let file_name = path_str.rsplit('/').next()?;
+        let stem = file_name
+            .rsplit_once('.')
+            .map_or(file_name, |(stem, _)| stem);
+        return Some(Cow::Borrowed(stem));
+    }
+    let parsed = Url::parse(url).ok()?;
+    let file_name = parsed.path_segments()?.next_back()?;
+    Some(Cow::Owned(
         file_name
             .rsplit_once('.')
             .map_or(file_name, |(stem, _)| stem)
             .to_string(),
-    )
+    ))
 }
 
 fn extinf_explicitly_disables_catchup(extinf_line: &str) -> bool {
+    if !contains_ascii_ci(extinf_line.as_bytes(), b"catchup") {
+        return false;
+    }
     let attrs = crate::engine::parser::parse_extinf_attributes(extinf_line);
     let catchup = attrs
         .iter()
         .find(|(key, _)| key == "catchup")
         .or_else(|| attrs.iter().find(|(key, _)| key == "catchup-type"))
-        .map(|(_, value)| value.trim().to_ascii_lowercase());
+        .map(|(_, value)| value.trim());
 
-    matches!(
-        catchup.as_deref(),
-        Some("none" | "no" | "false" | "off" | "0" | "disabled")
-    )
+    catchup.is_some_and(|value| {
+        value.eq_ignore_ascii_case("none")
+            || value.eq_ignore_ascii_case("no")
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("off")
+            || value == "0"
+            || value.eq_ignore_ascii_case("disabled")
+    })
 }
 
 fn append_xtream_archive_attrs(
@@ -631,7 +1029,9 @@ fn append_xtream_archive_attrs(
         return;
     };
 
-    if catchup_days.is_some() {
+    if catchup_days.is_some()
+        && contains_ascii_ci(&extinf_line.as_bytes()[..comma], b"catchup-days")
+    {
         static CATCHUP_DAYS_ATTR: OnceLock<Regex> = OnceLock::new();
         let pattern = CATCHUP_DAYS_ATTR.get_or_init(|| {
             Regex::new(
@@ -639,81 +1039,65 @@ fn append_xtream_archive_attrs(
             )
             .expect("valid catchup-days attribute regex")
         });
-        let header = pattern.replace_all(&extinf_line[..comma], "").into_owned();
-        if header.len() != comma {
-            extinf_line.replace_range(..comma, &header);
-            comma = header.len();
+        let header = pattern.replace_all(&extinf_line[..comma], "");
+        if let Cow::Owned(cleaned) = header {
+            extinf_line.replace_range(..comma, &cleaned);
+            comma = cleaned.len();
         }
     }
 
-    let mut attrs = String::new();
+    use std::io::Write as _;
+    let mut buf = [0u8; 48];
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
     if add_catchup {
-        attrs.push_str(" catchup=\"xc\"");
+        let _ = cursor.write_all(b" catchup=\"xc\"");
     }
     if let Some(days) = catchup_days {
-        attrs.push_str(&format!(" catchup-days=\"{}\"", days));
+        let _ = write!(cursor, " catchup-days=\"{days}\"");
     }
-    extinf_line.insert_str(comma, &attrs);
+    let len = cursor.position() as usize;
+    let attrs = std::str::from_utf8(&buf[..len]).expect("catchup attrs are ASCII");
+    extinf_line.insert_str(comma, attrs);
 }
 
 /// Append M3U entries for a list of Xtream streams.
 fn append_xtream_streams_to_m3u(
     m3u: &mut String,
-    streams: &[serde_json::Value],
+    streams: &[XtreamStreamEntry],
     cat_map: &HashMap<String, String>,
     stream_base: &str,
     extension: &str,
 ) -> usize {
     let mut count = 0;
     for entry in streams {
-        let name = entry
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown");
-        let stream_id = match entry.get("stream_id") {
-            Some(serde_json::Value::Number(n)) => n.to_string(),
-            Some(serde_json::Value::String(s)) => s.clone(),
-            _ => continue,
+        let Some(ref stream_id) = entry.stream_id else {
+            continue;
         };
-        let tvg_id = entry
-            .get("epg_channel_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let tvg_logo = entry
-            .get("stream_icon")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let name = entry.name.as_deref().unwrap_or("Unknown");
+        let tvg_id = entry.epg_channel_id.as_deref().unwrap_or("");
+        let tvg_logo = entry.stream_icon.as_deref().unwrap_or("");
         let group = entry
-            .get("category_id")
-            // Servers that return category_id as a number are handled by the
-            // numeric match below, so a string miss is simply no group.
-            .and_then(|v| v.as_str())
-            .and_then(|id| cat_map.get(id))
-            .map(|s| s.as_str())
+            .category_id
+            .as_ref()
+            .map(|id| id.lookup_category(cat_map))
             .unwrap_or("");
 
-        // Also try category_id as number
-        let group = if group.is_empty() {
-            match entry.get("category_id") {
-                Some(serde_json::Value::Number(n)) => cat_map
-                    .get(&n.to_string())
-                    .map(|s| s.as_str())
-                    .unwrap_or(""),
-                _ => "",
-            }
-        } else {
-            group
-        };
-
-        m3u.push_str(&format!(
-            "#EXTINF:-1 tvg-id=\"{}\" tvg-logo=\"{}\" group-title=\"{}\"{},{}\n",
-            crate::engine::parser::escape_extinf_value(tvg_id),
-            crate::engine::parser::escape_extinf_value(tvg_logo),
-            crate::engine::parser::escape_extinf_value(group),
-            xtream_catchup_attrs(entry),
-            crate::engine::parser::flatten_extinf_title(name)
-        ));
-        m3u.push_str(&format!("{}{}.{}\n", stream_base, stream_id, extension));
+        m3u.push_str("#EXTINF:-1 tvg-id=\"");
+        push_escaped_extinf_value(m3u, tvg_id);
+        m3u.push_str("\" tvg-logo=\"");
+        push_escaped_extinf_value(m3u, tvg_logo);
+        m3u.push_str("\" group-title=\"");
+        push_escaped_extinf_value(m3u, group);
+        m3u.push('"');
+        push_xtream_catchup_attrs(m3u, entry);
+        m3u.push(',');
+        push_flattened_extinf_title(m3u, name);
+        m3u.push('\n');
+        m3u.push_str(stream_base);
+        stream_id.push_to(m3u);
+        m3u.push('.');
+        m3u.push_str(extension);
+        m3u.push('\n');
         count += 1;
     }
     count
@@ -728,7 +1112,7 @@ pub(crate) async fn fetch_xtream_playlist_via_json_api(
     username: &str,
     password: &str,
     accept_invalid_certs: bool,
-    live_streams: Option<Vec<serde_json::Value>>,
+    live_streams: Option<Vec<XtreamStreamEntry>>,
 ) -> Result<Vec<u8>, AppError> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -748,17 +1132,21 @@ pub(crate) async fn fetch_xtream_playlist_via_json_api(
         build_xtream_player_api_action_url(server, username, password, "get_vod_streams");
     let (live_cats, vod_cats, vod_streams) = tokio::join!(
         async {
-            fetch_xtream_json_array(&client, live_cats_url, "live categories")
+            fetch_xtream_json_array::<XtreamCategoryEntry>(
+                &client,
+                live_cats_url,
+                "live categories",
+            )
+            .await
+            .unwrap_or_default()
+        },
+        async {
+            fetch_xtream_json_array::<XtreamCategoryEntry>(&client, vod_cats_url, "VOD categories")
                 .await
                 .unwrap_or_default()
         },
         async {
-            fetch_xtream_json_array(&client, vod_cats_url, "VOD categories")
-                .await
-                .unwrap_or_default()
-        },
-        async {
-            fetch_xtream_json_array(&client, vod_streams_url, "VOD streams")
+            fetch_xtream_json_array::<XtreamStreamEntry>(&client, vod_streams_url, "VOD streams")
                 .await
                 .unwrap_or_default()
         },
@@ -772,8 +1160,8 @@ pub(crate) async fn fetch_xtream_playlist_via_json_api(
     }
 
     // Build category lookups
-    let live_cat_map = build_category_map(&live_cats);
-    let vod_cat_map = build_category_map(&vod_cats);
+    let live_cat_map = build_category_map(live_cats);
+    let vod_cat_map = build_category_map(vod_cats);
 
     // Build base URLs for each content type
     let live_base = build_xtream_stream_base(server, "live", username, password);
@@ -782,10 +1170,9 @@ pub(crate) async fn fetch_xtream_playlist_via_json_api(
     let estimated_total = live_streams.len() + vod_streams.len();
     let mut m3u = String::with_capacity(estimated_total * 200);
     let xmltv_url = build_xtream_xmltv_url(server, username, password);
-    m3u.push_str(&format!(
-        "#EXTM3U x-tvg-url=\"{}\"\n",
-        crate::engine::parser::escape_extinf_value(xmltv_url.as_str())
-    ));
+    m3u.push_str("#EXTM3U x-tvg-url=\"");
+    push_escaped_extinf_value(&mut m3u, xmltv_url.as_str());
+    m3u.push_str("\"\n");
 
     // Live streams → .ts extension
     let live_count =
@@ -794,43 +1181,30 @@ pub(crate) async fn fetch_xtream_playlist_via_json_api(
     // VOD streams → container extension from API or default .mp4
     let mut vod_count = 0;
     for entry in &vod_streams {
-        let name = entry
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown");
-        let stream_id = match entry.get("stream_id") {
-            Some(serde_json::Value::Number(n)) => n.to_string(),
-            Some(serde_json::Value::String(s)) => s.clone(),
-            _ => continue,
+        let Some(ref stream_id) = entry.stream_id else {
+            continue;
         };
-        let tvg_logo = entry
-            .get("stream_icon")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let container_extension = entry
-            .get("container_extension")
-            .and_then(|v| v.as_str())
-            .unwrap_or("mp4");
+        let name = entry.name.as_deref().unwrap_or("Unknown");
+        let tvg_logo = entry.stream_icon.as_deref().unwrap_or("");
+        let container_extension = entry.container_extension.as_deref().unwrap_or("mp4");
         let group = entry
-            .get("category_id")
-            .and_then(|v| match v {
-                serde_json::Value::String(s) => vod_cat_map.get(s.as_str()),
-                serde_json::Value::Number(n) => vod_cat_map.get(&n.to_string()),
-                _ => None,
-            })
-            .map(|s| s.as_str())
+            .category_id
+            .as_ref()
+            .map(|id| id.lookup_category(&vod_cat_map))
             .unwrap_or("");
 
-        m3u.push_str(&format!(
-            "#EXTINF:-1 tvg-logo=\"{}\" group-title=\"VOD: {}\",{}\n",
-            crate::engine::parser::escape_extinf_value(tvg_logo),
-            crate::engine::parser::escape_extinf_value(group),
-            crate::engine::parser::flatten_extinf_title(name)
-        ));
-        m3u.push_str(&format!(
-            "{}{}.{}\n",
-            movie_base, stream_id, container_extension
-        ));
+        m3u.push_str("#EXTINF:-1 tvg-logo=\"");
+        push_escaped_extinf_value(&mut m3u, tvg_logo);
+        m3u.push_str("\" group-title=\"VOD: ");
+        push_escaped_extinf_value(&mut m3u, group);
+        m3u.push_str("\",");
+        push_flattened_extinf_title(&mut m3u, name);
+        m3u.push('\n');
+        m3u.push_str(&movie_base);
+        stream_id.push_to(&mut m3u);
+        m3u.push('.');
+        m3u.push_str(container_extension);
+        m3u.push('\n');
         vod_count += 1;
     }
 
@@ -1009,25 +1383,26 @@ mod tests {
 
     #[test]
     fn generated_xtream_entries_carry_catchup_attributes() {
-        let streams = vec![
-            serde_json::json!({
+        let streams: Vec<super::XtreamStreamEntry> = serde_json::from_value(serde_json::json!([
+            {
                 "name": "Archive One",
                 "stream_id": 1,
                 "tv_archive": 1,
                 "tv_archive_duration": 7
-            }),
-            serde_json::json!({
+            },
+            {
                 "name": "Archive Two",
                 "stream_id": 2,
                 "tv_archive": "1",
                 "tv_archive_duration": "3"
-            }),
-            serde_json::json!({
+            },
+            {
                 "name": "Live Only",
                 "stream_id": 3,
                 "tv_archive": 0
-            }),
-        ];
+            }
+        ]))
+        .expect("typed streams should deserialize");
         let mut m3u = String::new();
 
         append_xtream_streams_to_m3u(
@@ -1259,13 +1634,16 @@ mod tests {
 
     #[test]
     fn generated_xtream_entries_escape_provider_supplied_extinf_values() {
-        let streams = vec![serde_json::json!({
-            "name": "News \"HD\"\n#EXT-X-KEY",
-            "stream_id": 42,
-            "epg_channel_id": "news\"id",
-            "stream_icon": "https://example.com/logo\".png",
-            "category_id": "1"
-        })];
+        let streams: Vec<super::XtreamStreamEntry> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "News \"HD\"\n#EXT-X-KEY",
+                "stream_id": 42,
+                "epg_channel_id": "news\"id",
+                "stream_icon": "https://example.com/logo\".png",
+                "category_id": "1"
+            }
+        ]))
+        .expect("typed stream should deserialize");
         let categories = HashMap::from([("1".to_string(), "World\nInjected".to_string())]);
         let mut m3u = String::new();
 
@@ -1483,5 +1861,45 @@ mod tests {
             Some("Xtream server rejected the username or password")
         );
         assert_eq!(message(serde_json::json!({ "status": "Active" })), None);
+    }
+
+    #[test]
+    fn typed_xtream_deserialization_tolerates_mixed_and_unexpected_json_types() {
+        let payload = br#"[
+            {"stream_id": 101, "name": "Numeric ID", "tv_archive": 1, "tv_archive_duration": 7, "category_id": 5, "extra_nested": {"a": [1, 2]}},
+            null,
+            "unexpected-string",
+            [1, 2, 3],
+            {"stream_id": " 202 ", "name": 999, "tv_archive": "1", "tv_archive_duration": "3", "category_id": null},
+            {"stream_id": true, "name": null, "tv_archive": false, "tv_archive_duration": []},
+            {"stream_id": "303", "tv_archive": 1, "tv_archive_duration": 0}
+        ]"#;
+        let flags = super::parse_xtream_archive_flags_json(payload)
+            .expect("tolerant typed deserialization should succeed");
+        assert_eq!(flags.len(), 3);
+        assert_eq!(flags.get("101"), Some(&Some(7)));
+        assert_eq!(flags.get("202"), Some(&Some(3)));
+        assert_eq!(flags.get("303"), Some(&None));
+    }
+
+    #[test]
+    fn xtream_stream_id_fast_path_matches_url_parse_on_edge_cases() {
+        assert_eq!(
+            super::xtream_stream_id_from_url("http://example.com:8080/live/u/p/42.ts").as_deref(),
+            Some("42")
+        );
+        assert_eq!(
+            super::xtream_stream_id_from_url("https://example.com/live/u/p/43.m3u8?token=abc#f")
+                .as_deref(),
+            Some("43")
+        );
+        assert_eq!(
+            super::xtream_stream_id_from_url("http://example.com/a/../44.ts").as_deref(),
+            Some("44")
+        );
+        assert_eq!(
+            super::xtream_stream_id_from_url("http://999.1.1.1/live/45.ts"),
+            None
+        );
     }
 }

@@ -11,7 +11,8 @@ use crate::models::channel::{Channel, ContentType};
 use crate::models::playlist::PlaylistPreview;
 use crate::urlnorm::normalize_url_identity;
 use futures::stream::{self, StreamExt};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use url::Url;
 
@@ -165,17 +166,40 @@ fn value_field_is_enabled(value: &serde_json::Value, keys: &[&str]) -> bool {
     })
 }
 
-fn extract_stalker_items(payload: &serde_json::Value) -> Vec<serde_json::Value> {
-    let root = payload.get("js").unwrap_or(payload);
-    if let Some(array) = root.as_array() {
-        return array.clone();
+fn take_stalker_items(payload: &mut serde_json::Value) -> Vec<serde_json::Value> {
+    let root = if payload.get("js").is_some() {
+        payload.get_mut("js").expect("js key checked")
+    } else {
+        payload
+    };
+    if let Some(array) = root.as_array_mut() {
+        return std::mem::take(array);
     }
     for key in ["data", "results", "items", "channels"] {
-        if let Some(array) = root.get(key).and_then(|value| value.as_array()) {
-            return array.clone();
+        if let Some(array) = root.get_mut(key).and_then(|value| value.as_array_mut()) {
+            return std::mem::take(array);
         }
     }
     Vec::new()
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_stalker_page(items: &[serde_json::Value]) -> [u8; 32] {
+    let mut writer = Sha256Writer(Sha256::new());
+    let _ = serde_json::to_writer(&mut writer, items);
+    writer.0.finalize().into()
 }
 
 fn extract_stalker_stream_url(command: &str) -> Option<String> {
@@ -267,11 +291,10 @@ fn build_stalker_headers(
     Ok(headers)
 }
 
-async fn stalker_request_json(
+async fn stalker_request_json_with_headers(
     client: &reqwest::Client,
     endpoint: &Url,
-    mac: &str,
-    token: Option<&str>,
+    headers: &reqwest::header::HeaderMap,
     query: &[(&str, &str)],
 ) -> Result<serde_json::Value, AppError> {
     let mut request_url = endpoint.clone();
@@ -285,7 +308,7 @@ async fn stalker_request_json(
 
     let response = client
         .get(request_url)
-        .headers(build_stalker_headers(endpoint, mac, token)?)
+        .headers(headers.clone())
         .send()
         .await
         .map_err(|error| AppError::Other(format!("Stalker request failed: {}", error)))?;
@@ -309,6 +332,17 @@ async fn stalker_request_json(
             endpoint, error
         ))
     })
+}
+
+async fn stalker_request_json(
+    client: &reqwest::Client,
+    endpoint: &Url,
+    mac: &str,
+    token: Option<&str>,
+    query: &[(&str, &str)],
+) -> Result<serde_json::Value, AppError> {
+    let headers = build_stalker_headers(endpoint, mac, token)?;
+    stalker_request_json_with_headers(client, endpoint, &headers, query).await
 }
 
 pub(crate) async fn fetch_stalker_token(
@@ -342,7 +376,7 @@ pub(crate) async fn fetch_stalker_genres(
     mac: &str,
     token: &str,
 ) -> HashMap<String, String> {
-    let payload = match stalker_request_json(
+    let mut payload = match stalker_request_json(
         client,
         endpoint,
         mac,
@@ -360,7 +394,7 @@ pub(crate) async fn fetch_stalker_genres(
     };
 
     let mut out = HashMap::new();
-    for item in extract_stalker_items(&payload) {
+    for item in take_stalker_items(&mut payload) {
         let Some(id) = value_field_string(&item, &["id", "genre_id", "category_id"]) else {
             continue;
         };
@@ -378,11 +412,11 @@ pub(crate) async fn fetch_stalker_channels(
     mac: &str,
     token: &str,
 ) -> Result<Vec<serde_json::Value>, AppError> {
-    let get_all_channels = stalker_request_json(
+    let headers = build_stalker_headers(endpoint, mac, Some(token))?;
+    let get_all_channels = stalker_request_json_with_headers(
         client,
         endpoint,
-        mac,
-        Some(token),
+        &headers,
         &[
             ("type", "itv"),
             ("action", "get_all_channels"),
@@ -391,24 +425,27 @@ pub(crate) async fn fetch_stalker_channels(
     )
     .await;
 
-    if let Ok(payload) = &get_all_channels {
-        let items = extract_stalker_items(payload);
-        if !items.is_empty() {
-            return resolve_stalker_channel_links(client, endpoint, mac, token, items).await;
+    let get_all_error = match get_all_channels {
+        Ok(mut payload) => {
+            let items = take_stalker_items(&mut payload);
+            if !items.is_empty() {
+                return resolve_stalker_channel_links(client, endpoint, &headers, items).await;
+            }
+            None
         }
-    }
+        Err(error) => Some(error.to_string()),
+    };
 
     let mut channels = Vec::new();
-    let mut seen_pages = HashSet::new();
+    let mut seen_pages = HashSet::<[u8; 32]>::new();
     let mut ordered_list_error = None;
 
     for page in 1..=STALKER_MAX_ORDERED_LIST_PAGES {
         let page_value = page.to_string();
-        let payload = match stalker_request_json(
+        let mut payload = match stalker_request_json_with_headers(
             client,
             endpoint,
-            mac,
-            Some(token),
+            &headers,
             &[
                 ("type", "itv"),
                 ("action", "get_ordered_list"),
@@ -427,25 +464,24 @@ pub(crate) async fn fetch_stalker_channels(
             }
         };
 
-        let page_items = extract_stalker_items(&payload);
+        let root = payload.get("js").unwrap_or(&payload);
+        let total_items = value_field_usize(root, &["total_items", "total"]);
+        let total_pages = value_field_usize(root, &["total_pages"]);
+        let max_page_items = value_field_usize(root, &["max_page_items"]);
+
+        let page_items = take_stalker_items(&mut payload);
         if page_items.is_empty() {
             break;
         }
 
         // Some portals ignore `p` and return page one forever. Stop on a
         // repeated page instead of duplicating channels until the safety cap.
-        let page_signature = serde_json::to_string(&page_items).unwrap_or_default();
-        if !seen_pages.insert(page_signature) {
+        if !seen_pages.insert(hash_stalker_page(&page_items)) {
             break;
         }
 
         let page_item_count = page_items.len();
         channels.extend(page_items);
-
-        let root = payload.get("js").unwrap_or(&payload);
-        let total_items = value_field_usize(root, &["total_items", "total"]);
-        let total_pages = value_field_usize(root, &["total_pages"]);
-        let max_page_items = value_field_usize(root, &["max_page_items"]);
 
         if total_items.is_some_and(|total| channels.len() >= total)
             || total_pages.is_some_and(|total| page >= total)
@@ -456,18 +492,16 @@ pub(crate) async fn fetch_stalker_channels(
     }
 
     if channels.is_empty() {
-        let get_all_error = get_all_channels
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_else(|| "response returned no channels".to_string());
+        let fallback_error =
+            get_all_error.unwrap_or_else(|| "response returned no channels".to_string());
         return Err(AppError::Other(format!(
             "Failed to fetch channels from Stalker endpoint {}: {}",
             endpoint,
-            ordered_list_error.unwrap_or(get_all_error)
+            ordered_list_error.unwrap_or(fallback_error)
         )));
     }
 
-    resolve_stalker_channel_links(client, endpoint, mac, token, channels).await
+    resolve_stalker_channel_links(client, endpoint, &headers, channels).await
 }
 
 fn original_stalker_command_is_playable(command: &str) -> bool {
@@ -501,8 +535,7 @@ fn original_stalker_command_is_playable(command: &str) -> bool {
 async fn resolve_stalker_channel_link(
     client: &reqwest::Client,
     endpoint: &Url,
-    mac: &str,
-    token: &str,
+    headers: &reqwest::header::HeaderMap,
     mut item: serde_json::Value,
 ) -> Option<serde_json::Value> {
     let command = value_field_string(&item, &["cmd", "stream_url", "url"])?;
@@ -523,11 +556,10 @@ async fn resolve_stalker_channel_link(
         return Some(item);
     }
 
-    let payload = stalker_request_json(
+    let payload = stalker_request_json_with_headers(
         client,
         endpoint,
-        mac,
-        Some(token),
+        headers,
         &[
             ("type", "itv"),
             ("action", "create_link"),
@@ -562,8 +594,7 @@ async fn resolve_stalker_channel_link(
 async fn resolve_stalker_channel_links(
     client: &reqwest::Client,
     endpoint: &Url,
-    mac: &str,
-    token: &str,
+    headers: &reqwest::header::HeaderMap,
     channels: Vec<serde_json::Value>,
 ) -> Result<Vec<serde_json::Value>, AppError> {
     let original_count = channels.len();
@@ -571,7 +602,7 @@ async fn resolve_stalker_channel_links(
         |(index, item)| async move {
             (
                 index,
-                resolve_stalker_channel_link(client, endpoint, mac, token, item).await,
+                resolve_stalker_channel_link(client, endpoint, headers, item).await,
             )
         },
     ))
@@ -599,22 +630,6 @@ async fn resolve_stalker_channel_links(
     Ok(channels)
 }
 
-fn content_type_totals(channels: &[Channel]) -> (usize, usize, usize) {
-    let mut live = 0usize;
-    let mut movie = 0usize;
-    let mut series = 0usize;
-
-    for channel in channels {
-        match channel.content_type {
-            ContentType::Live => live += 1,
-            ContentType::Movie => movie += 1,
-            ContentType::Series => series += 1,
-        }
-    }
-
-    (live, movie, series)
-}
-
 pub(crate) fn build_stalker_preview(
     portal: &Url,
     mac: &str,
@@ -624,9 +639,26 @@ pub(crate) fn build_stalker_preview(
     channel_search: &Option<String>,
 ) -> Result<PlaylistPreview, AppError> {
     let pattern = ChannelSearchPattern::compile(channel_search)?;
-    let mut groups = BTreeSet::<String>::new();
-    let mut channels = Vec::<Channel>::new();
+    let selected_group = group_filter
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_lowercase);
+    let selected_is_ascii = selected_group.as_deref().is_some_and(str::is_ascii);
+    let playlist_name = portal
+        .host_str()
+        .map(|host| format!("Stalker {}", host))
+        .unwrap_or_else(|| "Stalker Portal".to_string());
+    let mut groups = HashSet::<String>::new();
+    let mut channels =
+        Vec::<Channel>::with_capacity(if group_filter.is_none() && channel_search.is_none() {
+            channels_payload.len()
+        } else {
+            0
+        });
     let mut source_index = 0usize;
+    let mut live_count = 0usize;
+    let mut movie_count = 0usize;
+    let mut series_count = 0usize;
 
     for item in channels_payload {
         let Some(raw_name) = value_field_string(&item, &["name", "title", "display_name"]) else {
@@ -654,45 +686,72 @@ pub(crate) fn build_stalker_preview(
             genres_by_id.get(&genre_id).cloned()
         })
         .unwrap_or_else(|| "Unknown Group".to_string());
-        groups.insert(group.clone());
+        if !groups.contains(group.as_str()) {
+            groups.insert(group.clone());
+        }
 
-        let include_group = if let Some(selected_group) = group_filter {
-            group.trim().eq_ignore_ascii_case(selected_group.trim())
+        let include_group = selected_group.as_deref().is_none_or(|selected| {
+            let trimmed = group.trim();
+            if selected_is_ascii {
+                if trimmed.eq_ignore_ascii_case(selected) {
+                    return true;
+                }
+                if trimmed.is_ascii() {
+                    return false;
+                }
+            }
+            trimmed.to_lowercase() == selected
+        });
+        let include_search = if include_group {
+            if let Some(ref regex) = pattern {
+                regex.is_match(&raw_name)?
+            } else {
+                true
+            }
         } else {
-            true
+            false
         };
-        let include_search = if let Some(ref regex) = pattern {
-            regex.is_match(&raw_name)?
-        } else {
-            true
-        };
-
-        let channel_id = value_field_string(&item, &["id", "ch_id", "channel_id"])
-            .unwrap_or_else(|| format!("stalker-{}", source_index));
-        let extinf_line = format!(
-            "#EXTINF:-1 tvg-id=\"{}\" group-title=\"{}\",{}",
-            parser::escape_extinf_value(&channel_id),
-            parser::escape_extinf_value(&group),
-            parser::flatten_extinf_title(&raw_name)
-        );
 
         if include_group && include_search {
-            let language = parser::detect_channel_language(&group, &raw_name, &extinf_line);
-            let (tvg_id, tvg_name, tvg_logo, tvg_chno) = parser::extract_tvg_metadata(&extinf_line);
+            let channel_id = value_field_string(&item, &["id", "ch_id", "channel_id"])
+                .unwrap_or_else(|| format!("stalker-{}", source_index));
+            let mut extinf_line =
+                String::with_capacity(48 + channel_id.len() + group.len() + raw_name.len());
+            extinf_line.push_str("#EXTINF:-1 tvg-id=\"");
+            parser::push_escaped_extinf_value(&mut extinf_line, &channel_id);
+            extinf_line.push_str("\" group-title=\"");
+            parser::push_escaped_extinf_value(&mut extinf_line, &group);
+            extinf_line.push_str("\",");
+            parser::push_flattened_extinf_title(&mut extinf_line, &raw_name);
+
+            let language = parser::detect_language_from_group_and_name(&group, &raw_name);
+            let tvg_id = {
+                let flat = parser::flatten_extinf_title(&channel_id);
+                let trimmed = flat.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() == flat.len() {
+                    Some(flat)
+                } else {
+                    Some(trimmed.to_string())
+                }
+            };
             let content_type = ContentType::detect_from_url(&stream_url);
+            match content_type {
+                ContentType::Live => live_count += 1,
+                ContentType::Movie => movie_count += 1,
+                ContentType::Series => series_count += 1,
+            }
             channels.push(Channel {
                 index: source_index,
-                playlist: portal
-                    .host_str()
-                    .map(|host| format!("Stalker {}", host))
-                    .unwrap_or_else(|| "Stalker Portal".to_string()),
+                playlist: playlist_name.clone(),
                 name: raw_name,
                 group,
                 language,
                 tvg_id,
-                tvg_name,
-                tvg_logo,
-                tvg_chno,
+                tvg_name: None,
+                tvg_logo: None,
+                tvg_chno: None,
                 catchup: None,
                 catchup_days: None,
                 catchup_source: None,
@@ -706,13 +765,11 @@ pub(crate) fn build_stalker_preview(
         source_index += 1;
     }
 
-    let (live_count, movie_count, series_count) = content_type_totals(&channels);
+    let mut sorted_groups: Vec<String> = groups.into_iter().collect();
+    sorted_groups.sort();
     Ok(PlaylistPreview {
         file_path: portal.to_string(),
-        file_name: portal
-            .host_str()
-            .map(|host| format!("Stalker {}", host))
-            .unwrap_or_else(|| "Stalker Portal".to_string()),
+        file_name: playlist_name,
         source_identity: Some(format!(
             "stalker:{}|{}",
             normalize_url_identity(portal).trim_end_matches('/'),
@@ -729,7 +786,7 @@ pub(crate) fn build_stalker_preview(
         live_count,
         movie_count,
         series_count,
-        groups: groups.into_iter().collect(),
+        groups: sorted_groups,
         epg_sources: Vec::new(),
         epg_sources_by_playlist: std::collections::BTreeMap::new(),
         channels,
@@ -1037,5 +1094,69 @@ mod tests {
 
         assert_eq!(preview.total_channels, 1);
         assert_eq!(preview.channels[0].name, "News HD");
+    }
+
+    #[tokio::test]
+    async fn fetch_stalker_channels_stops_on_repeated_page_via_sha256_dedupe() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock server should bind");
+        let address = listener.local_addr().expect("mock address should exist");
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.expect("request should arrive");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    let bytes_read = socket.read(&mut buffer).await.expect("request should read");
+                    if bytes_read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..bytes_read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).expect("valid UTF-8");
+                let target = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .expect("target");
+                let body = if target.contains("get_all_channels") {
+                    serde_json::json!({ "js": { "data": [] } }).to_string()
+                } else {
+                    // Portal ignores `p` and returns page 1 every time.
+                    serde_json::json!({
+                        "js": {
+                            "data": [
+                                { "id": "1", "name": "One", "cmd": "http://streams.example.com/1.m3u8" }
+                            ],
+                            "total_items": "100",
+                            "max_page_items": "1"
+                        }
+                    })
+                    .to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let endpoint = url::Url::parse(&format!("http://{address}/portal.php")).unwrap();
+        let channels = fetch_stalker_channels(
+            &reqwest::Client::new(),
+            &endpoint,
+            "00:1A:79:12:34:56",
+            "test-token",
+        )
+        .await
+        .expect("channels should stop on repeated page");
+        assert_eq!(channels.len(), 1);
+        server.await.unwrap();
     }
 }
