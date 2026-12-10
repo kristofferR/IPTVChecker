@@ -1,19 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ensureNativeCastStoppedIfUnknown,
+  type CastStopOutcome,
   LazyCastActionQueue,
   LazyPlaybackCommandQueue,
   type LazyStreamPlayerController,
+  NativeCastReadinessController,
 } from "../lib/lazyPlaybackQueue";
 import type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
-import { getCastStatus, stopCast as stopCastCommand } from "../lib/tauri";
-import type { CastMediaRequest, ChannelResult, ChromecastDevice } from "../lib/types";
+import { getCastStatus as tauriGetCastStatus, stopCast as tauriStopCast } from "../lib/tauri";
+import type { CastMediaRequest, CastSession, ChannelResult, ChromecastDevice } from "../lib/types";
 import type { UseChromecastResult } from "./useChromecast";
 import type { UseStreamPlayerReturn } from "./useStreamPlayer";
 
 export interface PlaybackRuntimeSnapshot {
   streamPlayer: UseStreamPlayerReturn;
   chromecast: UseChromecastResult;
+}
+
+export interface UseLazyPlaybackOptions {
+  getCastStatus?: () => Promise<CastSession | null>;
+  stopCast?: () => Promise<void>;
+  onCastStopFailed?: (error: unknown) => void;
+  onActionSuperseded?: () => void;
 }
 
 const EMPTY_DEVICES: ChromecastDevice[] = [];
@@ -23,19 +31,33 @@ const EMPTY_DEVICES: ChromecastDevice[] = [];
  *
  * Keeps cold StartScreen completely free of `<video>` creation, Tauri cast/
  * playback listeners, and the ~140 KB playback/telemetry/cast subsystem.
- * Once `activate()` is called (when the inspector sidebar opens OR any play/
- * cast action is triggered), the lazy `PlaybackRuntime` mounts, drains queued
- * actions on a StrictMode-safe async boundary, and drives live updates.
+ * Coordinates a unified monotonic `playActionToken`, `sourceEpoch`, and
+ * `NativeCastReadinessController` so playlist switches, Stop clicks,
+ * out-of-order cast probes, runtime load errors, and post-reload native casts
+ * are all handled race-free.
  */
-export function useLazyPlayback(sourceIdentity: string | null) {
+export function useLazyPlayback(
+  sourceIdentity: string | null,
+  options: UseLazyPlaybackOptions = {},
+) {
+  const getCastStatusFn = options.getCastStatus ?? tauriGetCastStatus;
+  const stopCastFn = options.stopCast ?? tauriStopCast;
+  const onCastStopFailedRef = useRef(options.onCastStopFailed);
+  const onActionSupersededRef = useRef(options.onActionSuperseded);
+  useEffect(() => {
+    onCastStopFailedRef.current = options.onCastStopFailed;
+    onActionSupersededRef.current = options.onActionSuperseded;
+  }, [options.onCastStopFailed, options.onActionSuperseded]);
+
   const [activated, setActivated] = useState(false);
   const [runtime, setRuntime] = useState<PlaybackRuntimeSnapshot | null>(null);
   const runtimeRef = useRef<PlaybackRuntimeSnapshot | null>(null);
   const playbackQueueRef = useRef<LazyPlaybackCommandQueue | null>(null);
   const castQueueRef = useRef<LazyCastActionQueue | null>(null);
+  const castReadinessRef = useRef<NativeCastReadinessController | null>(null);
   const sourceIdentityRef = useRef<string | null>(sourceIdentity);
   const sourceEpochRef = useRef(0);
-  const nativeCastCheckedRef = useRef(false);
+  const playActionTokenRef = useRef(0);
 
   const getPlaybackQueue = useCallback(() => {
     if (!playbackQueueRef.current) {
@@ -51,25 +73,43 @@ export function useLazyPlayback(sourceIdentity: string | null) {
     return castQueueRef.current;
   }, []);
 
-  // Invalidate queued source-bound playback/cast commands whenever the active
-  // playlist source switches or closes before PlaybackRuntime finishes loading.
+  const getCastReadiness = useCallback(() => {
+    if (!castReadinessRef.current) {
+      castReadinessRef.current = new NativeCastReadinessController();
+    }
+    return castReadinessRef.current;
+  }, []);
+
+  // Invalidate queued source-bound playback/cast commands and any in-flight
+  // cast probes whenever the active playlist source switches or closes.
   useEffect(() => {
     if (sourceIdentityRef.current === sourceIdentity) return;
     sourceIdentityRef.current = sourceIdentity;
     sourceEpochRef.current += 1;
+    playActionTokenRef.current += 1;
     const epoch = sourceEpochRef.current;
     playbackQueueRef.current?.invalidateSource(epoch);
     castQueueRef.current?.invalidateSource(epoch);
+    onActionSupersededRef.current?.();
   }, [sourceIdentity]);
 
   const activate = useCallback(() => {
     setActivated((prev) => (prev ? prev : true));
   }, []);
 
-  const syncRuntime = useCallback((next: PlaybackRuntimeSnapshot | null) => {
-    runtimeRef.current = next;
-    setRuntime(next);
-  }, []);
+  const syncRuntime = useCallback(
+    (next: PlaybackRuntimeSnapshot | null) => {
+      runtimeRef.current = next;
+      if (next) {
+        getCastReadiness().syncFromRuntime(
+          next.chromecast.session,
+          Boolean(next.chromecast.statusSynced),
+        );
+      }
+      setRuntime(next);
+    },
+    [getCastReadiness],
+  );
 
   const drainQueuedCommands = useCallback(() => {
     const live = runtimeRef.current;
@@ -80,6 +120,7 @@ export function useLazyPlayback(sourceIdentity: string | null) {
   }, []);
 
   const failPendingCommands = useCallback((error: unknown) => {
+    playActionTokenRef.current += 1;
     runtimeRef.current = null;
     setRuntime(null);
     setActivated(false);
@@ -87,111 +128,104 @@ export function useLazyPlayback(sourceIdentity: string | null) {
     castQueueRef.current?.failAll(error);
   }, []);
 
-  const ensureNativeCastStoppedBeforeAction = useCallback(async () => {
-    const castStatusKnown =
-      nativeCastCheckedRef.current || Boolean(runtimeRef.current?.chromecast.statusSynced);
-    if (castStatusKnown) return false;
-    const stopped = await ensureNativeCastStoppedIfUnknown({
-      castStatusKnown: false,
-      getCastStatus,
-      stopCast: stopCastCommand,
-    });
-    nativeCastCheckedRef.current = true;
-    return stopped;
-  }, []);
+  const dispatchStartAction = useCallback(
+    (
+      runLive: (live: UseStreamPlayerReturn) => void,
+      enqueueForEpoch: (queue: LazyPlaybackCommandQueue, epoch: number) => void,
+    ) => {
+      const capturedEpoch = sourceEpochRef.current;
+      const capturedToken = ++playActionTokenRef.current;
+      const isStillCurrent = () =>
+        sourceEpochRef.current === capturedEpoch && playActionTokenRef.current === capturedToken;
+      const readiness = getCastReadiness();
+      const liveNow = runtimeRef.current?.streamPlayer;
+
+      if (liveNow && readiness.state === "stopped") {
+        runLive(liveNow);
+        return;
+      }
+
+      activate();
+
+      if (readiness.state === "stopped") {
+        enqueueForEpoch(getPlaybackQueue(), capturedEpoch);
+        return;
+      }
+
+      void readiness
+        .ensureStoppedForAction({
+          getCastStatus: getCastStatusFn,
+          stopCast: stopCastFn,
+          isStillCurrent,
+        })
+        .then((outcome) => {
+          if (outcome.kind === "aborted_stale") {
+            return;
+          }
+          if (outcome.kind === "failed") {
+            if (isStillCurrent()) {
+              onCastStopFailedRef.current?.(outcome.error);
+            }
+            return;
+          }
+          if (!isStillCurrent()) {
+            return;
+          }
+          const currentLive = runtimeRef.current?.streamPlayer;
+          if (currentLive) {
+            runLive(currentLive);
+            return;
+          }
+          enqueueForEpoch(getPlaybackQueue(), capturedEpoch);
+        });
+    },
+    [activate, getCastReadiness, getCastStatusFn, getPlaybackQueue, stopCastFn],
+  );
 
   const play = useCallback(
     (result: ChannelResult) => {
-      const live = runtimeRef.current?.streamPlayer;
-      const castStatusKnown =
-        nativeCastCheckedRef.current || Boolean(runtimeRef.current?.chromecast.statusSynced);
-      if (live && castStatusKnown) {
-        live.play(result);
-        return;
-      }
-      const epoch = sourceEpochRef.current;
-      const dispatch = () => {
-        if (sourceEpochRef.current !== epoch) return;
-        const currentLive = runtimeRef.current?.streamPlayer;
-        if (currentLive) {
-          currentLive.play(result);
-          return;
-        }
-        getPlaybackQueue().enqueue({ kind: "play", result, sourceEpoch: epoch });
-        activate();
-      };
-      if (!castStatusKnown) {
-        activate();
-        void ensureNativeCastStoppedBeforeAction()
-          .catch(() => false)
-          .then(dispatch);
-        return;
-      }
-      dispatch();
+      dispatchStartAction(
+        (live) => live.play(result),
+        (queue, epoch) => queue.enqueue({ kind: "play", result, sourceEpoch: epoch }),
+      );
     },
-    [activate, ensureNativeCastStoppedBeforeAction, getPlaybackQueue],
+    [dispatchStartAction],
   );
 
   const retry = useCallback(
     (result: ChannelResult) => {
-      const live = runtimeRef.current?.streamPlayer;
-      if (live) {
-        live.retry(result);
-        return;
-      }
-      getPlaybackQueue().enqueue({ kind: "retry", result, sourceEpoch: sourceEpochRef.current });
-      activate();
+      dispatchStartAction(
+        (live) => live.retry(result),
+        (queue, epoch) => queue.enqueue({ kind: "retry", result, sourceEpoch: epoch }),
+      );
     },
-    [activate, getPlaybackQueue],
+    [dispatchStartAction],
   );
 
   const playArchive = useCallback(
-    (result: ChannelResult, options: ArchivePlayOptions) => {
-      const live = runtimeRef.current?.streamPlayer;
-      const castStatusKnown =
-        nativeCastCheckedRef.current || Boolean(runtimeRef.current?.chromecast.statusSynced);
-      if (live && castStatusKnown) {
-        live.playArchive(result, options);
-        return;
-      }
-      const epoch = sourceEpochRef.current;
-      const dispatch = () => {
-        if (sourceEpochRef.current !== epoch) return;
-        const currentLive = runtimeRef.current?.streamPlayer;
-        if (currentLive) {
-          currentLive.playArchive(result, options);
-          return;
-        }
-        getPlaybackQueue().enqueue({ kind: "playArchive", result, options, sourceEpoch: epoch });
-        activate();
-      };
-      if (!castStatusKnown) {
-        activate();
-        void ensureNativeCastStoppedBeforeAction()
-          .catch(() => false)
-          .then(dispatch);
-        return;
-      }
-      dispatch();
+    (result: ChannelResult, archiveOptions: ArchivePlayOptions) => {
+      dispatchStartAction(
+        (live) => live.playArchive(result, archiveOptions),
+        (queue, epoch) =>
+          queue.enqueue({
+            kind: "playArchive",
+            result,
+            options: archiveOptions,
+            sourceEpoch: epoch,
+          }),
+      );
     },
-    [activate, ensureNativeCastStoppedBeforeAction, getPlaybackQueue],
+    [dispatchStartAction],
   );
 
   const resumeArchive = useCallback(
     (session: ArchiveSession) => {
-      const live = runtimeRef.current?.streamPlayer;
-      if (live) {
-        live.resumeArchive(session);
-        return;
-      }
-      getPlaybackQueue().enqueue({
-        kind: "resumeArchive",
-        session,
-        sourceEpoch: sourceEpochRef.current,
-      });
-      activate();
+      dispatchStartAction(
+        (live) => live.resumeArchive(session),
+        (queue, epoch) => queue.enqueue({ kind: "resumeArchive", session, sourceEpoch: epoch }),
+      );
     },
-    [activate, getPlaybackQueue],
+    [dispatchStartAction],
   );
 
   const seekArchive = useCallback(
@@ -219,15 +253,16 @@ export function useLazyPlayback(sourceIdentity: string | null) {
     getPlaybackQueue().enqueue({ kind: "goLive", sourceEpoch: sourceEpochRef.current });
   }, [getPlaybackQueue]);
 
-  const stop = useCallback((options?: { preserveArchiveSession?: boolean }) => {
+  const stop = useCallback((stopOptions?: { preserveArchiveSession?: boolean }) => {
+    playActionTokenRef.current += 1;
     const live = runtimeRef.current?.streamPlayer;
     if (live) {
-      live.stop(options);
+      live.stop(stopOptions);
       return;
     }
     // Do not activate the playback engine solely because stop() was called while idle.
     if (playbackQueueRef.current && playbackQueueRef.current.length > 0) {
-      playbackQueueRef.current.enqueue({ kind: "stop", options });
+      playbackQueueRef.current.enqueue({ kind: "stop", options: stopOptions });
     }
   }, []);
 
@@ -294,24 +329,65 @@ export function useLazyPlayback(sourceIdentity: string | null) {
       const live = runtimeRef.current?.chromecast;
       if (live) {
         await live.cast(device, request);
+        getCastReadiness().markActive();
         return;
       }
       activate();
       await getCastQueue().enqueueCast(device, request, sourceEpochRef.current);
+      getCastReadiness().markActive();
     },
-    [activate, getCastQueue],
+    [activate, getCastQueue, getCastReadiness],
   );
 
   const stopCast = useCallback(async () => {
     const live = runtimeRef.current?.chromecast;
     if (live) {
       await live.stop();
+      getCastReadiness().markStopped();
       return;
     }
     if (castQueueRef.current) {
       await castQueueRef.current.enqueueStop();
+      getCastReadiness().markStopped();
     }
-  }, []);
+  }, [getCastReadiness]);
+
+  /**
+   * Claims a fresh action token and ensures any active native Chromecast
+   * session is stopped before opening an external player on a single-connection
+   * source. Returns `{ outcome, isStillCurrent }` so the caller can revalidate
+   * source/token/guards after the async IPC before launching the player.
+   */
+  const prepareExternalPlayback = useCallback(async (): Promise<{
+    outcome: CastStopOutcome;
+    isStillCurrent: () => boolean;
+  }> => {
+    const capturedEpoch = sourceEpochRef.current;
+    const capturedToken = ++playActionTokenRef.current;
+    const isStillCurrent = () =>
+      sourceEpochRef.current === capturedEpoch && playActionTokenRef.current === capturedToken;
+    const live = runtimeRef.current?.chromecast;
+    const outcome = await getCastReadiness().ensureStoppedForAction({
+      getCastStatus: getCastStatusFn,
+      stopCast: live ? () => live.stop() : stopCastFn,
+      isStillCurrent,
+    });
+    return { outcome, isStillCurrent };
+  }, [getCastReadiness, getCastStatusFn, stopCastFn]);
+
+  /**
+   * Probes native cast readiness for a connection-limited scan when the lazy
+   * playback runtime has not yet mounted.
+   */
+  const checkNativeCastActiveForConnection = useCallback(async (): Promise<
+    "active" | "ready" | "aborted_stale"
+  > => {
+    const capturedEpoch = sourceEpochRef.current;
+    return getCastReadiness().checkActiveForConnection({
+      getCastStatus: getCastStatusFn,
+      isStillCurrent: () => sourceEpochRef.current === capturedEpoch,
+    });
+  }, [getCastReadiness, getCastStatusFn]);
 
   const livePlayer = runtime?.streamPlayer ?? null;
   const streamPlayer = useMemo<LazyStreamPlayerController>(
@@ -377,7 +453,8 @@ export function useLazyPlayback(sourceIdentity: string | null) {
     syncRuntime,
     drainQueuedCommands,
     failPendingCommands,
-    ensureNativeCastStoppedBeforeAction,
+    prepareExternalPlayback,
+    checkNativeCastActiveForConnection,
     streamPlayer,
     baseChromecast,
   };

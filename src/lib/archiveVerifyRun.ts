@@ -67,12 +67,16 @@ export function isArchiveVerificationBlockingPlayback(): boolean {
 export function verifyAllArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
   expectedGeneration?: number,
+  expectedScanToken?: number,
 ): Promise<void> {
   const state = useAppStore.getState();
   if (expectedGeneration !== undefined && state.archiveProbeGeneration !== expectedGeneration) {
     return Promise.resolve();
   }
-  return verifyArchives(state.resultChunks, mode, expectedGeneration);
+  if (expectedScanToken !== undefined && state.scanRunToken !== expectedScanToken) {
+    return Promise.resolve();
+  }
+  return verifyArchives(state.resultChunks, mode, expectedGeneration, expectedScanToken);
 }
 
 /**
@@ -83,11 +87,15 @@ export async function verifyArchives(
   candidates: ResultList,
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
   expectedGeneration?: number,
+  expectedScanToken?: number,
 ): Promise<void> {
   const initialState = useAppStore.getState();
   const playlist = initialState.playlist;
   const generation = initialState.archiveProbeGeneration;
   if (expectedGeneration !== undefined && generation !== expectedGeneration) {
+    return;
+  }
+  if (expectedScanToken !== undefined && initialState.scanRunToken !== expectedScanToken) {
     return;
   }
   const singleConnection = isSingleConnectionPlaylist(playlist);

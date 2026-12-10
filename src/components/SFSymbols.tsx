@@ -1,14 +1,15 @@
-/**
- * Minimal inlined SF Symbol SVG path data (extracted verbatim from @bradleyhodges/sfsymbols).
+/*!
+ * @license MIT
+ * Minimal inlined SF Symbol SVG path data (extracted verbatim from @bradleyhodges/sfsymbols
+ * 8.1.3 and `exclamationmark.triangle.fill` from @bradleyhodges/sfsymbols 7.0.4).
  *
- * Each component is a thin wrapper with a Lucide-compatible `ComponentProps<"svg">`
- * interface for drop-in use, avoiding the 8,000-module package transform overhead.
- *
- * Upstream notice: SF Symbols are licensed by Apple Inc. for use in apps running on
- * Apple platforms (macOS, iOS, iPadOS, watchOS, tvOS, visionOS).
+ * Upstream notice: SF Symbols are licensed by Apple Inc. for use only on Apple platforms
+ * (macOS, iOS, iPadOS, watchOS, tvOS, visionOS).
  *
  * MIT License
  *
+ * Copyright (c) 2024 Bradley Hodges
+ * Copyright (c) 2025 Bradley
  * Copyright (c) 2025 Bradley Hodges, Apple Inc., and associated entities.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy

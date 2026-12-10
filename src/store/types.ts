@@ -107,6 +107,8 @@ export interface ScanSlice {
   progress: ScanProgress | null;
   summary: ScanSummary | null;
   scanState: ScanState;
+  /** Monotonic token incremented whenever a new scan starts or resets. */
+  scanRunToken: number;
   scanError: string | null;
   telemetry: ScanTelemetry;
   screenshotsPaused: boolean;

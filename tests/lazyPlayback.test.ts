@@ -4,20 +4,29 @@ import { createRoot } from "react-dom/client";
 import { shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
 import { LazyFeature } from "../src/components/FeatureErrorBoundary";
 import type { UseChromecastResult } from "../src/hooks/useChromecast";
-import { useLazyPlayback } from "../src/hooks/useLazyPlayback";
+import { useDispatcharrModule } from "../src/hooks/useDispatcharrModule";
+import { type UseLazyPlaybackOptions, useLazyPlayback } from "../src/hooks/useLazyPlayback";
 import type { UseStreamPlayerReturn } from "../src/hooks/useStreamPlayer";
+import { useStrictModeSafeDrain } from "../src/hooks/useStrictModeSafeDrain";
 import { verifyAllArchives, verifyArchives } from "../src/lib/archiveVerifyRun";
-import { hasDispatcharrSource, isDispatcharrPlaceholderFast } from "../src/lib/dispatcharrMeta";
+import {
+  type DispatcharrModule,
+  hasDispatcharrSource,
+  isDispatcharrPlaceholderFast,
+  resolveDispatcharrLinkedForScan,
+} from "../src/lib/dispatcharrMeta";
 import {
   ensureNativeCastStoppedIfUnknown,
   LazyCastActionQueue,
   LazyPlaybackCommandQueue,
+  NativeCastReadinessController,
 } from "../src/lib/lazyPlaybackQueue";
 import { createRetryableLazy } from "../src/lib/lazyWithRetry";
 import {
   clearPlaybackTelemetry,
   registerPlaybackTelemetryReset,
 } from "../src/lib/playbackTelemetryBridge";
+import { isScanActive } from "../src/lib/scanState";
 import type {
   CastMediaRequest,
   CastSession,
@@ -561,20 +570,68 @@ function SimulatedPlaybackRuntime({
     onSync({ streamPlayer: playerRef.current!, chromecast: castRef.current });
   }, [onSync]);
 
-  // Exact StrictMode-safe microtask drain pattern from PlaybackRuntime.tsx.
-  useEffect(() => {
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (!cancelled) {
-        onDrain();
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [onDrain]);
+  // Real production StrictMode-safe microtask drain hook used by PlaybackRuntime.tsx.
+  useStrictModeSafeDrain(onDrain);
 
   return null;
+}
+
+function DeferredPlaybackHarness({
+  sourceIdentity,
+  options,
+  onHandle,
+  livePlayer,
+}: {
+  sourceIdentity: string | null;
+  options: UseLazyPlaybackOptions;
+  onHandle: (handle: ReturnType<typeof useLazyPlayback>) => void;
+  livePlayer?: UseStreamPlayerReturn;
+}) {
+  const handle = useLazyPlayback(sourceIdentity, options);
+  const { activated, syncRuntime } = handle;
+  onHandle(handle);
+  useLayoutEffect(() => {
+    if (livePlayer && activated) {
+      syncRuntime({
+        streamPlayer: livePlayer,
+        chromecast: {
+          devices: [],
+          discovering: false,
+          session: null,
+          error: null,
+          statusSynced: false,
+          refreshDevices: async () => {},
+          cast: async () => {},
+          stop: async () => {},
+        },
+      });
+    }
+  }, [activated, syncRuntime, livePlayer]);
+  return null;
+}
+
+function DispatcharrLoaderProbe({
+  active,
+  loader,
+  onMod,
+}: {
+  active: boolean;
+  loader: () => Promise<DispatcharrModule>;
+  onMod: (mod: DispatcharrModule | null) => void;
+}) {
+  const mod = useDispatcharrModule(active, loader);
+  onMod(mod);
+  return null;
+}
+
+function makeDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 function StrictModePlaybackHost({
@@ -584,7 +641,10 @@ function StrictModePlaybackHost({
   counters: StrictModeCounters;
   onReadyPlay: (play: (ch: ChannelResult) => void) => void;
 }) {
-  const lazyPlayback = useLazyPlayback("playlist-strict");
+  const lazyPlayback = useLazyPlayback("playlist-strict", {
+    getCastStatus: async () => null,
+    stopCast: async () => {},
+  });
   onReadyPlay(lazyPlayback.streamPlayer.play);
   return lazyPlayback.activated
     ? React.createElement(SimulatedPlaybackRuntime, {
@@ -745,5 +805,486 @@ describe("dispatcharrMeta lightweight detection", () => {
         extinf_line: '#EXTINF:-1 x-dispatcharr-channel-id="42" x-dispatcharr-empty="1",Empty',
       }),
     ).toBe(true);
+  });
+});
+
+describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast readiness", () => {
+  const activeCast: CastSession = {
+    deviceId: "dev-1",
+    deviceName: "TV",
+    channelName: "Live",
+    state: "playing",
+    errorMessage: null,
+  };
+
+  test("(a) Play on A -> switch to B before getCastStatus resolves: stopCast NOT called, playback NOT started", async () => {
+    await withMinimalDom(async (container) => {
+      const probe = makeDeferred<CastSession | null>();
+      const getCastStatus = mock(() => probe.promise);
+      const stopCast = mock(async () => {});
+      const onActionSuperseded = mock(() => {});
+      const { player, calls } = makeMockPlayer();
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-A",
+            options: { getCastStatus, stopCast, onActionSuperseded },
+            onHandle: (h) => {
+              handle = h;
+            },
+            livePlayer: player,
+          }),
+        );
+      });
+
+      await act(async () => {
+        handle.streamPlayer.play(makeChannel(1));
+      });
+      expect(getCastStatus).toHaveBeenCalledTimes(1);
+
+      // Switch to playlist B before getCastStatus resolves.
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-B",
+            options: { getCastStatus, stopCast, onActionSuperseded },
+            onHandle: (h) => {
+              handle = h;
+            },
+            livePlayer: player,
+          }),
+        );
+      });
+      expect(onActionSuperseded).toHaveBeenCalledTimes(1);
+
+      // Resolve the deferred cast probe as active — stale A must NOT call stopCast or play!
+      await act(async () => {
+        probe.resolve(activeCast);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(stopCast).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  test("(b) Play -> Stop during pending cast probe: stopCast NOT called, playback NOT started", async () => {
+    await withMinimalDom(async (container) => {
+      const probe = makeDeferred<CastSession | null>();
+      const getCastStatus = mock(() => probe.promise);
+      const stopCast = mock(async () => {});
+      const { player, calls } = makeMockPlayer();
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-A",
+            options: { getCastStatus, stopCast },
+            onHandle: (h) => {
+              handle = h;
+            },
+            livePlayer: player,
+          }),
+        );
+      });
+
+      await act(async () => {
+        handle.streamPlayer.play(makeChannel(1));
+        handle.streamPlayer.stop();
+        probe.resolve(activeCast);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(stopCast).not.toHaveBeenCalled();
+      expect(calls.filter((c) => c.method === "play")).toEqual([]);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  test("(c) Play ch1 -> Play ch2 during pending probe coalesces getCastStatus and starts only ch2", async () => {
+    await withMinimalDom(async (container) => {
+      const probe = makeDeferred<CastSession | null>();
+      const getCastStatus = mock(() => probe.promise);
+      const stopCast = mock(async () => {});
+      const { player, calls } = makeMockPlayer();
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-A",
+            options: { getCastStatus, stopCast },
+            onHandle: (h) => {
+              handle = h;
+            },
+            livePlayer: player,
+          }),
+        );
+      });
+
+      const ch1 = makeChannel(1);
+      const ch2 = makeChannel(2);
+      await act(async () => {
+        handle.streamPlayer.play(ch1);
+        handle.streamPlayer.play(ch2);
+        probe.resolve(activeCast);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(getCastStatus).toHaveBeenCalledTimes(1);
+      expect(stopCast).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual([{ method: "play", args: [ch2] }]);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  test("(d) Play -> runtime load failure during pending probe invalidates token and never plays", async () => {
+    await withMinimalDom(async (container) => {
+      const probe = makeDeferred<CastSession | null>();
+      const getCastStatus = mock(() => probe.promise);
+      const stopCast = mock(async () => {});
+      const { player, calls } = makeMockPlayer();
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-A",
+            options: { getCastStatus, stopCast },
+            onHandle: (h) => {
+              handle = h;
+            },
+            livePlayer: player,
+          }),
+        );
+      });
+
+      await act(async () => {
+        handle.streamPlayer.play(makeChannel(1));
+        handle.failPendingCommands(new Error("chunk failed"));
+        probe.resolve(activeCast);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(stopCast).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  test("(e) getCastStatus rejection keeps readiness 'unknown' so a later probe retries", async () => {
+    const controller = new NativeCastReadinessController();
+    let attempt = 0;
+    const getCastStatus = mock(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("IPC temporarily unavailable");
+      return activeCast;
+    });
+
+    const first = await controller.probe(getCastStatus);
+    expect(first).toBe("unknown");
+    expect(controller.state).toBe("unknown");
+
+    const second = await controller.probe(getCastStatus);
+    expect(second).toBe("active");
+    expect(controller.state).toBe("active");
+    expect(getCastStatus).toHaveBeenCalledTimes(2);
+  });
+
+  test("(f) active cast where stopCast rejects aborts playback, keeps readiness active, and reports error", async () => {
+    await withMinimalDom(async (container) => {
+      const getCastStatus = mock(async () => activeCast);
+      const stopCast = mock(async () => {
+        throw new Error("Receiver refused stop");
+      });
+      const onCastStopFailed = mock(() => {});
+      const { player, calls } = makeMockPlayer();
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-A",
+            options: { getCastStatus, stopCast, onCastStopFailed },
+            onHandle: (h) => {
+              handle = h;
+            },
+            livePlayer: player,
+          }),
+        );
+      });
+
+      await act(async () => {
+        handle.streamPlayer.play(makeChannel(1));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(stopCast).toHaveBeenCalledTimes(1);
+      expect(onCastStopFailed).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual([]);
+
+      // Subsequent connection check still sees active cast (readiness stayed "active").
+      const scanCheck = await handle.checkNativeCastActiveForConnection();
+      expect(scanCheck).toBe("active");
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  test("S13: prepareExternalPlayback aborts stale external launch when source switches during cast check", async () => {
+    await withMinimalDom(async (container) => {
+      const probe = makeDeferred<CastSession | null>();
+      const getCastStatus = mock(() => probe.promise);
+      const stopCast = mock(async () => {});
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-A",
+            options: { getCastStatus, stopCast },
+            onHandle: (h) => {
+              handle = h;
+            },
+          }),
+        );
+      });
+
+      let preparedPromise!: ReturnType<typeof handle.prepareExternalPlayback>;
+      await act(async () => {
+        preparedPromise = handle.prepareExternalPlayback();
+      });
+
+      // Switch to source-B before cast probe resolves.
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-B",
+            options: { getCastStatus, stopCast },
+            onHandle: (h) => {
+              handle = h;
+            },
+          }),
+        );
+        probe.resolve(activeCast);
+      });
+
+      const prepared = await preparedPromise;
+      expect(prepared.outcome.kind).toBe("aborted_stale");
+      expect(prepared.isStillCurrent()).toBe(false);
+      expect(stopCast).not.toHaveBeenCalled();
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+});
+
+describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and same-source scanToken", () => {
+  test("S5: useDispatcharrModule catches load failure without unhandled rejection and succeeds on retry", async () => {
+    await withMinimalDom(async (container) => {
+      let attempt = 0;
+      const fakeMod = { getDispatcharrView: () => null } as unknown as DispatcharrModule;
+      const loader = mock(async () => {
+        attempt += 1;
+        if (attempt === 1) throw new Error("Simulated dispatcharr chunk error");
+        return fakeMod;
+      });
+      const prevWarn = console.warn;
+      console.warn = () => {};
+      let observed: DispatcharrModule | null = null;
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(DispatcharrLoaderProbe, {
+              active: true,
+              loader,
+              onMod: (m) => {
+                observed = m;
+              },
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(attempt).toBe(1);
+        expect(observed).toBeNull();
+
+        // Remount retries cleanly and loads the module.
+        await act(async () => {
+          root.render(
+            React.createElement(DispatcharrLoaderProbe, {
+              active: false,
+              loader,
+              onMod: (m) => {
+                observed = m;
+              },
+            }),
+          );
+        });
+        await act(async () => {
+          root.render(
+            React.createElement(DispatcharrLoaderProbe, {
+              active: true,
+              loader,
+              onMod: (m) => {
+                observed = m;
+              },
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(attempt).toBe(2);
+        expect(observed).toBe(fakeMod);
+
+        await act(async () => {
+          root.unmount();
+        });
+      } finally {
+        console.warn = prevWarn;
+      }
+    });
+  });
+
+  test("S11: resolveDispatcharrLinkedForScan aborts when source changes during async import and reads fresh state otherwise", async () => {
+    const previewA = {
+      file_path: "/tmp/a.m3u",
+      file_name: "a.m3u",
+      source_identity: "dispatcharr:a",
+      channels: [makeChannel(0)],
+      groups: ["News"],
+      total_channels: 1,
+      single_provider: false,
+      dispatcharr_connection: { server: "http://127.0.0.1:9191", auth_mode: "api_key" },
+    } as unknown as PlaylistPreview;
+    const previewB = {
+      ...previewA,
+      source_identity: "dispatcharr:b",
+    } as unknown as PlaylistPreview;
+
+    let currentState = {
+      playlist: previewA as PlaylistPreview | null,
+      resultChunks: [[makeChannel(0)]],
+      dispatcharrOrders: {} as Record<number, number[]>,
+      scanState: "idle" as const,
+      archiveVerifyRun: null,
+      archiveGuideTestRunning: false,
+      runningArchiveProbeCount: 0,
+      sampleCaptureActive: false,
+    };
+
+    const deferred = makeDeferred<{ dispatcharrLinkedIndices: () => number[] | null }>();
+    const pendingStale = resolveDispatcharrLinkedForScan({
+      initialSourceIdentity: "dispatcharr:a",
+      getState: () => currentState,
+      isScanActive,
+      loadModule: () => deferred.promise,
+    });
+    // Switch committed source before import resolves.
+    currentState = { ...currentState, playlist: previewB };
+    deferred.resolve({ dispatcharrLinkedIndices: () => [0] });
+    expect((await pendingStale).kind).toBe("stale");
+
+    // Failed dynamic import returns load_failed cleanly.
+    const failed = await resolveDispatcharrLinkedForScan({
+      initialSourceIdentity: "dispatcharr:b",
+      getState: () => currentState,
+      isScanActive,
+      loadModule: async () => {
+        throw new Error("chunk 404");
+      },
+    });
+    expect(failed.kind).toBe("load_failed");
+
+    // Same source reads fresh resultChunks/orders after await.
+    const freshChunks = [[makeChannel(0), makeChannel(1)]];
+    const freshDeferred = makeDeferred<{
+      dispatcharrLinkedIndices: (r: unknown, o: unknown) => number[] | null;
+    }>();
+    const pendingFresh = resolveDispatcharrLinkedForScan({
+      initialSourceIdentity: "dispatcharr:b",
+      getState: () => currentState,
+      isScanActive,
+      loadModule: () => freshDeferred.promise,
+    });
+    currentState = { ...currentState, resultChunks: freshChunks };
+    const seenArgs: unknown[] = [];
+    freshDeferred.resolve({
+      dispatcharrLinkedIndices: (chunks) => {
+        seenArgs.push(chunks);
+        return [1];
+      },
+    });
+    const ok = await pendingFresh;
+    expect(ok.kind).toBe("ok");
+    if (ok.kind === "ok") {
+      expect(ok.linked).toEqual([1]);
+      expect(seenArgs[0]).toBe(freshChunks);
+    }
+  });
+
+  test("S12: delayed verifier import from Scan #1 cannot attach to Scan #2 on the same playlist", async () => {
+    const store = useAppStore.getState();
+    const archiveChannel = {
+      ...makeChannel(0),
+      catchup: "default",
+      catchup_days: 3,
+    };
+    store.clearArchiveProbes();
+    const sameGeneration = useAppStore.getState().archiveProbeGeneration;
+
+    // Scan #1 starts and completes (with Verify Catch-up).
+    store.applyScanRuntime({ scanState: "scanning" });
+    store.applyScanRuntime({ scanState: "complete" });
+    const scan1Token = useAppStore.getState().scanRunToken;
+
+    // Scan #2 (plain scan, same playlist & same archiveProbeGeneration) starts and completes.
+    store.applyScanRuntime({ scanState: "scanning" });
+    store.applyScanRuntime({ scanState: "complete" });
+    const scan2Token = useAppStore.getState().scanRunToken;
+    expect(scan2Token).toBeGreaterThan(scan1Token);
+
+    // Delayed verifier from Scan #1 must bail out on scanRunToken mismatch even though generation matches.
+    await verifyAllArchives("quick", sameGeneration, scan1Token);
+    await verifyArchives([archiveChannel], "quick", sameGeneration, scan1Token);
+
+    expect(useAppStore.getState().archiveVerifyRun).toBeNull();
+    expect(useAppStore.getState().archiveProbes).toEqual({});
+
+    store.applyScanRuntime({ scanState: "idle" });
   });
 });

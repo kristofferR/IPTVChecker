@@ -37,7 +37,7 @@ import {
   getLoadedDispatcharrModule,
   hasDispatcharrSource,
   isDispatcharrPlaceholderFast,
-  loadDispatcharrModule,
+  resolveDispatcharrLinkedForScan,
 } from "./lib/dispatcharrMeta";
 import { formatNumber } from "./lib/format";
 import { createRetryableLazy } from "./lib/lazyWithRetry";
@@ -108,11 +108,21 @@ async function loadWebviewWindow() {
   return WebviewWindow;
 }
 
-async function runVerifyAllArchives(expectedGeneration: number): Promise<void> {
+async function runVerifyAllArchives(
+  expectedGeneration: number,
+  expectedScanToken: number,
+): Promise<void> {
   try {
     const { verifyAllArchives } = await import("./lib/archiveVerifyRun");
-    if (getStore().archiveProbeGeneration !== expectedGeneration) return;
-    await verifyAllArchives(undefined, expectedGeneration);
+    const state = getStore();
+    if (
+      state.archiveProbeGeneration !== expectedGeneration ||
+      state.scanRunToken !== expectedScanToken ||
+      isScanActive(state.scanState)
+    ) {
+      return;
+    }
+    await verifyAllArchives(undefined, expectedGeneration, expectedScanToken);
   } catch (error) {
     logger.warn("[App] Failed to load archive verification module:", error);
   }
@@ -128,6 +138,89 @@ async function registerNotificationAction(
 ): Promise<{ unregister: () => Promise<void> }> {
   const { onAction } = await import("@tauri-apps/plugin-notification");
   return onAction(handler);
+}
+
+function sourceIdentityOf(
+  playlist: { source_identity?: string | null; file_path: string } | null,
+): string | null {
+  return playlist ? (playlist.source_identity ?? playlist.file_path) : null;
+}
+
+async function openExternalWithGuards(options: {
+  result: ChannelResult;
+  handleStopPlayer: () => void;
+  prepareExternalPlayback: () => Promise<{
+    outcome: { kind: "ready" } | { kind: "aborted_stale" } | { kind: "failed"; error: unknown };
+    isStillCurrent: () => boolean;
+  }>;
+}): Promise<void> {
+  const { result, handleStopPlayer, prepareExternalPlayback } = options;
+  if (isDispatcharrPlaceholderFast(result)) return;
+  if (blockPlaybackDuringArchiveVerification()) return;
+  const initialState = getStore();
+  const initialPlaylist = initialState.playlist;
+  const initialSourceIdentity = sourceIdentityOf(initialPlaylist);
+  // An external player opens its own provider connection, which a
+  // running scan of a connection-limited source may already hold.
+  if (isScanActive(initialState.scanState) && isSingleConnectionPlaylist(initialPlaylist)) {
+    getStore().setPlaybackError(t("app.playback.stopScanFirst"));
+    return;
+  }
+  if (isSingleConnectionPlaylist(initialPlaylist) && initialState.sampleCaptureActive) {
+    getStore().setPlaybackError(t("app.playback.waitForSampleCapture"));
+    return;
+  }
+  try {
+    let isStillCurrent = () => true;
+    if (isSingleConnectionPlaylist(initialPlaylist)) {
+      handleStopPlayer();
+      const prepared = await prepareExternalPlayback();
+      if (prepared.outcome.kind === "aborted_stale") {
+        return;
+      }
+      if (prepared.outcome.kind === "failed") {
+        logger.error(
+          "[Player] Failed to stop active cast before external playback:",
+          errorToString(prepared.outcome.error),
+        );
+        getStore().setPlaybackError(errorToString(prepared.outcome.error));
+        return;
+      }
+      isStillCurrent = prepared.isStillCurrent;
+    }
+
+    // Revalidate source, token, and single-connection guards after async cast check.
+    const freshState = getStore();
+    const freshPlaylist = freshState.playlist;
+    const freshIdentity = sourceIdentityOf(freshPlaylist);
+    if (!isStillCurrent() || freshIdentity !== initialSourceIdentity || !freshPlaylist) {
+      return;
+    }
+    if (blockPlaybackDuringArchiveVerification()) return;
+    if (isSingleConnectionPlaylist(freshPlaylist)) {
+      if (isScanActive(freshState.scanState)) {
+        getStore().setPlaybackError(t("app.playback.stopScanFirst"));
+        return;
+      }
+      if (freshState.sampleCaptureActive) {
+        getStore().setPlaybackError(t("app.playback.waitForSampleCapture"));
+        return;
+      }
+    }
+
+    await openChannelInPlayer({
+      extinf_line: result.extinf_line,
+      metadata_lines: result.metadata_lines,
+      url: result.url,
+    });
+    const postLaunchState = getStore();
+    if (isStillCurrent() && sourceIdentityOf(postLaunchState.playlist) === initialSourceIdentity) {
+      postLaunchState.setExternalPlaybackActive(true);
+    }
+  } catch (err) {
+    logger.error("[Player] Failed to open channel in external player:", errorToString(err));
+    getStore().setPlaybackError(errorToString(err));
+  }
 }
 
 async function restoreAndFocusWindow(window: {
@@ -496,8 +589,8 @@ export default function App() {
     if (!verifyCatchupScanStartedRef.current) return;
     if (scanState === "complete") {
       if ((playIntentActive || castActive) && isSingleConnectionPlaylist(playlist)) return;
-      const expectedGeneration = getStore().archiveProbeGeneration;
-      void runVerifyAllArchives(expectedGeneration);
+      const current = getStore();
+      void runVerifyAllArchives(current.archiveProbeGeneration, current.scanRunToken);
     } else if (scanState === "idle" || scanState === "cancelled") {
       getStore().setVerifyCatchupAfterScan(false);
     }
@@ -553,16 +646,27 @@ export default function App() {
   const handlePlaybackRuntimeFinished = useCallback(() => {
     getStore().setPlayIntentActive(false);
   }, []);
+  const handleCastStopFailed = useCallback((error: unknown) => {
+    getStore().setPlayIntentActive(false);
+    getStore().setPlaybackError(errorToString(error));
+  }, []);
+  const handlePlaybackActionSuperseded = useCallback(() => {
+    getStore().setPlayIntentActive(false);
+  }, []);
   const {
     activated: playbackActivated,
     activate: activatePlayback,
     syncRuntime: syncPlaybackRuntime,
     drainQueuedCommands,
     failPendingCommands,
-    ensureNativeCastStoppedBeforeAction,
+    prepareExternalPlayback,
+    checkNativeCastActiveForConnection,
     streamPlayer,
     baseChromecast,
-  } = useLazyPlayback(playlistSourceIdentity);
+  } = useLazyPlayback(playlistSourceIdentity, {
+    onCastStopFailed: handleCastStopFailed,
+    onActionSuperseded: handlePlaybackActionSuperseded,
+  });
   const handlePlaybackRuntimeLoadError = useCallback(
     (error: Error) => {
       playbackRuntimeLazy.reset();
@@ -1033,6 +1137,15 @@ export default function App() {
         return false;
       }
       if (playbackHoldsProvider()) return false;
+      if (state.playlist?.dispatcharr_limited_accounts && !state.castActive) {
+        const castStatus = await checkNativeCastActiveForConnection();
+        if (castStatus === "aborted_stale") return false;
+        if (castStatus === "active") {
+          getStore().setCastActive(true);
+          getStore().setScanInputError(t("app.scan.stopPlaybackFirst"));
+          return false;
+        }
+      }
       // A scan snapshots the stream order; one still being written would
       // change underneath it.
       if (Object.values(state.dispatcharrRowStates).some((row) => row?.kind === "writing")) {
@@ -1058,27 +1171,44 @@ export default function App() {
         await runCancelArchiveProbes();
       }
 
-      const refreshedState = getStore();
+      let scanStateSnapshot = getStore();
       if (
-        refreshedState.archiveVerifyRun ||
-        refreshedState.archiveGuideTestRunning ||
-        refreshedState.runningArchiveProbeCount > 0 ||
-        refreshedState.sampleCaptureActive
+        scanStateSnapshot.archiveVerifyRun ||
+        scanStateSnapshot.archiveGuideTestRunning ||
+        scanStateSnapshot.runningArchiveProbeCount > 0 ||
+        scanStateSnapshot.sampleCaptureActive ||
+        isScanActive(scanStateSnapshot.scanState)
       ) {
         return false;
       }
-      const currentPlaylist = refreshedState.playlist;
-      const currentChannelSearch = normalizeSourceFilter(refreshedState.channelSearch);
-      const currentGroupFilter = refreshedState.groupFilter;
-      const currentSettings = refreshedState.settings;
+      const initialPlaylist = scanStateSnapshot.playlist;
+      if (!initialPlaylist) return false;
+      const initialSourceIdentity = initialPlaylist.source_identity ?? initialPlaylist.file_path;
       const explicitSelection = applyResult.reapplied ? [] : selection;
       // Scans of a Dispatcharr source skip streams unlinked this session.
-      const linked = hasDispatcharrSource(currentPlaylist, refreshedState.resultChunks)
-        ? (await loadDispatcharrModule()).dispatcharrLinkedIndices(
-            refreshedState.resultChunks,
-            refreshedState.dispatcharrOrders,
-          )
-        : null;
+      let linked: number[] | null = null;
+      if (hasDispatcharrSource(initialPlaylist, scanStateSnapshot.resultChunks)) {
+        const resolved = await resolveDispatcharrLinkedForScan({
+          initialSourceIdentity,
+          getState: getStore,
+          isScanActive,
+        });
+        if (resolved.kind === "stale") {
+          return false;
+        }
+        if (resolved.kind === "load_failed") {
+          logger.warn("[Scan] Failed to load Dispatcharr helper:", resolved.error);
+          getStore().setScanInputError(errorToString(resolved.error));
+          return false;
+        }
+        linked = resolved.linked;
+        scanStateSnapshot = resolved.freshState;
+      }
+      const currentPlaylist = scanStateSnapshot.playlist;
+      if (!currentPlaylist) return false;
+      const currentChannelSearch = normalizeSourceFilter(scanStateSnapshot.channelSearch);
+      const currentGroupFilter = scanStateSnapshot.groupFilter;
+      const currentSettings = scanStateSnapshot.settings;
       const linkedSet = linked ? new Set(linked) : null;
       const effectiveSelection =
         explicitSelection.length > 0
@@ -1137,11 +1267,11 @@ export default function App() {
       // Playback may have started while the steps above awaited.
       if (playbackHoldsProvider()) return false;
       verifyCatchupScanStartedRef.current = verifyCatchup;
-      refreshedState.setVerifyCatchupAfterScan(verifyCatchup);
+      scanStateSnapshot.setVerifyCatchupAfterScan(verifyCatchup);
       await start(config, currentPlaylist.total_channels, effectiveSelection);
       return true;
     },
-    [ensureSourceFilterApplied, start],
+    [checkNativeCastActiveForConnection, ensureSourceFilterApplied, playbackHoldsProvider, start],
   );
 
   const handleStartScan = useCallback(
@@ -1364,41 +1494,13 @@ export default function App() {
 
   const handleOpenExternal = useCallback(
     async (result: ChannelResult) => {
-      if (isDispatcharrPlaceholderFast(result)) return;
-      if (blockPlaybackDuringArchiveVerification()) return;
-      // An external player opens its own provider connection, which a
-      // running scan of a connection-limited source may already hold.
-      if (isScanActive(getStore().scanState) && isSingleConnectionPlaylist(getStore().playlist)) {
-        getStore().setPlaybackError(t("app.playback.stopScanFirst"));
-        return;
-      }
-      if (isSingleConnectionPlaylist(getStore().playlist) && getStore().sampleCaptureActive) {
-        getStore().setPlaybackError(t("app.playback.waitForSampleCapture"));
-        return;
-      }
-      try {
-        if (isSingleConnectionPlaylist(getStore().playlist)) {
-          handleStopPlayer();
-          const currentChromecast = chromecastRef.current;
-          if (isCastSessionActive(currentChromecast.session)) {
-            await currentChromecast.stop();
-          } else {
-            await ensureNativeCastStoppedBeforeAction();
-          }
-        }
-
-        await openChannelInPlayer({
-          extinf_line: result.extinf_line,
-          metadata_lines: result.metadata_lines,
-          url: result.url,
-        });
-        getStore().setExternalPlaybackActive(true);
-      } catch (err) {
-        logger.error("[Player] Failed to open channel in external player:", errorToString(err));
-        getStore().setPlaybackError(errorToString(err));
-      }
+      await openExternalWithGuards({
+        result,
+        handleStopPlayer,
+        prepareExternalPlayback,
+      });
     },
-    [ensureNativeCastStoppedBeforeAction, handleStopPlayer],
+    [handleStopPlayer, prepareExternalPlayback],
   );
 
   const handlePlayInApp = useCallback(
