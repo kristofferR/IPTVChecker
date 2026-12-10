@@ -125,8 +125,12 @@ async fn load_one_epg_source(
     parse_result
 }
 
-type SourceOutcome = Result<EpgIndex, AppError>;
-type SourceGroupResult = Vec<(usize, String, SourceOutcome)>;
+type SourceStatus = Result<(), AppError>;
+
+struct SourceGroupResult {
+    index: EpgIndex,
+    statuses: Vec<(usize, String, SourceStatus)>,
+}
 
 fn spawn_next_epg_group(
     join_set: &mut JoinSet<SourceGroupResult>,
@@ -136,15 +140,26 @@ fn spawn_next_epg_group(
     if let Some(group) = pending_groups.next() {
         let ctx = Arc::clone(ctx);
         join_set.spawn(async move {
-            let mut results = Vec::with_capacity(group.len());
+            let mut group_index = EpgIndex::default();
+            let mut statuses = Vec::with_capacity(group.len());
             for (idx, source) in group {
                 if ctx.cancel.is_cancelled() {
                     break;
                 }
-                let outcome = load_one_epg_source(source.clone(), Arc::clone(&ctx)).await;
-                results.push((idx, source, outcome));
+                match load_one_epg_source(source.clone(), Arc::clone(&ctx)).await {
+                    Ok(partial) => {
+                        group_index.merge(partial);
+                        statuses.push((idx, source, Ok(())));
+                    }
+                    Err(error) => {
+                        statuses.push((idx, source, Err(error)));
+                    }
+                }
             }
-            results
+            SourceGroupResult {
+                index: group_index,
+                statuses,
+            }
         });
     }
 }
@@ -245,7 +260,7 @@ async fn load_epg_sources_with_cache_limit(
 
     let initial_concurrency = EPG_LOAD_CONCURRENCY.min(groups.len());
     let mut pending_groups = groups.into_iter();
-    let mut outcomes: Vec<Option<(String, SourceOutcome)>> = (0..total).map(|_| None).collect();
+    let mut outcomes: Vec<Option<(String, SourceStatus)>> = (0..total).map(|_| None).collect();
     let mut join_set = JoinSet::new();
 
     for _ in 0..initial_concurrency {
@@ -255,9 +270,14 @@ async fn load_epg_sources_with_cache_limit(
     let mut join_error: Option<AppError> = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(group_results) => {
-                for (idx, source, outcome) in group_results {
-                    outcomes[idx] = Some((source, outcome));
+            Ok(group_result) => {
+                if !cancel.is_cancelled() && join_error.is_none() {
+                    // Distinct cache-path groups carry disjoint source keys, while
+                    // repeated URLs were already merged in request order within their group.
+                    index.merge(group_result.index);
+                }
+                for (idx, source, status) in group_result.statuses {
+                    outcomes[idx] = Some((source, status));
                 }
             }
             Err(error) => {
@@ -285,10 +305,9 @@ async fn load_epg_sources_with_cache_limit(
         return Err(superseded_error());
     }
 
-    for (source, outcome) in outcomes.into_iter().flatten() {
-        match outcome {
-            Ok(partial) => {
-                index.merge(partial);
+    for (source, status) in outcomes.into_iter().flatten() {
+        match status {
+            Ok(()) => {
                 loaded_source_ids.insert(source);
                 sources_loaded += 1;
             }
@@ -673,6 +692,135 @@ mod tests {
             programmes[0].title, "First Response",
             "index 0 must receive the first forced-refresh response in request order"
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_urls_dedupe_merged_programmes_and_preserve_failure_order() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dup_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dup server");
+        let dup_addr = dup_listener.local_addr().expect("dup addr");
+        let fail_a_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fail_a server");
+        let fail_a_addr = fail_a_listener.local_addr().expect("fail_a addr");
+        let fail_b_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fail_b server");
+        let fail_b_addr = fail_b_listener.local_addr().expect("fail_b addr");
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&request_count);
+        let dup_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = dup_listener.accept().await else {
+                    break;
+                };
+                let seq = count_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req = vec![0u8; 512];
+                    let _ = socket.read(&mut req).await;
+                    let body = if seq == 0 {
+                        concat!(
+                            "<tv>",
+                            "<programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>First</title></programme>",
+                            "<programme start=\"20260828210000\" stop=\"20260828220000\" channel=\"ch1\"><title>Shared</title></programme>",
+                            "</tv>"
+                        )
+                    } else {
+                        concat!(
+                            "<tv>",
+                            "<programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>Second</title></programme>",
+                            "<programme start=\"20260828210000\" stop=\"20260828220000\" channel=\"ch1\"><title>Shared</title></programme>",
+                            "<programme start=\"20260828220000\" stop=\"20260828230000\" channel=\"ch1\"><title>Third</title></programme>",
+                            "</tv>"
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let fail_a_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = fail_a_listener.accept().await {
+                let mut req = vec![0u8; 512];
+                let _ = socket.read(&mut req).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops")
+                    .await;
+            }
+        });
+        let fail_b_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = fail_b_listener.accept().await {
+                let mut req = vec![0u8; 512];
+                let _ = socket.read(&mut req).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing")
+                    .await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "iptv-epg-dup-dedupe-order-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let dup_url = format!("http://{dup_addr}/dup.xml");
+        let fail_a = format!("http://{fail_a_addr}/fail-a.xml");
+        let fail_b = format!("http://{fail_b_addr}/fail-b.xml");
+        let wanted = Arc::new(HashSet::from(["ch1".to_string()]));
+
+        let batch = load_epg_sources(
+            vec![
+                dup_url.clone(),
+                fail_a.clone(),
+                dup_url.clone(),
+                fail_b.clone(),
+            ],
+            wanted,
+            dir.clone(),
+            false,
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("mixed duplicate batch should complete");
+
+        dup_server.abort();
+        fail_a_server.abort();
+        fail_b_server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        assert_eq!(batch.sources_loaded, 2);
+        assert!(batch.loaded_source_ids.contains(&dup_url));
+        assert_eq!(
+            batch.failed_sources,
+            vec![
+                epg::redact_epg_source(&fail_a),
+                epg::redact_epg_source(&fail_b),
+            ],
+            "failed_sources must stay in input order even when later failure finishes first"
+        );
+        let titles: Vec<String> = batch
+            .index
+            .programmes_for_sources(&[dup_url], "ch1", 0, i64::MAX)
+            .into_iter()
+            .map(|p| p.title)
+            .collect();
+        assert_eq!(titles, vec!["First", "Shared", "Third"]);
     }
 
     #[tokio::test]

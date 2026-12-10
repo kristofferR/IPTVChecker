@@ -67,19 +67,29 @@ fn parse_arg_usize(args: &[String], key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Howard Hinnant's civil-from-days: converts days since 1970-01-01 to `(year, month, day)`.
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
 fn format_xmltv_timestamp(epoch_secs: i64) -> String {
-    // Anchor at 2026-08-28 00:00:00 UTC (1_787_875_200) and advance hourly.
-    let offset_secs = epoch_secs - 1_787_875_200;
-    let total_hours = offset_secs.div_euclid(3600);
-    let day_offset = total_hours.div_euclid(24);
-    let hour = total_hours.rem_euclid(24);
-    // August 2026 has 31 days; keep dates simple across Aug 28..Sep 15.
-    let (month, day) = if 28 + day_offset <= 31 {
-        (8, 28 + day_offset)
-    } else {
-        (9, (28 + day_offset) - 31)
-    };
-    format!("2026{month:02}{day:02}{hour:02}0000 +0000")
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02} +0000")
 }
 
 fn generate_synthetic_xmltv(
@@ -254,10 +264,18 @@ fn main() -> Result<(), String> {
     let (gz_parse_10pct_median_ms, gz_idx_10) = bench_parse(&gz_path, &wanted_10pct, runs)?;
     let (gz_parse_100pct_median_ms, gz_idx_100) = bench_parse(&gz_path, &wanted_100pct, runs)?;
 
-    assert_eq!(xml_idx_10.channel_count(), gz_idx_10.channel_count());
-    assert_eq!(xml_idx_10.programme_count(), gz_idx_10.programme_count());
-    assert_eq!(xml_idx_100.channel_count(), gz_idx_100.channel_count());
-    assert_eq!(xml_idx_100.programme_count(), gz_idx_100.programme_count());
+    let expected_10pct_channels = wanted_10pct.len();
+    let expected_10pct_programmes = expected_10pct_channels * programmes_per_channel;
+    let expected_100pct_programmes = channels * programmes_per_channel;
+
+    assert_eq!(xml_idx_10.channel_count(), expected_10pct_channels);
+    assert_eq!(xml_idx_10.programme_count(), expected_10pct_programmes);
+    assert_eq!(xml_idx_100.channel_count(), channels);
+    assert_eq!(xml_idx_100.programme_count(), expected_100pct_programmes);
+    assert_eq!(gz_idx_10.channel_count(), expected_10pct_channels);
+    assert_eq!(gz_idx_10.programme_count(), expected_10pct_programmes);
+    assert_eq!(gz_idx_100.channel_count(), channels);
+    assert_eq!(gz_idx_100.programme_count(), expected_100pct_programmes);
 
     let query_sources = vec![SOURCE_ID.to_string()];
     let query_channels: Vec<String> = (0..queries)
