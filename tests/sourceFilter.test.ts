@@ -293,11 +293,12 @@ describe("sourceFilter helpers", () => {
       releaseReset = resolve;
     });
 
-    let loadGen = 1;
+    let committedGen = 1;
+    let loadAttemptGen = 1;
     const hideVodPromise = runHideVodUpdate({
       hideVodContent: true,
       isCurrentHideVod: () => true,
-      isCurrentSourceLoad: () => loadGen === 1,
+      isCurrentSourceLoad: () => committedGen === 1,
       cancelProbes: async () => {},
       syncFromPlaylist: async (channels, _preserve, shouldApply, options) => {
         await resetGate;
@@ -314,8 +315,12 @@ describe("sourceFilter helpers", () => {
       },
     });
 
-    // Simulate Xtream archive enrichment replacing both preview references while resetScan is awaiting.
+    // Simulate BOTH a failed source-open attempt (advancing loadAttemptGen without
+    // committing) AND Xtream archive enrichment replacing preview references while
+    // resetScan is awaiting. Neither should abort Hide VOD.
     await new Promise((resolve) => setTimeout(resolve, 0));
+    loadAttemptGen += 1;
+    expect(loadAttemptGen).toBe(2);
     const enriched = applyXtreamArchiveUpdatesToPreview(preview, [
       {
         index: 8,
@@ -336,7 +341,7 @@ describe("sourceFilter helpers", () => {
     expect(after.playlist?.channels[0].catchup_days).toBe(7);
     expect(after.resultCount).toBe(2);
 
-    // Now verify that a new source load generation DOES abort an in-flight Hide VOD toggle.
+    // Now verify that a newly COMMITTED source DOES abort an in-flight Hide VOD toggle.
     let releaseSecond!: () => void;
     const secondGate = new Promise<void>((resolve) => {
       releaseSecond = resolve;
@@ -344,7 +349,7 @@ describe("sourceFilter helpers", () => {
     const stalePromise = runHideVodUpdate({
       hideVodContent: false,
       isCurrentHideVod: () => true,
-      isCurrentSourceLoad: () => loadGen === 1,
+      isCurrentSourceLoad: () => committedGen === 1,
       cancelProbes: async () => {},
       syncFromPlaylist: async (_channels, _preserve, shouldApply) => {
         await secondGate;
@@ -352,7 +357,7 @@ describe("sourceFilter helpers", () => {
       },
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    loadGen = 2; // new playlist opened
+    committedGen = 2; // new playlist committed
     releaseSecond();
     expect(await stalePromise).toBe(false);
 

@@ -147,7 +147,7 @@ export async function verifyArchives(
   const PROBE_FLUSH_INTERVAL_MS = 60;
   const PROBE_FLUSH_MAX_BATCH = 32;
   const pendingProbeUpdates = new Map<number, ArchiveProbeEntry>();
-  let lastFlushAt = 0;
+  let lastFlushAt = performance.now();
 
   const flushBatch = (verifyRun: ArchiveVerifyRun | null, force = false): boolean => {
     const now = performance.now();
@@ -218,7 +218,10 @@ export async function verifyArchives(
       }
       const flushed = flushBatch({ ...run }, run.done === run.total);
       if (!flushed) {
-        useAppStore.getState().setActiveArchiveProbe(generation, target.index, null, { ...run });
+        // Keep the completed verdict readable in `activeArchiveProbes` (bounded
+        // by PROBE_FLUSH_MAX_BATCH) until the next batch flush moves it into
+        // `archiveProbes`, while immediately clearing `running` in O(1).
+        useAppStore.getState().setActiveArchiveProbe(generation, target.index, entry, { ...run });
       }
     }
   } finally {

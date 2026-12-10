@@ -165,7 +165,7 @@ describe("archive probe store", () => {
       index: number;
       entryRunning: boolean | undefined;
       runningCount: number;
-      prevRunning: boolean | undefined;
+      prevEntry: ArchiveProbeEntry | undefined;
       committedProbesRef: Record<number, ArchiveProbeEntry>;
     }> = [];
     let releaseSecond!: () => void;
@@ -175,6 +175,10 @@ describe("archive probe store", () => {
 
     const initialCommittedRef = useAppStore.getState().archiveProbes;
     const previousWindow = (globalThis as Record<string, unknown>).window;
+    const originalNow = performance.now.bind(performance);
+    // Pin the clock deterministically so channel 1 completes inside the 60ms
+    // coalescing window regardless of process uptime or test seed order.
+    performance.now = () => 1_000;
     let callCount = 0;
     (globalThis as Record<string, unknown>).window = {
       __TAURI_INTERNALS__: {
@@ -187,7 +191,7 @@ describe("archive probe store", () => {
               index: channelArg.index,
               entryRunning: selectArchiveProbe(state, channelArg.index)?.running,
               runningCount: state.runningArchiveProbeCount,
-              prevRunning: selectArchiveProbe(state, 10)?.running,
+              prevEntry: selectArchiveProbe(state, 10),
               committedProbesRef: state.archiveProbes,
             });
             if (callCount === 2) {
@@ -205,34 +209,42 @@ describe("archive probe store", () => {
       },
     };
 
+    let verifyPromise: Promise<void> | null = null;
     try {
-      const verifyPromise = verifyArchives(useAppStore.getState().resultChunks, "quick");
+      verifyPromise = verifyArchives(useAppStore.getState().resultChunks, "quick");
       // Wait for channel 1 to finish immediately and channel 2 to enter quick_check_channel.
       while (callCount < 2) {
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
-      // While channel 2 is awaiting I/O inside the 60ms coalescing window, the
-      // store must already show channel 2 running in the O(1) active slot without
-      // spreading `archiveProbes` on channel start.
+      // While channel 2 is awaiting I/O inside the 60ms coalescing window:
+      // 1. Channel 2 is immediately `running: true` in `activeArchiveProbes`
+      //    without spreading `archiveProbes`.
+      // 2. Channel 1's completed verdict stays readable via `selectArchiveProbe`
+      //    in `activeArchiveProbes` until `flushBatch` commits it.
       expect(observations[0]).toMatchObject({
         index: 10,
         entryRunning: true,
         runningCount: 1,
-        prevRunning: true,
       });
+      expect(observations[0].prevEntry?.running).toBe(true);
       expect(observations[1]).toMatchObject({
         index: 20,
         entryRunning: true,
         runningCount: 1,
-        prevRunning: undefined,
       });
+      expect(observations[1].prevEntry?.running).toBe(false);
+      expect(observations[1].prevEntry?.checkedAt).not.toBeNull();
+      expect(observations[1].prevEntry?.outcomes).toHaveLength(1);
       expect(observations[0].committedProbesRef).toBe(initialCommittedRef);
       expect(observations[1].committedProbesRef).toBe(initialCommittedRef);
       expect(useAppStore.getState().runningArchiveProbeCount).toBe(1);
       expect(selectArchiveProbe(useAppStore.getState(), 20)?.running).toBe(true);
+      expect(selectArchiveProbe(useAppStore.getState(), 10)?.running).toBe(false);
+      expect(selectArchiveProbe(useAppStore.getState(), 10)?.checkedAt).not.toBeNull();
 
       releaseSecond();
       await verifyPromise;
+      verifyPromise = null;
 
       expect(useAppStore.getState().runningArchiveProbeCount).toBe(0);
       expect(useAppStore.getState().activeArchiveProbes).toEqual({});
@@ -240,6 +252,11 @@ describe("archive probe store", () => {
       expect(useAppStore.getState().archiveProbes[10]?.running).toBe(false);
       expect(useAppStore.getState().archiveProbes[20]?.running).toBe(false);
     } finally {
+      releaseSecond();
+      if (verifyPromise) {
+        await verifyPromise.catch(() => {});
+      }
+      performance.now = originalNow;
       if (previousWindow === undefined) {
         delete (globalThis as Record<string, unknown>).window;
       } else {

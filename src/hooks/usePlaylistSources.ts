@@ -270,6 +270,7 @@ export function usePlaylistSources({
     useState<SavedPlaylistDraft | null>(null);
   const [savedXtreamTestEntry, setSavedXtreamTestEntry] = useState<SavedPlaylistEntry | null>(null);
   const sourceLoadGenerationRef = useRef(0);
+  const committedSourceGenerationRef = useRef(0);
   const xtreamArchiveEnrichmentsRef = useRef(new Map<string, XtreamArchiveChannelUpdate[]>());
 
   useEffect(() => {
@@ -386,24 +387,34 @@ export function usePlaylistSources({
         return false;
       }
 
+      let latestPreview = preview;
       const initStartedAt = performance.now();
       logger.info(`[App] Preparing scan cache for ${preview.channels.length} visible channels`);
       // Prepare rows, restore linked Dispatcharr rows on source-filter reapply,
       // and publish the new playlist/filter/selection/Dispatcharr/archive state
       // in a single atomic commit after all async cancellation awaits settle.
       const initialized = await initFromPlaylist(preview.channels, shouldApply, {
+        resolveChannels: () => {
+          latestPreview = buildVisiblePlaylistPreview(
+            cachedPreview,
+            appliedSourceFilter,
+            getStore().settings.hide_vod_content,
+          );
+          return latestPreview.channels;
+        },
         extraRows:
           mode === "reapplySourceFilter"
             ? (base) => computeRestoredAddedRows(base, getStore().dispatcharrAddedRows)
             : undefined,
         buildCommitPatch: (state) => {
+          committedSourceGenerationRef.current += 1;
           const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
-          const nextIdentity = preview.source_identity ?? preview.file_path;
+          const nextIdentity = latestPreview.source_identity ?? latestPreview.file_path;
           if (previousIdentity !== nextIdentity) {
             playbackTelemetry.clear();
           }
           return {
-            playlist: preview,
+            playlist: latestPreview,
             cachedSourcePreview: cachedPreview,
             currentSourceDescriptor: descriptor,
             lastAppliedSourceFilter: appliedSourceFilter,
@@ -427,7 +438,7 @@ export function usePlaylistSources({
               : {
                   // Re-applying a source filter keeps session edits: its
                   // cached preview predates them.
-                  groupFilter: resolvePreservedGroupFilter(state.groupFilter, preview.groups),
+                  groupFilter: resolvePreservedGroupFilter(state.groupFilter, latestPreview.groups),
                 }),
             selectedChannel: null,
             selectedChannelIndices: [],
@@ -490,8 +501,8 @@ export function usePlaylistSources({
 
   const buildVisiblePreview = useCallback(
     (preview: PlaylistPreview, sourceFilter: string) =>
-      buildVisiblePlaylistPreview(preview, sourceFilter, hideVodContent),
-    [hideVodContent],
+      buildVisiblePlaylistPreview(preview, sourceFilter, getStore().settings.hide_vod_content),
+    [],
   );
 
   const loadAndCommitSource = useCallback(
@@ -710,12 +721,12 @@ export function usePlaylistSources({
     }
     previousHideVodContentRef.current = hideVodContent;
 
-    const loadGeneration = sourceLoadGenerationRef.current;
+    const committedGeneration = committedSourceGenerationRef.current;
     invalidatePendingArchivePlayback();
     void runHideVodUpdate({
       hideVodContent,
       isCurrentHideVod: () => previousHideVodContentRef.current === hideVodContent,
-      isCurrentSourceLoad: () => sourceLoadGenerationRef.current === loadGeneration,
+      isCurrentSourceLoad: () => committedSourceGenerationRef.current === committedGeneration,
       cancelProbes: cancelArchiveProbes,
       syncFromPlaylist,
     });

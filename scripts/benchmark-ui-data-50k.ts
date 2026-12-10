@@ -718,7 +718,7 @@ function main(): void {
           if (batch.length >= 32 || i === 9_999) {
             useAppStore.getState().setArchiveProbesBatch(gen, batch.splice(0, batch.length));
           } else {
-            useAppStore.getState().setActiveArchiveProbe(gen, i, null);
+            useAppStore.getState().setActiveArchiveProbe(gen, i, doneEntry);
           }
         }
         useAppStore.getState().clearArchiveProbes();

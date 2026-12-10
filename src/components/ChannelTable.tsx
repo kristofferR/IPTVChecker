@@ -33,9 +33,10 @@ import {
   withHiddenStreams,
 } from "../lib/dispatcharr";
 import { applyOrderChanges, planFix, undoChannels } from "../lib/dispatcharrEdits";
-import type { SortDirection, SortField, TableRowView } from "../lib/filters";
+import type { ArchiveProbes, SortDirection, SortField, TableRowView } from "../lib/filters";
 import {
   arrayRowView,
+  CATCHUP_VERDICT_FILTERS,
   findRowIndex,
   resolveDefaultTableRows,
   sortResults,
@@ -190,6 +191,9 @@ function selectionIndices(view: DispatcharrView | null, keys: Iterable<number>):
     (a, b) => a - b,
   );
 }
+
+const EMPTY_ARCHIVE_PROBES: ArchiveProbes = {};
+const EMPTY_ROW_VIEW: TableRowView = arrayRowView([]);
 
 export function ChannelTable({
   onSelectChannel,
@@ -440,42 +444,19 @@ export function ChannelTable({
     [dispatcharrView, sortField, sortDir, archiveTarget],
   );
 
-  // Dispatcharr sources show one row per channel (its primary stream), with
-  // the streams of expanded channels listed beneath in failover order.
-  // Non-Dispatcharr unfiltered index-sorted views read directly from
-  // `resultChunks` via `TableRowView` with zero flat-array copying per flush.
-  const { filteredResults, rowMeta } = useMemo<{
-    filteredResults: TableRowView;
-    rowMeta: DispatcharrRowMeta[] | null;
-  }>(() => {
-    if (!dispatcharrView) {
-      const view = measureUiPerf(
-        "table.filter-sort",
-        () =>
-          resolveDefaultTableRows(
-            resultChunks,
-            resultCount,
-            search,
-            groupFilter,
-            statusFilter,
-            sortField,
-            sortDir,
-            duplicateIndices,
-            separatePlaceholder,
-            archiveProbes,
-            playlist,
-          ),
-        {
-          rows: resultCount,
-          search: search.length,
-          group: groupFilter,
-          status: statusFilter,
-          sort: `${sortField}:${sortDir}`,
-        },
-      );
-      return { filteredResults: view, rowMeta: null };
-    }
+  // Only depend on `archiveProbes` when the active filter or sort reads probe
+  // verdicts; otherwise keep a stable empty object so probe batches never
+  // recreate the row view or invalidate virtualizer measurements.
+  const relevantArchiveProbes =
+    statusFilter in CATCHUP_VERDICT_FILTERS || sortField === "catchup"
+      ? archiveProbes
+      : EMPTY_ARCHIVE_PROBES;
 
+  // Dispatcharr filtering & sorting are memoized independently of
+  // `expandedChannels` so expanding/collapsing a channel never re-filters or
+  // re-sorts the playlist.
+  const sortedDispatcharrPrimaries = useMemo(() => {
+    if (!dispatcharrView) return null;
     const unsorted = measureUiPerf(
       "table.filter",
       () =>
@@ -486,7 +467,7 @@ export function ChannelTable({
           statusFilter,
           duplicateIndices,
           separatePlaceholder,
-          archiveProbes,
+          relevantArchiveProbes,
         ),
       {
         rows: resultCount,
@@ -495,14 +476,80 @@ export function ChannelTable({
         status: statusFilter,
       },
     );
-    const sorted = measureUiPerf("table.sort", () => sortDispatcharrRows(unsorted), {
+    return measureUiPerf("table.sort", () => sortDispatcharrRows(unsorted), {
       rows: unsorted.length,
       sort: `${sortField}:${sortDir}`,
     });
+  }, [
+    dispatcharrView,
+    resultCount,
+    search,
+    groupFilter,
+    statusFilter,
+    duplicateIndices,
+    separatePlaceholder,
+    relevantArchiveProbes,
+    sortField,
+    sortDir,
+    sortDispatcharrRows,
+  ]);
+
+  const nonDispatcharrRows = useMemo<TableRowView | null>(() => {
+    if (dispatcharrView) return null;
+    return measureUiPerf(
+      "table.filter-sort",
+      () =>
+        resolveDefaultTableRows(
+          resultChunks,
+          resultCount,
+          search,
+          groupFilter,
+          statusFilter,
+          sortField,
+          sortDir,
+          duplicateIndices,
+          separatePlaceholder,
+          relevantArchiveProbes,
+          playlist,
+        ),
+      {
+        rows: resultCount,
+        search: search.length,
+        group: groupFilter,
+        status: statusFilter,
+        sort: `${sortField}:${sortDir}`,
+      },
+    );
+  }, [
+    dispatcharrView,
+    resultChunks,
+    resultCount,
+    search,
+    groupFilter,
+    statusFilter,
+    sortField,
+    sortDir,
+    duplicateIndices,
+    separatePlaceholder,
+    relevantArchiveProbes,
+    playlist,
+  ]);
+
+  // Dispatcharr sources show one row per channel (its primary stream), with
+  // the streams of expanded channels listed beneath in failover order.
+  // Non-Dispatcharr unfiltered index-sorted views read directly from
+  // `resultChunks` via `TableRowView` with zero flat-array copying per flush.
+  const dispatcharrExpanded = useMemo<{
+    filteredResults: TableRowView;
+    rowMeta: DispatcharrRowMeta[];
+  } | null>(() => {
+    if (!dispatcharrView || !sortedDispatcharrPrimaries) {
+      return null;
+    }
 
     const rows: ChannelResult[] = [];
     const meta: DispatcharrRowMeta[] = [];
-    for (const primary of sorted) {
+    for (const primary of sortedDispatcharrPrimaries) {
       const channel = dispatcharrView.byPrimaryIndex.get(primary.index);
       if (!channel) continue;
       const expanded = expandedChannels.has(channel.channelId);
@@ -516,22 +563,11 @@ export function ChannelTable({
       }
     }
     return { filteredResults: arrayRowView(rows), rowMeta: meta };
-  }, [
-    resultChunks,
-    resultCount,
-    dispatcharrView,
-    search,
-    groupFilter,
-    statusFilter,
-    sortField,
-    sortDir,
-    duplicateIndices,
-    separatePlaceholder,
-    archiveProbes,
-    playlist,
-    sortDispatcharrRows,
-    expandedChannels,
-  ]);
+  }, [dispatcharrView, sortedDispatcharrPrimaries, expandedChannels]);
+
+  const filteredResults =
+    dispatcharrExpanded?.filteredResults ?? nonDispatcharrRows ?? EMPTY_ROW_VIEW;
+  const rowMeta = dispatcharrExpanded?.rowMeta ?? null;
 
   const estimatedRowHeight = channelRowHeightPixels(channelLogoSize);
   const getVirtualItemKey = useCallback(
