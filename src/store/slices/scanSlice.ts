@@ -15,19 +15,18 @@ export const EMPTY_TELEMETRY: ScanTelemetry = {
 
 function buildCollectionPatch(state: AppStore, update: ScanCollectionsUpdate): Partial<ScanSlice> {
   return {
-    flatResults: update.flatResults,
-    resultChunks:
-      update.resultChunks ?? (update.flatResults.length > 0 ? [update.flatResults] : []),
+    resultChunks: update.resultChunks,
+    resultCount: update.resultCount,
     resultsVersion: update.resultsVersion ?? state.resultsVersion + 1,
     resultPositions: update.resultPositions,
     uiMetrics: update.uiMetrics,
-    statusCounts: update.statusCounts ?? computeStatusCounts(update.flatResults),
+    statusCounts: update.statusCounts ?? computeStatusCounts(update.resultChunks),
   };
 }
 
 export const createScanSlice: StateCreator<AppStore, [], [], ScanSlice> = (set) => ({
-  flatResults: [],
   resultChunks: [],
+  resultCount: 0,
   resultsVersion: 0,
   resultPositions: new Map(),
   uiMetrics: { presentCount: 0, lowFpsCount: 0, mislabeledCount: 0 },

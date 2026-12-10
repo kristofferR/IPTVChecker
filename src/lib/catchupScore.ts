@@ -32,7 +32,7 @@ export type CatchupScoreChannel = Pick<
  * shallower partial credit, fake none), and measured depth.
  */
 export function computeCatchupScore(
-  results: readonly CatchupScoreChannel[],
+  results: readonly CatchupScoreChannel[] | readonly (readonly CatchupScoreChannel[])[],
   probes: Record<number, ArchiveProbeEntry>,
 ): number | null {
   let liveCount = 0;
@@ -42,23 +42,22 @@ export function computeCatchupScore(
   let depthSum = 0;
   const hasProbes = hasOwnKeys(probes);
 
-  for (let i = 0; i < results.length; i += 1) {
-    const channel = results[i];
+  const visit = (channel: CatchupScoreChannel) => {
     if (channel.content_type !== "live") {
-      continue;
+      return;
     }
     liveCount += 1;
     if (!hasArchive(channel)) {
-      continue;
+      return;
     }
     catchupCount += 1;
     if (!hasProbes) {
-      continue;
+      return;
     }
 
     const entry = probes[channel.index];
     if (entry == null || entry.running || entry.checkedAt == null) {
-      continue;
+      return;
     }
 
     const verdict = archiveVerdict(channel, entry);
@@ -75,6 +74,17 @@ export function computeCatchupScore(
     if (depth != null) {
       depthSum += Math.min(depth, DEPTH_CAP_DAYS);
     }
+  };
+
+  if (results.length > 0 && Array.isArray(results[0])) {
+    const chunks = results as readonly (readonly CatchupScoreChannel[])[];
+    for (let c = 0; c < chunks.length; c += 1) {
+      const chunk = chunks[c];
+      for (let i = 0; i < chunk.length; i += 1) visit(chunk[i]);
+    }
+  } else {
+    const flat = results as readonly CatchupScoreChannel[];
+    for (let i = 0; i < flat.length; i += 1) visit(flat[i]);
   }
 
   if (liveCount === 0 || catchupCount === 0) {

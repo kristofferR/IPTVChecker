@@ -1,4 +1,5 @@
 import { useAppStore } from "../store";
+import { cachedDispatcharrIdsForResult } from "./dispatcharr";
 import { logger } from "./logger";
 import { getEpgProgrammes, loadEpg } from "./tauri";
 import type { ChannelResult, EpgLoadSummary, EpgProgramme } from "./types";
@@ -20,38 +21,75 @@ const EPG_LOAD_TTL_MS = 6 * 60 * 60 * 1_000;
 let requestCache: {
   playlist: unknown;
   addedRows: unknown;
-  fallbackResults: unknown;
+  fallbackChunks: unknown;
   value: { key: string; sources: string[]; tvgIds: string[] };
 } | null = null;
 
 export function getEpgLoadRequest() {
   const state = useAppStore.getState();
-  const fallbackResults = state.playlist == null ? state.flatResults : null;
+  const fallbackChunks = state.playlist == null ? state.resultChunks : null;
   if (
     requestCache &&
     requestCache.playlist === state.playlist &&
     requestCache.addedRows === state.dispatcharrAddedRows &&
-    requestCache.fallbackResults === fallbackResults
+    requestCache.fallbackChunks === fallbackChunks
   ) {
     return requestCache.value;
   }
+
   const sources = state.playlist?.epg_sources ?? [];
-  // The guide lists every channel, so the index must cover all of them.
   const tvgIdSet = new Set<string>();
-  const baseChannels = state.playlist?.channels ?? state.flatResults;
-  for (let i = 0; i < baseChannels.length; i += 1) {
-    const channel = baseChannels[i];
-    if (channel.content_type === "live" && channel.tvg_id) {
-      tvgIdSet.add(channel.tvg_id);
+
+  if (state.playlist) {
+    const channels = state.playlist.channels;
+    for (let i = 0; i < channels.length; i += 1) {
+      const channel = channels[i];
+      if (channel.content_type === "live" && channel.tvg_id) {
+        tvgIdSet.add(channel.tvg_id);
+      }
+    }
+
+    // Reapplying a source filter leaves hidden linked Dispatcharr rows in
+    // `dispatcharrAddedRows` so clearing the filter can restore them; only
+    // include rows whose channel is actually present in the visible playlist.
+    const addedRows = state.dispatcharrAddedRows;
+    if (addedRows.length > 0) {
+      let visibleDispatcharrChannels: Set<number> | null = null;
+      for (let i = 0; i < addedRows.length; i += 1) {
+        const row = addedRows[i];
+        if (row.content_type !== "live" || !row.tvg_id || tvgIdSet.has(row.tvg_id)) {
+          continue;
+        }
+        const ref = cachedDispatcharrIdsForResult(row);
+        if (ref) {
+          if (visibleDispatcharrChannels === null) {
+            visibleDispatcharrChannels = new Set<number>();
+            for (let j = 0; j < channels.length; j += 1) {
+              const chRef = cachedDispatcharrIdsForResult(channels[j]);
+              if (chRef) visibleDispatcharrChannels.add(chRef.channelId);
+            }
+          }
+          if (visibleDispatcharrChannels.has(ref.channelId)) {
+            tvgIdSet.add(row.tvg_id);
+          }
+        } else if (state.resultPositions.has(row.index)) {
+          tvgIdSet.add(row.tvg_id);
+        }
+      }
+    }
+  } else {
+    const chunks = state.resultChunks;
+    for (let c = 0; c < chunks.length; c += 1) {
+      const chunk = chunks[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const result = chunk[i];
+        if (result.content_type === "live" && result.tvg_id) {
+          tvgIdSet.add(result.tvg_id);
+        }
+      }
     }
   }
-  const addedRows = state.dispatcharrAddedRows;
-  for (let i = 0; i < addedRows.length; i += 1) {
-    const row = addedRows[i];
-    if (row.content_type === "live" && row.tvg_id) {
-      tvgIdSet.add(row.tvg_id);
-    }
-  }
+
   const tvgIds = Array.from(tvgIdSet).sort();
   const key = JSON.stringify([
     state.playlist?.source_identity ?? state.playlist?.file_path ?? "",
@@ -62,7 +100,7 @@ export function getEpgLoadRequest() {
   requestCache = {
     playlist: state.playlist,
     addedRows: state.dispatcharrAddedRows,
-    fallbackResults,
+    fallbackChunks,
     value,
   };
   return value;

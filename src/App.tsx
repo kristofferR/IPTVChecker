@@ -38,6 +38,7 @@ import { useDispatcharrStatsPush } from "./hooks/useDispatcharrStatsPush";
 import { useMenuEventBridge } from "./hooks/useMenuEventBridge";
 import { usePlaylistSources } from "./hooks/usePlaylistSources";
 import { useScan } from "./hooks/useScan";
+import { firstResultInChunks } from "./hooks/useScan.helpers";
 import { useSettings } from "./hooks/useSettings";
 import { type ArchivePlayOptions, useStreamPlayer } from "./hooks/useStreamPlayer";
 import { useUpdateCheck } from "./hooks/useUpdateCheck";
@@ -1108,7 +1109,7 @@ export default function App() {
       const explicitSelection = applyResult.reapplied ? [] : selection;
       // Scans of a Dispatcharr source skip streams unlinked this session.
       const linked = dispatcharrLinkedIndices(
-        refreshedState.flatResults,
+        refreshedState.resultChunks,
         refreshedState.dispatcharrOrders,
       );
       const linkedSet = linked ? new Set(linked) : null;
@@ -1423,7 +1424,7 @@ export default function App() {
         // A Dispatcharr channel stands for all of its streams (Guide playback).
         getStore().setSelectedChannelIndices(
           expandDispatcharrSelection(
-            getDispatcharrView(getStore().flatResults, getStore().dispatcharrOrders),
+            getDispatcharrView(getStore().resultChunks, getStore().dispatcharrOrders),
             [result.index],
           ),
           1,
@@ -1515,7 +1516,7 @@ export default function App() {
   const handleGuidePlayArchive = useCallback(
     (result: ChannelResult, options: ArchivePlayOptions) => {
       // The result may be a channel's catch-up stream; select the whole channel.
-      const view = getDispatcharrView(getStore().flatResults, getStore().dispatcharrOrders);
+      const view = getDispatcharrView(getStore().resultChunks, getStore().dispatcharrOrders);
       const primary = channelPrimary(view, result);
       getStore().setSelectedChannel(primary);
       getStore().setSelectedChannelIndices(expandDispatcharrSelection(view, [primary.index]), 1);
@@ -1694,8 +1695,9 @@ export default function App() {
       getStore().setSidebarHidden(true);
     } else {
       if (!state.selectedChannel) {
-        if (state.flatResults.length > 0) {
-          getStore().setSelectedChannel(state.flatResults[0]);
+        const firstResult = firstResultInChunks(state.resultChunks);
+        if (firstResult) {
+          getStore().setSelectedChannel(firstResult);
         } else if (state.playlist && state.playlist.channels.length > 0) {
           getStore().setSelectedChannel(toPendingChannelResult(state.playlist.channels[0]));
         }

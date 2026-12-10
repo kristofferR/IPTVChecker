@@ -21,21 +21,31 @@ import type {
   ScanSummary,
   XtreamArchiveChannelUpdate,
 } from "../lib/types";
-import { useAppStore } from "../store";
+import { type AppStore, useAppStore } from "../store";
 import { EMPTY_TELEMETRY } from "../store/slices/scanSlice";
 import type { ScanCollectionsUpdate, ScanRuntimeUpdate } from "../store/types";
 import {
   applyResultUpdates,
-  buildResultCollections,
   buildResultCollectionsFrom,
+  buildResultCollectionsFromChunks,
+  collectionsFromStoreChunks,
   emptyResultCollections,
   getResultChunks,
+  getResultCount,
   isRunScopedEventForActiveRun,
+  type ResultChunks,
   resultAtIndex,
   type ScanResultCollections,
 } from "./useScan.helpers";
 
 export type { ScanState } from "../lib/scanState";
+
+export interface SyncFromPlaylistOptions {
+  /** Extra rows (e.g. restored Dispatcharr linked rows) folded before committing. */
+  extraRows?: (base: ScanResultCollections) => ChannelResult[];
+  /** Additional store state merged into the same atomic commit as the new rows. */
+  buildCommitPatch?: (state: AppStore) => Partial<AppStore>;
+}
 
 /** Number of recent completions used for rolling throughput average. */
 const SLIDING_WINDOW_SIZE = 20;
@@ -101,8 +111,8 @@ function mergeChannelIntoResult(channel: Channel, existing: ChannelResult): Chan
 
 function toCollectionsUpdate(collections: ScanResultCollections): ScanCollectionsUpdate {
   return {
-    flatResults: collections.flatResults,
     resultChunks: getResultChunks(collections),
+    resultCount: getResultCount(collections),
     resultsVersion: collections.version,
     resultPositions: collections.positions,
     uiMetrics: collections.metrics,
@@ -114,49 +124,74 @@ function toCollectionsUpdate(collections: ScanResultCollections): ScanCollection
 // All writes inside callbacks use this instead of destructuring from useAppStore().
 const getStore = () => useAppStore.getState();
 
-function initialCollectionsFromStore(): ScanResultCollections {
-  const store = getStore();
-  if (store.flatResults.length === 0) {
+function collectionsFromStore(store: AppStore): ScanResultCollections {
+  if (store.resultCount === 0) {
     return emptyResultCollections();
   }
-  return buildResultCollections(store.flatResults, store.resultsVersion);
+  return collectionsFromStoreChunks(
+    store.resultChunks,
+    store.resultPositions,
+    store.uiMetrics,
+    store.statusCounts,
+    store.resultsVersion,
+  );
 }
 
 export function useScan() {
   // Batch incoming results & progress updates with requestAnimationFrame
   const pendingResults = useRef<ChannelResult[]>([]);
   const pendingProgress = useRef<ScanProgress | null>(null);
-  // Preserve the store's current collections across hook remounts, including Vite HMR.
-  const collectionsRef = useRef<ScanResultCollections>(initialCollectionsFromStore());
-  const lastCommittedFlatRef = useRef<ChannelResult[]>(collectionsRef.current.flatResults);
-  const archiveUpdatesRef = useRef(new Map<number, XtreamArchiveChannelUpdate>());
+  // Lazily initialize collections from the store once (avoids rebuilding on every App render).
+  const collectionsRef = useRef<ScanResultCollections | null>(null);
+  const lastCommittedChunksRef = useRef<ResultChunks | null>(null);
+  const archiveUpdatesRef = useRef<Map<number, XtreamArchiveChannelUpdate> | null>(null);
   const rafId = useRef<number | null>(null);
   const eventCount = useRef(0);
   const activeRunId = useRef<string | null>(null);
   const pendingScanError = useRef<ScanEvent<ScanErrorPayload> | null>(null);
   const runClock = useRef<RunClockState | null>(null);
   const duplicateComputeVersion = useRef(0);
-  /** Fixed-size ring buffer of active-elapsed-ms completion timestamps. */
-  const completionRing = useRef<CompletionRingBuffer>(createCompletionRingBuffer());
+  /** Fixed-size ring buffer of active-elapsed-ms completion timestamps (lazily allocated). */
+  const completionRingRef = useRef<CompletionRingBuffer | null>(null);
   /** Wall-clock time of last telemetry state update (for throttle). */
   const lastTelemetryUpdateMs = useRef(0);
   /** Set immediately on cancel click; suppresses incoming results during drain. */
   const cancelling = useRef(false);
 
+  const getCollections = useCallback((): ScanResultCollections => {
+    if (collectionsRef.current === null) {
+      const store = getStore();
+      const initial = collectionsFromStore(store);
+      collectionsRef.current = initial;
+      lastCommittedChunksRef.current = store.resultChunks;
+    }
+    return collectionsRef.current;
+  }, []);
+
+  const getArchiveUpdates = useCallback((): Map<number, XtreamArchiveChannelUpdate> => {
+    if (archiveUpdatesRef.current === null) {
+      archiveUpdatesRef.current = new Map();
+    }
+    return archiveUpdatesRef.current;
+  }, []);
+
+  const getCompletionRing = useCallback((): CompletionRingBuffer => {
+    if (completionRingRef.current === null) {
+      completionRingRef.current = createCompletionRingBuffer();
+    }
+    return completionRingRef.current;
+  }, []);
+
   // Rows can also change outside a scan (streams linked from Find streams);
   // follow the store so the next scan starts from them.
-  useEffect(
-    () =>
-      useAppStore.subscribe((state) => {
-        if (state.flatResults === lastCommittedFlatRef.current) return;
-        lastCommittedFlatRef.current = state.flatResults;
-        collectionsRef.current =
-          state.flatResults.length === 0
-            ? emptyResultCollections()
-            : buildResultCollections(state.flatResults, state.resultsVersion);
-      }),
-    [],
-  );
+  useEffect(() => {
+    getCollections();
+    return useAppStore.subscribe((state) => {
+      if (state.resultChunks === lastCommittedChunksRef.current) return;
+      lastCommittedChunksRef.current = state.resultChunks;
+      collectionsRef.current = collectionsFromStore(state);
+    });
+  }, [getCollections]);
 
   // Reset backend scan state on mount (handles app restart with stale flag)
   useEffect(() => {
@@ -164,14 +199,37 @@ export function useScan() {
   }, []);
 
   const commitFrame = useCallback(
-    (next: ScanResultCollections | null, runtime: ScanRuntimeUpdate | null) => {
+    (
+      next: ScanResultCollections | null,
+      runtime: ScanRuntimeUpdate | null,
+      buildExtraPatch?: (state: AppStore) => Partial<AppStore>,
+    ) => {
       let collectionsUpdate: ScanCollectionsUpdate | null = null;
       if (next !== null) {
         collectionsRef.current = next;
-        const flat = next.flatResults;
-        lastCommittedFlatRef.current = flat;
+        const chunks = getResultChunks(next);
+        lastCommittedChunksRef.current = chunks;
         collectionsUpdate = toCollectionsUpdate(next);
       }
+
+      if (buildExtraPatch) {
+        useAppStore.setState((state) => ({
+          ...(runtime ?? {}),
+          ...(collectionsUpdate
+            ? {
+                resultChunks: collectionsUpdate.resultChunks,
+                resultCount: collectionsUpdate.resultCount,
+                resultsVersion: collectionsUpdate.resultsVersion ?? state.resultsVersion + 1,
+                resultPositions: collectionsUpdate.resultPositions,
+                uiMetrics: collectionsUpdate.uiMetrics,
+                statusCounts: collectionsUpdate.statusCounts ?? state.statusCounts,
+              }
+            : {}),
+          ...buildExtraPatch(state),
+        }));
+        return;
+      }
+
       getStore().applyScanFlush(collectionsUpdate, runtime);
     },
     [],
@@ -185,12 +243,13 @@ export function useScan() {
   );
 
   const applyArchiveOverlays = useCallback((results: ChannelResult[]) => {
-    if (archiveUpdatesRef.current.size === 0 || results.length === 0) {
+    const archiveUpdates = archiveUpdatesRef.current;
+    if (!archiveUpdates || archiveUpdates.size === 0 || results.length === 0) {
       return results;
     }
     const updates: XtreamArchiveChannelUpdate[] = [];
     for (let i = 0; i < results.length; i += 1) {
-      const update = archiveUpdatesRef.current.get(results[i].index);
+      const update = archiveUpdates.get(results[i].index);
       if (update) {
         updates.push(update);
       }
@@ -213,8 +272,8 @@ export function useScan() {
       }
 
       // Sliding-window throughput: use last N completion timestamps
-      const buffer = completionRing.current;
-      if (buffer.count < MIN_SAMPLES_FOR_TELEMETRY) {
+      const buffer = completionRingRef.current;
+      if (!buffer || buffer.count < MIN_SAMPLES_FOR_TELEMETRY) {
         return {
           progress: nextProgress,
           telemetry: EMPTY_TELEMETRY,
@@ -271,8 +330,9 @@ export function useScan() {
     if (hasResults) {
       const batch = pendingResults.current;
       pendingResults.current = [];
-      const applied = applyResultUpdates(collectionsRef.current, batch);
-      if (applied !== collectionsRef.current) {
+      const current = getCollections();
+      const applied = applyResultUpdates(current, batch);
+      if (applied !== current) {
         nextCollections = applied;
       }
       logger.debug(
@@ -284,7 +344,7 @@ export function useScan() {
     if (nextCollections !== null || runtimeUpdate !== null) {
       commitFrame(nextCollections, runtimeUpdate);
     }
-  }, [commitFrame, computeProgressRuntimeUpdate]);
+  }, [commitFrame, computeProgressRuntimeUpdate, getCollections]);
 
   const scheduleFlush = useCallback(() => {
     if (rafId.current === null) {
@@ -326,15 +386,18 @@ export function useScan() {
     [queueResults],
   );
 
-  const recordCompletions = useCallback((count: number) => {
-    if (count <= 0) return;
-    const clock = runClock.current;
-    if (!clock) return;
-    const now = performance.now();
-    const pauseMs = clock.pausedAtMs != null ? now - clock.pausedAtMs : 0;
-    const activeMs = now - clock.startedAtMs - clock.accumulatedPausedMs - pauseMs;
-    pushCompletionTimestamps(completionRing.current, activeMs, count);
-  }, []);
+  const recordCompletions = useCallback(
+    (count: number) => {
+      if (count <= 0) return;
+      const clock = runClock.current;
+      if (!clock) return;
+      const now = performance.now();
+      const pauseMs = clock.pausedAtMs != null ? now - clock.pausedAtMs : 0;
+      const activeMs = now - clock.startedAtMs - clock.accumulatedPausedMs - pauseMs;
+      pushCompletionTimestamps(getCompletionRing(), activeMs, count);
+    },
+    [getCompletionRing],
+  );
 
   const handleProgressUpdate = useCallback(
     (nextProgress: ScanProgress) => {
@@ -533,11 +596,10 @@ export function useScan() {
       const selectedSet = selectedIndices.length > 0 ? new Set(selectedIndices) : null;
       const initialTotal = selectedIndices.length > 0 ? selectedIndices.length : totalChannels;
 
-      // Reset existing results back to pending status for channels being scanned
-      // in a single pass.
-      const current = collectionsRef.current;
-      const rebuilt = buildResultCollectionsFrom(
-        current.flatResults,
+      // Reset existing results back to pending status in a single chunked pass.
+      const current = getCollections();
+      const rebuilt = buildResultCollectionsFromChunks(
+        getResultChunks(current),
         (existing) =>
           selectedSet && !selectedSet.has(existing.index)
             ? existing
@@ -555,7 +617,9 @@ export function useScan() {
       pendingScanError.current = null;
       runClock.current = null;
       cancelling.current = false;
-      resetCompletionRingBuffer(completionRing.current);
+      if (completionRingRef.current) {
+        resetCompletionRingBuffer(completionRingRef.current);
+      }
       lastTelemetryUpdateMs.current = 0;
 
       commitFrame(rebuilt, {
@@ -605,7 +669,7 @@ export function useScan() {
         runClock.current = null;
       }
     },
-    [applyScanError, commitFrame],
+    [applyScanError, commitFrame, getCollections],
   );
 
   const cancel = useCallback(async () => {
@@ -653,21 +717,22 @@ export function useScan() {
       channels: Channel[],
       preserveExistingResults = false,
       shouldApply: () => boolean = () => true,
+      options?: SyncFromPlaylistOptions,
     ) => {
       const syncStartedAt = performance.now();
       const duplicateVersion = duplicateComputeVersion.current + 1;
       duplicateComputeVersion.current = duplicateVersion;
 
-      // Cancel any running scan and reset backend state
+      // Cancel any running scan and reset backend state before touching store.
       await resetScan().catch(() => {});
       if (!shouldApply()) {
         return false;
       }
-      archiveUpdatesRef.current.clear();
+      archiveUpdatesRef.current?.clear();
 
-      const prevCollections = collectionsRef.current;
+      const prevCollections = getCollections();
       const rebuildStartedAt = performance.now();
-      const rebuilt = buildResultCollectionsFrom(
+      let rebuilt = buildResultCollectionsFrom(
         channels,
         (channel) => {
           if (preserveExistingResults) {
@@ -680,6 +745,12 @@ export function useScan() {
         },
         (prevCollections.version ?? 0) + 1,
       );
+      if (options?.extraRows) {
+        const extra = options.extraRows(rebuilt);
+        if (extra.length > 0) {
+          rebuilt = applyResultUpdates(rebuilt, extra);
+        }
+      }
       const rebuildMs = performance.now() - rebuildStartedAt;
 
       logger.debug(
@@ -695,20 +766,26 @@ export function useScan() {
       activeRunId.current = null;
       pendingScanError.current = null;
       runClock.current = null;
-      resetCompletionRingBuffer(completionRing.current);
+      if (completionRingRef.current) {
+        resetCompletionRingBuffer(completionRingRef.current);
+      }
       lastTelemetryUpdateMs.current = 0;
 
-      commitFrame(rebuilt, {
-        duplicateIndices: new Set(),
-        progress: null,
-        summary: null,
-        scanError: null,
-        scanState: "idle",
-        telemetry: EMPTY_TELEMETRY,
-        screenshotsPaused: false,
-        networkPaused: false,
-        busyAccounts: [],
-      });
+      commitFrame(
+        rebuilt,
+        {
+          duplicateIndices: new Set(),
+          progress: null,
+          summary: null,
+          scanError: null,
+          scanState: "idle",
+          telemetry: EMPTY_TELEMETRY,
+          screenshotsPaused: false,
+          networkPaused: false,
+          busyAccounts: [],
+        },
+        options?.buildCommitPatch,
+      );
 
       const duplicateStartedAt = performance.now();
       void findDuplicateChannelIndicesChunked(channels, {
@@ -730,12 +807,12 @@ export function useScan() {
       );
       return true;
     },
-    [commitFrame],
+    [commitFrame, getCollections],
   );
 
   const initFromPlaylist = useCallback(
-    async (channels: Channel[], shouldApply?: () => boolean) => {
-      return syncFromPlaylist(channels, false, shouldApply);
+    async (channels: Channel[], shouldApply?: () => boolean, options?: SyncFromPlaylistOptions) => {
+      return syncFromPlaylist(channels, false, shouldApply, options);
     },
     [syncFromPlaylist],
   );
@@ -743,26 +820,28 @@ export function useScan() {
   const updateResult = useCallback(
     (result: ChannelResult) => {
       const [updatedResult] = applyArchiveOverlays([result]);
-      const next = applyResultUpdates(collectionsRef.current, [updatedResult]);
-      if (next !== collectionsRef.current) {
+      const current = getCollections();
+      const next = applyResultUpdates(current, [updatedResult]);
+      if (next !== current) {
         commitCollections(next);
       }
     },
-    [applyArchiveOverlays, commitCollections],
+    [applyArchiveOverlays, commitCollections, getCollections],
   );
 
   const applyArchiveUpdates = useCallback(
     (updates: XtreamArchiveChannelUpdate[]) => {
       if (updates.length === 0) return;
 
+      const archiveUpdates = getArchiveUpdates();
       for (let i = 0; i < updates.length; i += 1) {
-        archiveUpdatesRef.current.set(updates[i].index, updates[i]);
+        archiveUpdates.set(updates[i].index, updates[i]);
       }
       if (pendingResults.current.length > 0) {
         pendingResults.current = applyXtreamArchiveUpdates(pendingResults.current, updates);
       }
 
-      const current = collectionsRef.current;
+      const current = getCollections();
       const changedBatch: ChannelResult[] = [];
       for (let i = 0; i < updates.length; i += 1) {
         const update = updates[i];
@@ -789,7 +868,7 @@ export function useScan() {
         }
       }
     },
-    [commitCollections],
+    [commitCollections, getArchiveUpdates, getCollections],
   );
 
   return {

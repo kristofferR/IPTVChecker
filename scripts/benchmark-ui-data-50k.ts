@@ -13,8 +13,8 @@ import { LogLevel } from "@tauri-apps/plugin-log";
 import {
   applyResultUpdates,
   buildResultCollections,
-  emptyResultCollections,
-  type ScanResultCollections,
+  getResultChunks,
+  getResultCount,
 } from "../src/hooks/useScan.helpers";
 import { applyXtreamArchiveUpdates, buildArchiveUrl } from "../src/lib/archive";
 import type { ArchiveProbeEntry } from "../src/lib/archiveProbe";
@@ -192,19 +192,6 @@ function buildDispatcharrResults(streamCount: number, streamsPerChannel = 2): Ch
   return rows;
 }
 
-function buildPrepopulatedCollections(results: ChannelResult[]): ScanResultCollections {
-  const positions = new Map<number, number>();
-  for (let i = 0; i < results.length; i += 1) {
-    positions.set(results[i].index, i);
-  }
-  return {
-    ...emptyResultCollections(),
-    flatResults: results.slice(),
-    positions,
-    metrics: { presentCount: results.length, lowFpsCount: 0, mislabeledCount: 0 },
-  };
-}
-
 function main(): void {
   const asJson = process.argv.includes("--json");
   const metrics: BenchMetric[] = [];
@@ -231,16 +218,16 @@ function main(): void {
     channels: channels50k,
   };
 
-  // 1. Scan result batching (pre-populated 50k)
+  // 1. Scan result batching (pre-populated 50k: helper + real Zustand store publish)
   metrics.push(
     measure(
       "scan.batching.prepopulated50k.batch16_full",
       () => {
-        let collections = buildPrepopulatedCollections(pending50k);
+        let collections = buildResultCollections(pending50k);
         for (let offset = 0; offset < results50k.length; offset += 16) {
           collections = applyResultUpdates(collections, results50k.slice(offset, offset + 16));
         }
-        if (collections.flatResults.length !== 50_000) throw new Error("size mismatch");
+        if (getResultCount(collections) !== 50_000) throw new Error("size mismatch");
       },
       { warmup: 1, iterations: 5 },
     ),
@@ -249,11 +236,67 @@ function main(): void {
     measure(
       "scan.batching.prepopulated50k.batch1_2k",
       () => {
-        let collections = buildPrepopulatedCollections(pending50k);
+        let collections = buildResultCollections(pending50k);
         for (let i = 0; i < 2_000; i += 1) {
           collections = applyResultUpdates(collections, [results50k[i]]);
         }
-        if (collections.flatResults.length !== 50_000) throw new Error("size mismatch");
+        if (getResultCount(collections) !== 50_000) throw new Error("size mismatch");
+      },
+      { warmup: 1, iterations: 5 },
+    ),
+  );
+  metrics.push(
+    measure(
+      "scan.storePublish.prepopulated50k.batch16",
+      () => {
+        let collections = buildResultCollections(pending50k);
+        const flush = () => {
+          useAppStore.getState().applyScanFlush(
+            {
+              resultChunks: getResultChunks(collections),
+              resultCount: getResultCount(collections),
+              resultsVersion: collections.version,
+              resultPositions: collections.positions,
+              uiMetrics: collections.metrics,
+              statusCounts: collections.statusCounts,
+            },
+            null,
+          );
+        };
+        flush();
+        for (let offset = 0; offset < results50k.length; offset += 16) {
+          collections = applyResultUpdates(collections, results50k.slice(offset, offset + 16));
+          flush();
+        }
+        if (useAppStore.getState().resultCount !== 50_000) throw new Error("size mismatch");
+      },
+      { warmup: 1, iterations: 5 },
+    ),
+  );
+  metrics.push(
+    measure(
+      "scan.storePublish.prepopulated50k.batch1_2k",
+      () => {
+        let collections = buildResultCollections(pending50k);
+        const flush = () => {
+          useAppStore.getState().applyScanFlush(
+            {
+              resultChunks: getResultChunks(collections),
+              resultCount: getResultCount(collections),
+              resultsVersion: collections.version,
+              resultPositions: collections.positions,
+              uiMetrics: collections.metrics,
+              statusCounts: collections.statusCounts,
+            },
+            null,
+          );
+        };
+        flush();
+        for (let i = 0; i < 2_000; i += 1) {
+          collections = applyResultUpdates(collections, [results50k[i]]);
+          flush();
+        }
+        if (useAppStore.getState().resultCount !== 50_000) throw new Error("size mismatch");
       },
       { warmup: 1, iterations: 5 },
     ),
@@ -408,6 +451,48 @@ function main(): void {
       { warmup: 1, iterations: 5 },
     ),
   );
+  const dispatcharr20kCollections = buildResultCollections(dispatcharr20k);
+  const dispatcharr51kCollections = buildResultCollections(dispatcharr51k);
+  metrics.push(
+    measure(
+      "dispatcharr.getView.chunks_20k_10flushes",
+      () => {
+        let current = dispatcharr20kCollections;
+        getDispatcharrView(getResultChunks(current), {});
+        for (let f = 0; f < 10; f += 1) {
+          const batch: ChannelResult[] = [];
+          for (let j = 0; j < 16; j += 1) {
+            const idx = f * 16 + j;
+            batch.push({ ...dispatcharr20k[idx], status: "alive", latency_ms: 100 + j });
+          }
+          current = applyResultUpdates(current, batch);
+          const view = getDispatcharrView(getResultChunks(current), {});
+          if (view?.channels.length !== 10_000) throw new Error("view mismatch");
+        }
+      },
+      { warmup: 1, iterations: 5 },
+    ),
+  );
+  metrics.push(
+    measure(
+      "dispatcharr.getView.chunks_51k_5flushes",
+      () => {
+        let current = dispatcharr51kCollections;
+        getDispatcharrView(getResultChunks(current), {});
+        for (let f = 0; f < 5; f += 1) {
+          const batch: ChannelResult[] = [];
+          for (let j = 0; j < 16; j += 1) {
+            const idx = f * 16 + j;
+            batch.push({ ...dispatcharr51k[idx], status: "alive", latency_ms: 100 + j });
+          }
+          current = applyResultUpdates(current, batch);
+          const view = getDispatcharrView(getResultChunks(current), {});
+          if (view?.channels.length !== 25_500) throw new Error("view mismatch");
+        }
+      },
+      { warmup: 1, iterations: 5 },
+    ),
+  );
   const proxyPreview50k: PlaylistPreview = {
     ...preview50k,
     channels: channels50k.map((c, i) => ({
@@ -462,23 +547,33 @@ function main(): void {
   );
   useAppStore.setState({
     playlist: preview50k,
-    flatResults: results50k,
+    resultChunks: getResultChunks(builtCollections50k),
+    resultCount: getResultCount(builtCollections50k),
+    resultPositions: builtCollections50k.positions,
     dispatcharrAddedRows: [],
   });
   getEpgLoadRequest(); // warm initial playlist request
   metrics.push(
     measure("epg.getLoadRequest.50k_10flushes", () => {
-      let current = results50k;
+      let current = builtCollections50k;
       for (let f = 0; f < 10; f += 1) {
-        current = current.slice();
-        current[f] = { ...current[f], status: "alive" };
-        useAppStore.setState({ flatResults: current });
+        current = applyResultUpdates(current, [{ ...results50k[f], status: "alive" }]);
+        useAppStore.setState({
+          resultChunks: getResultChunks(current),
+          resultCount: getResultCount(current),
+        });
         const req = getEpgLoadRequest();
         if (req.tvgIds.length === 0) throw new Error("missing tvgIds");
       }
     }),
   );
-  useAppStore.setState({ playlist: null, flatResults: [], dispatcharrAddedRows: [] });
+  useAppStore.setState({
+    playlist: null,
+    resultChunks: [],
+    resultCount: 0,
+    resultPositions: new Map(),
+    dispatcharrAddedRows: [],
+  });
   metrics.push(
     measure("catchupScore.50k", () => {
       const score = computeCatchupScore(results50k, {});

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { chunksFromFlat } from "../src/hooks/useScan.helpers";
 import { getEpgLoadRequest } from "../src/lib/epgLoader";
 import { getExtinfAttribute } from "../src/lib/extinf";
 import {
@@ -134,7 +135,7 @@ describe("format helpers", () => {
     ).toBe("AfterComma");
   });
 
-  it("caches epgLoadRequest on playlist and dispatcharrAddedRows across flatResults flushes", () => {
+  it("caches epgLoadRequest on playlist and dispatcharrAddedRows across resultChunks flushes", () => {
     const preview: PlaylistPreview = {
       file_path: "/tmp/epg-test.m3u8",
       file_name: "epg-test.m3u8",
@@ -167,33 +168,59 @@ describe("format helpers", () => {
           catchup_source: null,
           url: "https://example.com/0.ts",
           content_type: "live",
-          extinf_line: "#EXTINF:-1,Channel",
+          extinf_line:
+            '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="100" x-dispatcharr-stream-order="0" x-dispatcharr-stream-count="1",Channel',
           metadata_lines: [],
         },
       ],
     };
 
+    const row0 = makeResult({ index: 0, tvg_id: "ch-1" });
     useAppStore.setState({
       playlist: preview,
-      flatResults: [makeResult({ tvg_id: "ch-1" })],
+      resultChunks: chunksFromFlat([row0]),
+      resultCount: 1,
+      resultPositions: new Map([[0, 0]]),
       dispatcharrAddedRows: [],
     });
     const req1 = getEpgLoadRequest();
     expect(req1.tvgIds).toEqual(["ch-1"]);
 
-    // Replacing flatResults (as on every scan flush) reuses the cached request object.
-    useAppStore.setState({ flatResults: [makeResult({ tvg_id: "ch-1", latency_ms: 42 })] });
+    // Replacing resultChunks (as on every scan flush) reuses the cached request object.
+    useAppStore.setState({
+      resultChunks: chunksFromFlat([makeResult({ index: 0, tvg_id: "ch-1", latency_ms: 42 })]),
+      resultCount: 1,
+    });
     const req2 = getEpgLoadRequest();
     expect(req2).toBe(req1);
 
-    // Adding a Dispatcharr row invalidates and includes its tvg_id.
+    // Linked Dispatcharr rows for visible channels are included, while hidden
+    // rows filtered out by a reapplied source filter are excluded.
+    const visibleAdded = makeResult({
+      index: 1,
+      tvg_id: "ch-visible-added",
+      extinf_line:
+        '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="101" x-dispatcharr-stream-order="1" x-dispatcharr-stream-count="2",Channel',
+    });
+    const hiddenAdded = makeResult({
+      index: 2,
+      tvg_id: "ch-hidden-added",
+      extinf_line:
+        '#EXTINF:-1 x-dispatcharr-channel-id="99" x-dispatcharr-stream-id="990" x-dispatcharr-stream-order="0" x-dispatcharr-stream-count="1",Hidden Channel',
+    });
     useAppStore.setState({
-      dispatcharrAddedRows: [makeResult({ index: 1, tvg_id: "ch-2" })],
+      dispatcharrAddedRows: [visibleAdded, hiddenAdded],
     });
     const req3 = getEpgLoadRequest();
     expect(req3).not.toBe(req1);
-    expect(req3.tvgIds).toEqual(["ch-1", "ch-2"]);
+    expect(req3.tvgIds).toEqual(["ch-1", "ch-visible-added"]);
 
-    useAppStore.setState({ playlist: null, flatResults: [], dispatcharrAddedRows: [] });
+    useAppStore.setState({
+      playlist: null,
+      resultChunks: [],
+      resultCount: 0,
+      resultPositions: new Map(),
+      dispatcharrAddedRows: [],
+    });
   });
 });

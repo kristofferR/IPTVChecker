@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { resultAtIndex } from "../hooks/useScan.helpers";
 import type { ArchivePlayOptions } from "../hooks/useStreamPlayer";
 import { formatCount, getLocale, localeDirection, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
@@ -237,7 +238,7 @@ const GuideRow = memo(function GuideRow({
             const state = useAppStore.getState();
             // A Dispatcharr channel row stands for all of its streams, and
             // selects its primary even when the row shows its catch-up stream.
-            const view = getDispatcharrView(state.flatResults, state.dispatcharrOrders);
+            const view = getDispatcharrView(state.resultChunks, state.dispatcharrOrders);
             const primary = channelPrimary(view, result);
             state.setSelectedChannel(primary);
             state.setSelectedChannelIndices(expandDispatcharrSelection(view, [primary.index]), 1);
@@ -324,14 +325,15 @@ export function GuideView({
    */
   headerPortalRef?: RefObject<HTMLDivElement | null>;
 }) {
-  const flatResults = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
+  const resultPositions = useAppStore((s) => s.resultPositions);
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   // A Dispatcharr channel's guide row is its catch-up stream; live plays the
   // primary, as in the table.
   const onPlayLive = useCallback(
     (result: ChannelResult) =>
-      playResultLive(channelPrimary(getDispatcharrView(flatResults, dispatcharrOrders), result)),
-    [playResultLive, flatResults, dispatcharrOrders],
+      playResultLive(channelPrimary(getDispatcharrView(resultChunks, dispatcharrOrders), result)),
+    [playResultLive, resultChunks, dispatcharrOrders],
   );
   const playlist = useAppStore((s) => s.playlist);
   const search = useAppStore((s) => s.search);
@@ -367,7 +369,7 @@ export function GuideView({
   // A Dispatcharr channel appears once, through the stream Dispatcharr plays
   // its catch-up from, else its primary.
   const channels = useMemo(() => {
-    const dispatcharrView = getDispatcharrView(flatResults, dispatcharrOrders);
+    const dispatcharrView = getDispatcharrView(resultChunks, dispatcharrOrders);
     const matching = dispatcharrView
       ? filterDispatcharrPrimaries(
           dispatcharrView,
@@ -379,7 +381,7 @@ export function GuideView({
           archiveProbes,
         )
       : filterResultsShared(
-          flatResults,
+          resultChunks,
           search,
           groupFilter,
           statusFilter,
@@ -395,7 +397,7 @@ export function GuideView({
       });
   }, [
     dispatcharrOrders,
-    flatResults,
+    resultChunks,
     search,
     groupFilter,
     statusFilter,
@@ -435,13 +437,15 @@ export function GuideView({
   // change.
   const currentResult = useCallback(
     (selected: ChannelResult) => {
-      const channel = getDispatcharrView(flatResults, dispatcharrOrders)?.byStreamIndex.get(
+      const channel = getDispatcharrView(resultChunks, dispatcharrOrders)?.byStreamIndex.get(
         selected.index,
       );
       if (channel) return channelArchiveStream(channel) ?? channel.primary;
-      return flatResults.find((result) => result.index === selected.index) ?? selected;
+      return (
+        resultAtIndex({ resultChunks, positions: resultPositions }, selected.index) ?? selected
+      );
     },
-    [flatResults, dispatcharrOrders],
+    [resultChunks, resultPositions, dispatcharrOrders],
   );
   const selection = useMemo(
     () =>

@@ -1,3 +1,12 @@
+import {
+  countResultList,
+  isResultChunks,
+  RESULT_CHUNK_MASK,
+  RESULT_CHUNK_SHIFT,
+  RESULT_CHUNK_SIZE,
+  type ResultChunks,
+  type ResultList,
+} from "../hooks/useScan.helpers";
 import { type MessageKey, t } from "../i18n";
 import { hasArchive } from "./archive";
 import {
@@ -175,19 +184,26 @@ export function addedStreamRow(
 /** Loaded streams of a channel that are no longer linked to it (unlinked
  *  this session), with their results. */
 export function unlinkedStreams(
-  results: ChannelResult[],
+  results: ResultList,
   channel: DispatcharrChannelView,
 ): DispatcharrStreamEntry[] {
   const seen = new Set(channel.order);
   const entries: DispatcharrStreamEntry[] = [];
-  for (let i = 0; i < results.length; i += 1) {
-    const result = results[i];
+  const visit = (result: ChannelResult) => {
     const ref = cachedDispatcharrIdsForResult(result);
     if (!ref || ref.empty || ref.channelId !== channel.channelId || seen.has(ref.streamId)) {
-      continue;
+      return;
     }
     seen.add(ref.streamId);
     entries.push({ ref, result, providerDown: false });
+  };
+  if (isResultChunks(results)) {
+    for (let c = 0; c < results.length; c += 1) {
+      const chunk = results[c];
+      for (let i = 0; i < chunk.length; i += 1) visit(chunk[i]);
+    }
+  } else {
+    for (let i = 0; i < results.length; i += 1) visit(results[i]);
   }
   return entries;
 }
@@ -723,7 +739,10 @@ function summarizeChannelStreams(
 }
 
 interface IncrementalViewCache {
-  results: ChannelResult[];
+  results: ResultList;
+  isChunked: boolean;
+  uniform256Chunks: boolean;
+  totalCount: number;
   orders: DispatcharrOrders;
   view: DispatcharrView | null;
   channelIdToSlot: Map<number, number>;
@@ -733,7 +752,8 @@ interface IncrementalViewCache {
   slotStreamPositions: number[][];
   slotPlaceholderPos: Int32Array;
   posIsAccountRep: Uint8Array;
-  posAccountId: Int32Array;
+  /** Full JS safe integer account IDs (Float64Array avoids signed 32-bit overflow). */
+  posAccountId: Float64Array;
   /** 0 = untested, 1 = scanned non-dead, 2 = scanned dead. */
   posAccountState: Uint8Array;
   posFailureCause: Array<string | null>;
@@ -741,15 +761,50 @@ interface IncrementalViewCache {
   downIds: Set<number>;
 }
 
+function readResultAtPos(
+  results: ResultList,
+  isChunked: boolean,
+  uniform256Chunks: boolean,
+  pos: number,
+): ChannelResult {
+  if (!isChunked) {
+    return (results as readonly ChannelResult[])[pos];
+  }
+  const chunks = results as ResultChunks;
+  if (uniform256Chunks) {
+    return chunks[pos >> RESULT_CHUNK_SHIFT][pos & RESULT_CHUNK_MASK];
+  }
+  return chunks[0][pos];
+}
+
 function buildViewWithCache(
-  results: ChannelResult[],
+  results: ResultList,
   orders: DispatcharrOrders,
 ): IncrementalViewCache | null {
-  const n = results.length;
-  const firstRef = n > 0 ? cachedDispatcharrIdsForResult(results[0]) : null;
-  if (!firstRef) return null;
+  const chunked = isResultChunks(results);
+  let n = 0;
+  let uniform256Chunks = false;
+  let firstResult: ChannelResult | null = null;
 
-  const playlist = results[0].playlist;
+  if (chunked) {
+    uniform256Chunks = true;
+    for (let c = 0; c < results.length; c += 1) {
+      const chunkLen = results[c].length;
+      if (firstResult === null && chunkLen > 0) firstResult = results[c][0];
+      if (c < results.length - 1 && chunkLen !== RESULT_CHUNK_SIZE) {
+        uniform256Chunks = false;
+      }
+      n += chunkLen;
+    }
+  } else {
+    n = results.length;
+    firstResult = n > 0 ? results[0] : null;
+  }
+
+  const firstRef = firstResult ? cachedDispatcharrIdsForResult(firstResult) : null;
+  if (!firstRef || !firstResult) return null;
+
+  const playlist = firstResult.playlist;
   const server = firstRef.server;
 
   interface TempChannel {
@@ -760,13 +815,12 @@ function buildViewWithCache(
   }
 
   const byChannel = new Map<number, TempChannel>();
-  for (let pos = 0; pos < n; pos += 1) {
-    const result = results[pos];
+  const addResult = (pos: number, result: ChannelResult): boolean => {
     const ref = pos === 0 ? firstRef : cachedDispatcharrIdsForResult(result);
     // Channel-first mode needs one pure Dispatcharr source: a mixed playlist
     // (a folder, or an export merged with other rows) stays a plain table,
     // and channel ids are only unique within one server.
-    if (!ref || result.playlist !== playlist || ref.server !== server) return null;
+    if (!ref || result.playlist !== playlist || ref.server !== server) return false;
 
     let channel = byChannel.get(ref.channelId);
     if (!channel) {
@@ -792,12 +846,28 @@ function buildViewWithCache(
         channel.entries.push({ pos, ref, result });
       }
     }
+    return true;
+  };
+
+  if (chunked) {
+    let pos = 0;
+    for (let c = 0; c < results.length; c += 1) {
+      const chunk = results[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        if (!addResult(pos, chunk[i])) return null;
+        pos += 1;
+      }
+    }
+  } else {
+    for (let pos = 0; pos < n; pos += 1) {
+      if (!addResult(pos, results[pos])) return null;
+    }
   }
   if (byChannel.size === 0) return null;
 
   // Build incremental account trackers in byChannel insertion order (matches findDownAccounts).
   const posIsAccountRep = new Uint8Array(n);
-  const posAccountId = new Int32Array(n).fill(-1);
+  const posAccountId = new Float64Array(n).fill(Number.NaN);
   const posAccountState = new Uint8Array(n);
   const posFailureCause = new Array<string | null>(n).fill(null);
   const accountTrackers = new Map<number, AccountHealthTracker>();
@@ -984,6 +1054,9 @@ function buildViewWithCache(
 
   return {
     results,
+    isChunked: chunked,
+    uniform256Chunks: chunked && (uniform256Chunks || results.length <= 1),
+    totalCount: n,
     orders,
     view,
     channelIdToSlot,
@@ -1012,42 +1085,70 @@ function sameOrdersObject(a: DispatcharrOrders, b: DispatcharrOrders): boolean {
 
 function tryUpdateViewIncrementally(
   cache: IncrementalViewCache,
-  results: ChannelResult[],
+  results: ResultList,
   orders: DispatcharrOrders,
 ): DispatcharrView | null {
   const prevView = cache.view;
-  if (
-    !prevView ||
-    !sameOrdersObject(cache.orders, orders) ||
-    cache.results.length !== results.length
-  ) {
+  const nextIsChunked = isResultChunks(results);
+  if (!prevView || !sameOrdersObject(cache.orders, orders) || cache.isChunked !== nextIsChunked) {
     return null;
   }
 
-  const prevResults = cache.results;
-  const n = results.length;
+  const n = cache.totalCount;
   const maxChangedForIncremental = Math.max(256, n >> 2);
   const changedPositions: number[] = [];
 
-  for (let i = 0; i < n; i += 1) {
-    if (results[i] !== prevResults[i]) {
-      changedPositions.push(i);
-      if (changedPositions.length > maxChangedForIncremental) {
-        return null;
+  if (nextIsChunked) {
+    if (!cache.uniform256Chunks) return null;
+    const prevChunks = cache.results as ResultChunks;
+    const nextChunks = results as ResultChunks;
+    if (prevChunks.length !== nextChunks.length) return null;
+    let offset = 0;
+    for (let c = 0; c < nextChunks.length; c += 1) {
+      const prevChunk = prevChunks[c];
+      const nextChunk = nextChunks[c];
+      if (prevChunk.length !== nextChunk.length) return null;
+      // Skip all 256 unchanged rows in O(1) via chunk reference equality.
+      if (prevChunk === nextChunk) {
+        offset += nextChunk.length;
+        continue;
+      }
+      for (let i = 0; i < nextChunk.length; i += 1) {
+        if (nextChunk[i] !== prevChunk[i]) {
+          changedPositions.push(offset + i);
+          if (changedPositions.length > maxChangedForIncremental) {
+            return null;
+          }
+        }
+      }
+      offset += nextChunk.length;
+    }
+    if (offset !== n) return null;
+  } else {
+    const prevFlat = cache.results as readonly ChannelResult[];
+    const nextFlat = results as readonly ChannelResult[];
+    if (prevFlat.length !== nextFlat.length) return null;
+    for (let i = 0; i < n; i += 1) {
+      if (nextFlat[i] !== prevFlat[i]) {
+        changedPositions.push(i);
+        if (changedPositions.length > maxChangedForIncremental) {
+          return null;
+        }
       }
     }
   }
 
   if (changedPositions.length === 0) {
     cache.results = results;
+    cache.orders = orders;
     return prevView;
   }
 
   // Verify no structural fields (extinf_line, playlist, group, name, index) changed.
   for (let i = 0; i < changedPositions.length; i += 1) {
     const pos = changedPositions[i];
-    const prev = prevResults[pos];
-    const next = results[pos];
+    const prev = readResultAtPos(cache.results, cache.isChunked, cache.uniform256Chunks, pos);
+    const next = readResultAtPos(results, nextIsChunked, cache.uniform256Chunks, pos);
     if (
       prev.extinf_line !== next.extinf_line ||
       prev.playlist !== next.playlist ||
@@ -1072,7 +1173,7 @@ function tryUpdateViewIncrementally(
 
     const oldState = posAccountState[pos];
     const oldCause = posFailureCause[pos];
-    const nextResult = results[pos];
+    const nextResult = readResultAtPos(results, nextIsChunked, cache.uniform256Chunks, pos);
     const nextStatus = nextResult.status;
     const newState = isUntestedStatus(nextStatus) ? 0 : isDeadStatus(nextStatus) ? 2 : 1;
     const newCause = newState === 2 ? failureCause(nextResult) : null;
@@ -1151,7 +1252,10 @@ function tryUpdateViewIncrementally(
     const prevChannel = prevView.channels[slot];
     if (prevChannel.empty) {
       const placeholderPos = slotPlaceholderPos[slot];
-      const nextPrimary = placeholderPos >= 0 ? results[placeholderPos] : prevChannel.primary;
+      const nextPrimary =
+        placeholderPos >= 0
+          ? readResultAtPos(results, nextIsChunked, cache.uniform256Chunks, placeholderPos)
+          : prevChannel.primary;
       const updated: DispatcharrChannelView = { ...prevChannel, primary: nextPrimary };
       nextChannels[slot] = updated;
       nextPrimaries[slot] = nextPrimary;
@@ -1164,7 +1268,7 @@ function tryUpdateViewIncrementally(
     for (let i = 0; i < streamPositions.length; i += 1) {
       const pos = streamPositions[i];
       const ref = prevStreams[i].ref;
-      const res = results[pos];
+      const res = readResultAtPos(results, nextIsChunked, cache.uniform256Chunks, pos);
       const providerDown =
         isDeadStatus(res.status) && ref.accountId !== null && downIds.has(ref.accountId);
       nextStreams[i] =
@@ -1201,13 +1305,13 @@ function tryUpdateViewIncrementally(
 }
 
 // Single-entry memo: the table, toolbar, and stats bar all read the same view,
-// and scans replace the results array on every flush.
+// and scans replace the resultChunks array on every flush.
 let viewCache: IncrementalViewCache | null = null;
-let nullViewKey: { results: ChannelResult[]; orders: DispatcharrOrders } | null = null;
+let nullViewKey: { results: ResultList; orders: DispatcharrOrders } | null = null;
 
 /** Channel-first view of a Dispatcharr source, or null for other sources. */
 export function getDispatcharrView(
-  results: ChannelResult[],
+  results: ResultList,
   orders: DispatcharrOrders,
 ): DispatcharrView | null {
   if (viewCache && viewCache.results === results && sameOrdersObject(viewCache.orders, orders)) {
@@ -1585,7 +1689,7 @@ export function withHiddenStreams(channel: DispatcharrChannelView, visible: numb
 /** Rows a full scan should cover once streams were unlinked this session:
  *  only streams still in their channels. Null when nothing was unlinked. */
 export function dispatcharrLinkedIndices(
-  results: ChannelResult[],
+  results: ResultList,
   orders: DispatcharrOrders,
 ): number[] | null {
   const view = getDispatcharrView(results, orders);
@@ -1594,7 +1698,7 @@ export function dispatcharrLinkedIndices(
   const linked = view.channels.flatMap((channel) =>
     channel.streams.filter((entry) => !entry.ref.added).map((entry) => entry.result.index),
   );
-  return linked.length < results.length ? linked.sort((a, b) => a - b) : null;
+  return linked.length < countResultList(results) ? linked.sort((a, b) => a - b) : null;
 }
 
 /** An EXTINF attribute value with quotes and backslashes escaped. */

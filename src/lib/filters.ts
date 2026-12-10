@@ -1,4 +1,11 @@
-import type { ScanStatusCounts } from "../hooks/useScan.helpers";
+import {
+  chunkedResultAt,
+  countResultList,
+  flattenResultChunks,
+  isResultChunks,
+  type ResultList,
+  type ScanStatusCounts,
+} from "../hooks/useScan.helpers";
 import { archiveSortValue, hasArchive } from "./archive";
 import type { ArchiveProbeEntry } from "./archiveProbe";
 import { type ArchiveVerdict, archiveVerdict } from "./archiveVerification";
@@ -714,7 +721,7 @@ export function sortResultsWithStaticCache(
 }
 
 export function filterResults(
-  results: ChannelResult[],
+  results: ResultList,
   search: string,
   groupFilter: string,
   statusFilter: string,
@@ -729,10 +736,43 @@ export function filterResults(
   const hasStatusFilter = statusFilter !== "" && statusFilter !== "all";
 
   if (!hasSearch && !hasGroupFilter && !hasStatusFilter) {
-    return results;
+    return isResultChunks(results) ? flattenResultChunks(results) : (results as ChannelResult[]);
   }
 
   const out: ChannelResult[] = [];
+  if (isResultChunks(results)) {
+    for (let c = 0; c < results.length; c += 1) {
+      const chunk = results[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const r = chunk[i];
+        // Evaluate O(1) exact group & status filters before building search haystacks.
+        if (hasGroupFilter && r.group !== groupFilter) {
+          continue;
+        }
+        if (
+          hasStatusFilter &&
+          !matchesStatusFilter(
+            r,
+            statusFilter,
+            duplicateIndices,
+            separatePlaceholder,
+            archiveProbes,
+          )
+        ) {
+          continue;
+        }
+        if (hasSearch) {
+          const haystack = getSearchHaystack(r, searchTextCache);
+          if (!haystack.includes(normalizedSearch)) {
+            continue;
+          }
+        }
+        out.push(r);
+      }
+    }
+    return out;
+  }
+
   for (let i = 0; i < results.length; i += 1) {
     const r = results[i];
     // Evaluate O(1) exact group & status filters before building search haystacks.
@@ -758,13 +798,13 @@ export function filterResults(
 
 // Single-entry memo shared by every component that filters the live result
 // set (ChannelTable, Toolbar). During a scan each rAF flush replaces
-// flatResults, and without this each consumer re-ran its own full filter
+// resultChunks, and without this each consumer re-ran its own full filter
 // pass over the same inputs. The search-text cache is shared for the same
 // reason. Sort remains per-consumer (only the table sorts).
 export const sharedSearchTextCache: SearchTextCache = new WeakMap();
 
 type SharedFilterKey = {
-  results: ChannelResult[];
+  results: ResultList;
   search: string;
   groupFilter: string;
   statusFilter: string;
@@ -777,7 +817,7 @@ let sharedFilterKey: SharedFilterKey | null = null;
 let sharedFilterValue: ChannelResult[] = [];
 
 export function filterResultsShared(
-  results: ChannelResult[],
+  results: ResultList,
   search: string,
   groupFilter: string,
   statusFilter: string,
@@ -832,7 +872,7 @@ export function filterResultsShared(
  */
 export function countStatusOptionsFromStatusCounts(
   statusCounts: ScanStatusCounts,
-  results: readonly ChannelResult[],
+  results: ResultList,
   options: {
     positions?: ReadonlyMap<number, number>;
     duplicateIndices?: Set<number>;
@@ -841,6 +881,7 @@ export function countStatusOptionsFromStatusCounts(
   } = {},
 ): StatusOptionCounts {
   const { positions, duplicateIndices, separatePlaceholder, archiveProbes } = options;
+  const chunked = isResultChunks(results);
 
   let duplicates = 0;
   if (duplicateIndices && duplicateIndices.size > 0) {
@@ -848,6 +889,13 @@ export function countStatusOptionsFromStatusCounts(
       for (const index of duplicateIndices) {
         if (positions.has(index)) {
           duplicates += 1;
+        }
+      }
+    } else if (chunked) {
+      for (let c = 0; c < results.length; c += 1) {
+        const chunk = results[c];
+        for (let i = 0; i < chunk.length; i += 1) {
+          if (duplicateIndices.has(chunk[i].index)) duplicates += 1;
         }
       }
     } else {
@@ -869,12 +917,24 @@ export function countStatusOptionsFromStatusCounts(
         const index = Number(key);
         const pos = positions.get(index);
         if (pos == null) continue;
-        const result = results[pos];
+        const result = chunked ? chunkedResultAt(results, pos) : results[pos];
         if (!result || !hasArchive(result)) continue;
         const verdict = archiveVerdict(result, probes[index]);
         if (verdict === "verified") catchupReal += 1;
         else if (verdict === "shallower") catchupShallower += 1;
         else if (verdict === "fake") catchupFake += 1;
+      }
+    } else if (chunked) {
+      for (let c = 0; c < results.length; c += 1) {
+        const chunk = results[c];
+        for (let i = 0; i < chunk.length; i += 1) {
+          const result = chunk[i];
+          if (!hasArchive(result)) continue;
+          const verdict = archiveVerdict(result, probes[result.index]);
+          if (verdict === "verified") catchupReal += 1;
+          else if (verdict === "shallower") catchupShallower += 1;
+          else if (verdict === "fake") catchupFake += 1;
+        }
       }
     } else {
       for (let i = 0; i < results.length; i += 1) {
@@ -915,7 +975,7 @@ export function countStatusOptionsFromStatusCounts(
 }
 
 export function countStatusOptions(
-  results: ChannelResult[],
+  results: ResultList,
   search: string,
   groupFilter: string,
   duplicateIndices?: Set<number>,
@@ -932,7 +992,7 @@ export function countStatusOptions(
     !hasSearch &&
     !hasGroupFilter &&
     precomputed &&
-    precomputed.statusCounts.all === results.length
+    precomputed.statusCounts.all === countResultList(results)
   ) {
     return countStatusOptionsFromStatusCounts(precomputed.statusCounts, results, {
       positions: precomputed.positions,
@@ -964,8 +1024,7 @@ export function countStatusOptions(
     catchup_untested: 0,
   };
 
-  for (let i = 0; i < results.length; i += 1) {
-    const result = results[i];
+  const visitResult = (result: ChannelResult) => {
     if (
       (hasGroupFilter || hasSearch) &&
       !matchesBaseFilters(
@@ -977,7 +1036,7 @@ export function countStatusOptions(
         searchTextCache,
       )
     ) {
-      continue;
+      return;
     }
 
     counts.all += 1;
@@ -1047,6 +1106,19 @@ export function countStatusOptions(
 
     if (hasDuplicates && duplicateIndices.has(result.index)) {
       counts.duplicates += 1;
+    }
+  };
+
+  if (isResultChunks(results)) {
+    for (let c = 0; c < results.length; c += 1) {
+      const chunk = results[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        visitResult(chunk[i]);
+      }
+    }
+  } else {
+    for (let i = 0; i < results.length; i += 1) {
+      visitResult(results[i]);
     }
   }
 

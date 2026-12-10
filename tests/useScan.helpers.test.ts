@@ -3,11 +3,17 @@ import {
   applyResultUpdates,
   buildResultCollections,
   emptyResultCollections,
+  flattenResultChunks,
+  getResultChunks,
+  getResultCount,
   resultAtIndex,
   type ScanResultCollections,
 } from "../src/hooks/useScan.helpers";
-import { countStatusOptions } from "../src/lib/filters";
+import { computeCatchupScore } from "../src/lib/catchupScore";
+import { countStatusOptions, filterResults } from "../src/lib/filters";
 import type { ChannelResult } from "../src/lib/types";
+import { countRefusedChannels } from "../src/lib/xtreamAccount";
+import { selectResultByIndex, useAppStore } from "../src/store";
 
 function buildResult(index: number, overrides: Partial<ChannelResult> = {}): ChannelResult {
   return {
@@ -216,5 +222,75 @@ describe("useScan chunked immutability and incremental statusCounts", () => {
       );
       expect(fast).toEqual(full);
     }
+  });
+
+  it("publishes chunked resultChunks to Zustand store with structural sharing and chunk-consumer parity", () => {
+    const initial = Array.from({ length: 600 }, (_, i) =>
+      buildResult(i, {
+        group: i % 2 === 0 ? "News" : "Sports",
+        status: i % 3 === 0 ? "dead" : "pending",
+        error_reason: i % 3 === 0 ? "HTTP 403" : null,
+        catchup: i % 5 === 0 ? "xc" : null,
+        catchup_days: i % 5 === 0 ? 7 : null,
+      }),
+    );
+    const base = buildResultCollections(initial);
+    const baseChunks = getResultChunks(base);
+    expect(baseChunks).toHaveLength(3); // 256 + 256 + 88
+
+    useAppStore.getState().applyScanFlush(
+      {
+        resultChunks: baseChunks,
+        resultCount: getResultCount(base),
+        resultsVersion: base.version,
+        resultPositions: base.positions,
+        uiMetrics: base.metrics,
+        statusCounts: base.statusCounts,
+      },
+      null,
+    );
+
+    // Update a single channel in chunk 1 (index 260) — chunks 0 and 2 must keep identity.
+    const next = applyResultUpdates(base, [buildResult(260, { status: "alive", latency_ms: 42 })]);
+    const nextChunks = getResultChunks(next);
+    expect(nextChunks[0]).toBe(baseChunks[0]);
+    expect(nextChunks[1]).not.toBe(baseChunks[1]);
+    expect(nextChunks[2]).toBe(baseChunks[2]);
+
+    useAppStore.getState().applyScanFlush(
+      {
+        resultChunks: nextChunks,
+        resultCount: getResultCount(next),
+        resultsVersion: next.version,
+        resultPositions: next.positions,
+        uiMetrics: next.metrics,
+        statusCounts: next.statusCounts,
+      },
+      null,
+    );
+
+    const state = useAppStore.getState();
+    expect(state.resultCount).toBe(600);
+    expect(selectResultByIndex(state, 260)?.status).toBe("alive");
+    expect(selectResultByIndex(state, 260)?.latency_ms).toBe(42);
+
+    const flat = flattenResultChunks(state.resultChunks);
+    expect(filterResults(state.resultChunks, "channel", "News", "alive")).toEqual(
+      filterResults(flat, "channel", "News", "alive"),
+    );
+    expect(
+      countStatusOptions(state.resultChunks, "", "all", undefined, undefined, false, undefined, {
+        statusCounts: state.statusCounts,
+        positions: state.resultPositions,
+      }),
+    ).toEqual(countStatusOptions(flat, "", "all"));
+    expect(computeCatchupScore(state.resultChunks, {})).toEqual(computeCatchupScore(flat, {}));
+    expect(countRefusedChannels(state.resultChunks)).toEqual(countRefusedChannels(flat));
+
+    useAppStore.setState({
+      resultChunks: [],
+      resultCount: 0,
+      resultPositions: new Map(),
+    });
   });
 });

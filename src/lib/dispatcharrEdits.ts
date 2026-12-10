@@ -1,7 +1,10 @@
 import {
   applyResultUpdates,
-  buildResultCollections,
+  collectionsFromStoreChunks,
   getResultChunks,
+  getResultCount,
+  type ResultChunks,
+  type ScanResultCollections,
 } from "../hooks/useScan.helpers";
 import { t } from "../i18n";
 import { useAppStore } from "../store";
@@ -36,8 +39,8 @@ export interface ApplyOutcome {
 const WRITE_CONCURRENCY = 4;
 
 function currentPrimary(channelId: number): ChannelResult | undefined {
-  const { flatResults, dispatcharrOrders } = useAppStore.getState();
-  return getDispatcharrView(flatResults, dispatcharrOrders)?.byChannelId.get(channelId)?.primary;
+  const { resultChunks, dispatcharrOrders } = useAppStore.getState();
+  return getDispatcharrView(resultChunks, dispatcharrOrders)?.byChannelId.get(channelId)?.primary;
 }
 
 /** Keep the selection (sidebar, Play) on the channel after a write: move
@@ -172,24 +175,70 @@ export function reverseChanges(changes: OrderChange[]): Promise<ApplyOutcome> {
   );
 }
 
+function maxIndexInChunks(chunks: ResultChunks): number {
+  let maxIndex = -1;
+  for (let c = 0; c < chunks.length; c += 1) {
+    const chunk = chunks[c];
+    for (let i = 0; i < chunk.length; i += 1) {
+      if (chunk[i].index > maxIndex) {
+        maxIndex = chunk[i].index;
+      }
+    }
+  }
+  return maxIndex;
+}
+
+/** Computes restored linked rows (numbered after `base`) without touching the store. */
+export function computeRestoredAddedRows(
+  base: ScanResultCollections,
+  dispatcharrAddedRows: readonly ChannelResult[],
+): ChannelResult[] {
+  if (dispatcharrAddedRows.length === 0) return [];
+  const chunks = getResultChunks(base);
+  const channels = new Set<number>();
+  const streams = new Set<string>();
+  let maxIndex = -1;
+  for (let c = 0; c < chunks.length; c += 1) {
+    const chunk = chunks[c];
+    for (let i = 0; i < chunk.length; i += 1) {
+      const row = chunk[i];
+      if (row.index > maxIndex) maxIndex = row.index;
+      const ref = cachedDispatcharrIdsForResult(row);
+      if (!ref) continue;
+      channels.add(ref.channelId);
+      streams.add(`${ref.channelId}:${ref.streamId}`);
+    }
+  }
+  let nextIndex = maxIndex + 1;
+  const restored: ChannelResult[] = [];
+  for (let i = 0; i < dispatcharrAddedRows.length; i += 1) {
+    const row = dispatcharrAddedRows[i];
+    const ref = cachedDispatcharrIdsForResult(row);
+    if (ref && channels.has(ref.channelId) && !streams.has(`${ref.channelId}:${ref.streamId}`)) {
+      restored.push({ ...row, index: nextIndex++ });
+    }
+  }
+  return restored;
+}
+
 /** Append rows (streams linked from Find streams), numbered after the
  *  loaded ones. */
 export function appendStreamRows(rows: ChannelResult[]): void {
   if (rows.length === 0) return;
   const store = useAppStore.getState();
-  let nextIndex = -1;
-  for (let i = 0; i < store.flatResults.length; i += 1) {
-    if (store.flatResults[i].index > nextIndex) {
-      nextIndex = store.flatResults[i].index;
-    }
-  }
-  nextIndex += 1;
+  let nextIndex = maxIndexInChunks(store.resultChunks) + 1;
   const added = rows.map((row) => ({ ...row, index: nextIndex++ }));
-  const base = buildResultCollections(store.flatResults, store.resultsVersion);
+  const base = collectionsFromStoreChunks(
+    store.resultChunks,
+    store.resultPositions,
+    store.uiMetrics,
+    store.statusCounts,
+    store.resultsVersion,
+  );
   const updated = applyResultUpdates(base, added);
   store.applyScanCollections({
-    flatResults: updated.flatResults,
     resultChunks: getResultChunks(updated),
+    resultCount: getResultCount(updated),
     resultsVersion: updated.version,
     resultPositions: updated.positions,
     uiMetrics: updated.metrics,
@@ -200,15 +249,18 @@ export function appendStreamRows(rows: ChannelResult[]): void {
 /** Put back rows linked from Find streams after the results were rebuilt
  *  from the source (a source filter or Hide VOD), for channels still shown. */
 export function restoreAddedRows(): void {
-  const { flatResults, dispatcharrAddedRows } = useAppStore.getState();
+  const { resultChunks, dispatcharrAddedRows } = useAppStore.getState();
   if (dispatcharrAddedRows.length === 0) return;
   const channels = new Set<number>();
   const streams = new Set<string>();
-  for (let i = 0; i < flatResults.length; i += 1) {
-    const ref = cachedDispatcharrIdsForResult(flatResults[i]);
-    if (!ref) continue;
-    channels.add(ref.channelId);
-    streams.add(`${ref.channelId}:${ref.streamId}`);
+  for (let c = 0; c < resultChunks.length; c += 1) {
+    const chunk = resultChunks[c];
+    for (let i = 0; i < chunk.length; i += 1) {
+      const ref = cachedDispatcharrIdsForResult(chunk[i]);
+      if (!ref) continue;
+      channels.add(ref.channelId);
+      streams.add(`${ref.channelId}:${ref.streamId}`);
+    }
   }
   appendStreamRows(
     dispatcharrAddedRows.filter((row) => {
@@ -248,11 +300,14 @@ export async function linkStreams(
   if (applied.length === 0) return false;
 
   const loaded = new Set<number>();
-  const currentFlat = useAppStore.getState().flatResults;
-  for (let i = 0; i < currentFlat.length; i += 1) {
-    const ref = cachedDispatcharrIdsForResult(currentFlat[i]);
-    if (ref?.channelId === channel.channelId) {
-      loaded.add(ref.streamId);
+  const currentChunks = useAppStore.getState().resultChunks;
+  for (let c = 0; c < currentChunks.length; c += 1) {
+    const chunk = currentChunks[c];
+    for (let i = 0; i < chunk.length; i += 1) {
+      const ref = cachedDispatcharrIdsForResult(chunk[i]);
+      if (ref?.channelId === channel.channelId) {
+        loaded.add(ref.streamId);
+      }
     }
   }
   const rows = picked

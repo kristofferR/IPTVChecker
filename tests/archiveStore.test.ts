@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { chunksFromFlat } from "../src/hooks/useScan.helpers";
 import { applyXtreamArchiveUpdates } from "../src/lib/archive";
 import type { ArchiveProbeEntry } from "../src/lib/archiveProbe";
+import { verifyArchives } from "../src/lib/archiveVerifyRun";
 import { toPendingChannelResult } from "../src/lib/channelResults";
 import type { Channel } from "../src/lib/types";
 import { useAppStore } from "../src/store";
@@ -33,19 +35,22 @@ const entry: ArchiveProbeEntry = {
 describe("archive probe store", () => {
   afterEach(() => {
     useAppStore.setState({
-      flatResults: [],
+      resultChunks: [],
+      resultCount: 0,
       resultPositions: new Map(),
       archiveProbes: {},
       runningArchiveProbeCount: 0,
       archiveProbeGeneration: 0,
       archiveVerifyRun: null,
+      playlist: null,
     });
   });
 
   it("discards updates from a superseded playlist generation", () => {
     const currentResult = result("https://new.example/channel.ts");
     useAppStore.setState({
-      flatResults: [currentResult],
+      resultChunks: chunksFromFlat([currentResult]),
+      resultCount: 1,
       resultPositions: new Map([[currentResult.index, 0]]),
       archiveProbes: {},
       archiveProbeGeneration: 2,
@@ -110,5 +115,105 @@ describe("archive probe store", () => {
         positions,
       ),
     ).toBe(updated);
+  });
+
+  it("publishes running: true and runningArchiveProbeCount immediately before each channel's I/O", async () => {
+    const ch1 = {
+      ...result("https://panel.example.invalid/live/u/p/101.ts"),
+      index: 10,
+      catchup: "xc",
+      catchup_days: 7,
+    };
+    const ch2 = {
+      ...result("https://panel.example.invalid/live/u/p/102.ts"),
+      index: 20,
+      catchup: "xc",
+      catchup_days: 7,
+    };
+    useAppStore.setState({
+      resultChunks: chunksFromFlat([ch1, ch2]),
+      resultCount: 2,
+      resultPositions: new Map([
+        [10, 0],
+        [20, 1],
+      ]),
+      archiveProbes: {},
+      runningArchiveProbeCount: 0,
+      archiveProbeGeneration: 1,
+      archiveVerifyRun: null,
+      scanState: "idle",
+      playlist: null,
+    });
+
+    const observations: Array<{
+      index: number;
+      entryRunning: boolean | undefined;
+      runningCount: number;
+      prevRunning: boolean | undefined;
+    }> = [];
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+
+    const previousWindow = (globalThis as Record<string, unknown>).window;
+    let callCount = 0;
+    (globalThis as Record<string, unknown>).window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args?: Record<string, unknown>) => {
+          if (cmd === "quick_check_channel") {
+            callCount += 1;
+            const channelArg = args?.channel as { index: number; url: string };
+            const state = useAppStore.getState();
+            observations.push({
+              index: channelArg.index,
+              entryRunning: state.archiveProbes[channelArg.index]?.running,
+              runningCount: state.runningArchiveProbeCount,
+              prevRunning: state.archiveProbes[10]?.running,
+            });
+            if (callCount === 2) {
+              await secondGate;
+            }
+            return {
+              ...(channelArg.index === 10 ? ch1 : ch2),
+              status: "alive",
+              stream_url: channelArg.url,
+              latency_ms: 15,
+            };
+          }
+          return null;
+        },
+      },
+    };
+
+    try {
+      const verifyPromise = verifyArchives(useAppStore.getState().resultChunks, "quick");
+      // Wait for channel 1 to finish immediately and channel 2 to enter quick_check_channel.
+      while (callCount < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      // While channel 2 is awaiting I/O inside the 60ms coalescing window, the
+      // store must already show channel 2 running and channel 1 finished.
+      expect(observations).toEqual([
+        { index: 10, entryRunning: true, runningCount: 1, prevRunning: true },
+        { index: 20, entryRunning: true, runningCount: 1, prevRunning: false },
+      ]);
+      expect(useAppStore.getState().runningArchiveProbeCount).toBe(1);
+      expect(useAppStore.getState().archiveProbes[20]?.running).toBe(true);
+
+      releaseSecond();
+      await verifyPromise;
+
+      expect(useAppStore.getState().runningArchiveProbeCount).toBe(0);
+      expect(useAppStore.getState().archiveVerifyRun).toBeNull();
+      expect(useAppStore.getState().archiveProbes[10]?.running).toBe(false);
+      expect(useAppStore.getState().archiveProbes[20]?.running).toBe(false);
+    } finally {
+      if (previousWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = previousWindow;
+      }
+    }
   });
 });

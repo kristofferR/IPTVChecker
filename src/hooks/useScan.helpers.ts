@@ -46,34 +46,97 @@ export function emptyStatusCounts(): ScanStatusCounts {
   };
 }
 
+export const RESULT_CHUNK_SHIFT = 8;
+export const RESULT_CHUNK_SIZE = 1 << RESULT_CHUNK_SHIFT; // 256
+export const RESULT_CHUNK_MASK = RESULT_CHUNK_SIZE - 1;
+
+/** Immutable 256-element chunks backing live scan results in the store. */
+export type ResultChunks = readonly (readonly ChannelResult[])[];
+
+/** Either a flat result array or immutable 256-element chunks. */
+export type ResultList = readonly ChannelResult[] | ResultChunks;
+
+export function isResultChunks(input: ResultList): input is ResultChunks {
+  return input.length > 0 && Array.isArray(input[0]);
+}
+
+export function countResultList(input: ResultList): number {
+  if (!isResultChunks(input)) {
+    return input.length;
+  }
+  const chunkCount = input.length;
+  if (chunkCount === 0) return 0;
+  let total = 0;
+  for (let c = 0; c < chunkCount; c += 1) {
+    total += input[c].length;
+  }
+  return total;
+}
+
+export function chunkedResultAt(chunks: ResultChunks, position: number): ChannelResult | null {
+  if (position < 0 || chunks.length === 0) return null;
+  if (chunks.length === 1) {
+    return chunks[0][position] ?? null;
+  }
+  return chunks[position >> RESULT_CHUNK_SHIFT]?.[position & RESULT_CHUNK_MASK] ?? null;
+}
+
+export function firstResultInChunks(chunks: ResultChunks): ChannelResult | null {
+  for (let c = 0; c < chunks.length; c += 1) {
+    if (chunks[c].length > 0) return chunks[c][0];
+  }
+  return null;
+}
+
+export function flattenResultChunks(chunks: ResultChunks, knownCount?: number): ChannelResult[] {
+  const total = knownCount ?? countResultList(chunks);
+  if (total === 0) return [];
+  const out = new Array<ChannelResult>(total);
+  let offset = 0;
+  for (let c = 0; c < chunks.length; c += 1) {
+    const chunk = chunks[c];
+    for (let i = 0; i < chunk.length; i += 1) {
+      out[offset] = chunk[i];
+      offset += 1;
+    }
+  }
+  return out;
+}
+
+export function chunksFromFlat(flat: readonly ChannelResult[]): ChannelResult[][] {
+  if (flat.length === 0) return [];
+  const chunkCount = Math.ceil(flat.length / RESULT_CHUNK_SIZE);
+  const chunks: ChannelResult[][] = new Array(chunkCount);
+  for (let c = 0; c < chunkCount; c += 1) {
+    const start = c << RESULT_CHUNK_SHIFT;
+    chunks[c] = flat.slice(start, Math.min(flat.length, start + RESULT_CHUNK_SIZE));
+  }
+  return chunks;
+}
+
 /**
  * The scan results as the UI holds them.
  *
  * Internally backed by an immutable 256-chunked vector (`CHUNK_STATE`) so
- * `applyResultUpdates` runs in O(batch + N/256) instead of copying N elements
- * per batch. Accessing `flatResults` materializes and caches a real
- * `ChannelResult[]` once (using a 1-hop `.slice()` + sparse patch fast path
- * when the parent collection was already materialized).
+ * `applyResultUpdates` and store commits run in O(batch + N/256) with zero
+ * flat-array copying. Accessing `flatResults` materializes and caches a real
+ * `ChannelResult[]` lazily on demand.
  */
 export interface ScanResultCollections {
   flatResults: ChannelResult[];
   /**
-   * Channel index -> position in `flatResults`.
+   * Channel index -> position in the result vector.
    *
    * Append-only and mutated in place: a result keeps its position for the
    * lifetime of a scan, so this never needs copying. Readers must therefore
-   * depend on `flatResults` or `version` — whose identity/value changes per
-   * batch — rather than on this map's identity.
+   * depend on `resultChunks` / `resultsVersion` (or `flatResults`) — whose
+   * identity/value changes per batch — rather than on this map's identity.
    */
   positions: Map<number, number>;
   metrics: ScanUiMetrics;
   statusCounts?: ScanStatusCounts;
   version?: number;
 }
-
-const CHUNK_SHIFT = 8;
-const CHUNK_SIZE = 1 << CHUNK_SHIFT; // 256
-const CHUNK_MASK = CHUNK_SIZE - 1;
 
 interface FlatPatch {
   position: number;
@@ -136,22 +199,21 @@ function applyStatusDelta(counts: ScanStatusCounts, result: ChannelResult, delta
   }
 }
 
-export function computeStatusCounts(results: readonly ChannelResult[]): ScanStatusCounts {
+export function computeStatusCounts(results: ResultList): ScanStatusCounts {
   const counts = emptyStatusCounts();
+  if (isResultChunks(results)) {
+    for (let c = 0; c < results.length; c += 1) {
+      const chunk = results[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        applyStatusDelta(counts, chunk[i], 1);
+      }
+    }
+    return counts;
+  }
   for (let i = 0; i < results.length; i += 1) {
     applyStatusDelta(counts, results[i], 1);
   }
   return counts;
-}
-
-function chunksFromFlat(flat: readonly ChannelResult[]): ChannelResult[][] {
-  const chunkCount = Math.ceil(flat.length / CHUNK_SIZE);
-  const chunks: ChannelResult[][] = new Array(chunkCount);
-  for (let c = 0; c < chunkCount; c += 1) {
-    const start = c << CHUNK_SHIFT;
-    chunks[c] = flat.slice(start, Math.min(flat.length, start + CHUNK_SIZE));
-  }
-  return chunks;
 }
 
 function materializeFlat(state: ChunkState): ChannelResult[] {
@@ -172,16 +234,7 @@ function materializeFlat(state: ChunkState): ChannelResult[] {
       }
     }
   } else {
-    out = new Array<ChannelResult>(state.length);
-    const chunks = state.chunks;
-    let offset = 0;
-    for (let c = 0; c < chunks.length; c += 1) {
-      const chunk = chunks[c];
-      for (let j = 0; j < chunk.length; j += 1) {
-        out[offset] = chunk[j];
-        offset += 1;
-      }
-    }
+    out = flattenResultChunks(state.chunks, state.length);
   }
 
   state.cachedFlat = out;
@@ -228,8 +281,51 @@ export function emptyResultCollections(): ScanResultCollections {
 }
 
 /**
+ * Wraps existing store `resultChunks` into a `ScanResultCollections` without
+ * flattening or copying chunks.
+ */
+export function collectionsFromStoreChunks(
+  chunks: ResultChunks,
+  positions: Map<number, number>,
+  metrics: ScanUiMetrics,
+  statusCounts: ScanStatusCounts,
+  version: number,
+): ScanResultCollections {
+  let validChunkLayout = true;
+  let total = 0;
+  for (let c = 0; c < chunks.length; c += 1) {
+    const len = chunks[c].length;
+    total += len;
+    if (c < chunks.length - 1 && len !== RESULT_CHUNK_SIZE) {
+      validChunkLayout = false;
+    } else if (len > RESULT_CHUNK_SIZE) {
+      validChunkLayout = false;
+    }
+  }
+
+  const backingChunks = validChunkLayout
+    ? (chunks as ChannelResult[][])
+    : chunksFromFlat(flattenResultChunks(chunks, total));
+
+  return createChunkedCollections(
+    {
+      chunks: backingChunks,
+      length: total,
+      cachedFlat: null,
+      baseFlat: null,
+      patches: null,
+    },
+    positions,
+    metrics,
+    statusCounts,
+    version,
+  );
+}
+
+/**
  * Builds an initialized `ScanResultCollections` from arbitrary source items
- * in a single pass (flat array, 256-chunks, position map, metrics, statusCounts).
+ * in a single pass (256-chunks, position map, metrics, statusCounts) without
+ * allocating an extra flat array.
  */
 export function buildResultCollectionsFrom<T>(
   source: readonly T[],
@@ -237,20 +333,18 @@ export function buildResultCollectionsFrom<T>(
   version = 0,
 ): ScanResultCollections {
   const length = source.length;
-  const flatResults = new Array<ChannelResult>(length);
   const positions = new Map<number, number>();
   const statusCounts = emptyStatusCounts();
   let lowFpsCount = 0;
 
-  const chunkCount = Math.ceil(length / CHUNK_SIZE);
+  const chunkCount = Math.ceil(length / RESULT_CHUNK_SIZE);
   const chunks: ChannelResult[][] = new Array(chunkCount);
   for (let c = 0; c < chunkCount; c += 1) {
-    const start = c << CHUNK_SHIFT;
-    const end = Math.min(length, start + CHUNK_SIZE);
+    const start = c << RESULT_CHUNK_SHIFT;
+    const end = Math.min(length, start + RESULT_CHUNK_SIZE);
     const chunk: ChannelResult[] = new Array(end - start);
     for (let i = start; i < end; i += 1) {
       const result = mapItem(source[i]);
-      flatResults[i] = result;
       chunk[i - start] = result;
       positions.set(result.index, i);
       if (result.low_framerate) {
@@ -265,13 +359,70 @@ export function buildResultCollectionsFrom<T>(
     {
       chunks,
       length,
-      cachedFlat: flatResults,
+      cachedFlat: null,
       baseFlat: null,
       patches: null,
     },
     positions,
     {
       presentCount: length,
+      lowFpsCount,
+      mislabeledCount: statusCounts.mislabeled,
+    },
+    statusCounts,
+    version,
+  );
+}
+
+/**
+ * Maps an existing chunked vector into a fresh `ScanResultCollections` in one
+ * pass without materializing a flat array.
+ */
+export function buildResultCollectionsFromChunks(
+  sourceChunks: ResultChunks,
+  mapItem: (item: ChannelResult) => ChannelResult,
+  version = 0,
+): ScanResultCollections {
+  const positions = new Map<number, number>();
+  const statusCounts = emptyStatusCounts();
+  let lowFpsCount = 0;
+  let total = 0;
+
+  const chunks: ChannelResult[][] = [];
+  let currentChunk: ChannelResult[] = [];
+
+  for (let c = 0; c < sourceChunks.length; c += 1) {
+    const src = sourceChunks[c];
+    for (let i = 0; i < src.length; i += 1) {
+      const result = mapItem(src[i]);
+      if (currentChunk.length === RESULT_CHUNK_SIZE) {
+        chunks.push(currentChunk);
+        currentChunk = [];
+      }
+      currentChunk.push(result);
+      positions.set(result.index, total);
+      total += 1;
+      if (result.low_framerate) {
+        lowFpsCount += 1;
+      }
+      applyStatusDelta(statusCounts, result, 1);
+    }
+  }
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  return createChunkedCollections(
+    {
+      chunks,
+      length: total,
+      cachedFlat: null,
+      baseFlat: null,
+      patches: null,
+    },
+    positions,
+    {
+      presentCount: total,
       lowFpsCount,
       mislabeledCount: statusCounts.mislabeled,
     },
@@ -293,11 +444,11 @@ export function buildResultCollections(
   const statusCounts = emptyStatusCounts();
   let lowFpsCount = 0;
 
-  const chunkCount = Math.ceil(length / CHUNK_SIZE);
+  const chunkCount = Math.ceil(length / RESULT_CHUNK_SIZE);
   const chunks: ChannelResult[][] = new Array(chunkCount);
   for (let c = 0; c < chunkCount; c += 1) {
-    const start = c << CHUNK_SHIFT;
-    const end = Math.min(length, start + CHUNK_SIZE);
+    const start = c << RESULT_CHUNK_SHIFT;
+    const end = Math.min(length, start + RESULT_CHUNK_SIZE);
     const chunk: ChannelResult[] = new Array(end - start);
     for (let i = start; i < end; i += 1) {
       const result = source[i];
@@ -331,22 +482,41 @@ export function buildResultCollections(
 }
 
 /** Returns the underlying immutable 256-element chunks for a collection. */
-export function getResultChunks(
-  collections: ScanResultCollections,
-): readonly (readonly ChannelResult[])[] {
+export function getResultChunks(collections: ScanResultCollections): ResultChunks {
   return CHUNK_STATE.get(collections)?.chunks ?? chunksFromFlat(collections.flatResults);
 }
 
+/** Returns the number of tracked results without forcing flat materialization. */
+export function getResultCount(collections: ScanResultCollections): number {
+  return CHUNK_STATE.get(collections)?.length ?? collections.flatResults.length;
+}
+
+export type ResultLookupSource =
+  | ScanResultCollections
+  | {
+      resultChunks: ResultChunks;
+      positions: ReadonlyMap<number, number>;
+    }
+  | {
+      flatResults: readonly ChannelResult[];
+      positions: ReadonlyMap<number, number>;
+    };
+
 /** The result for a channel index, or null if it has not been checked yet. */
 export function resultAtIndex(
-  collections: Pick<ScanResultCollections, "flatResults" | "positions">,
+  collections: ResultLookupSource,
   index: number,
 ): ChannelResult | null {
   const position = collections.positions.get(index);
   if (position == null) return null;
   const chunkState = CHUNK_STATE.get(collections as ScanResultCollections);
   if (chunkState) {
-    return chunkState.chunks[position >> CHUNK_SHIFT]?.[position & CHUNK_MASK] ?? null;
+    return (
+      chunkState.chunks[position >> RESULT_CHUNK_SHIFT]?.[position & RESULT_CHUNK_MASK] ?? null
+    );
+  }
+  if ("resultChunks" in collections) {
+    return chunkedResultAt(collections.resultChunks, position);
   }
   return collections.flatResults[position] ?? null;
 }
@@ -382,7 +552,7 @@ export function applyResultUpdates(
   const prevChunks = prevState.chunks;
   const prevChunkCount = prevChunks.length;
   const positions = previous.positions;
-  const prevStatusCounts = previous.statusCounts ?? computeStatusCounts(previous.flatResults);
+  const prevStatusCounts = previous.statusCounts ?? computeStatusCounts(prevChunks);
 
   let chunks = prevChunks;
   let length = prevState.length;
@@ -431,7 +601,9 @@ export function applyResultUpdates(
     // earlier in this same batch already has a position past the end of the
     // old vector, and reading there would count it as new twice.
     const previousResult =
-      position == null ? null : (chunks[position >> CHUNK_SHIFT]?.[position & CHUNK_MASK] ?? null);
+      position == null
+        ? null
+        : (chunks[position >> RESULT_CHUNK_SHIFT]?.[position & RESULT_CHUNK_MASK] ?? null);
 
     if (previousResult === result) {
       continue;
@@ -463,7 +635,7 @@ export function applyResultUpdates(
 
     if (position == null) {
       const nextPos = length;
-      const chunkIndex = nextPos >> CHUNK_SHIFT;
+      const chunkIndex = nextPos >> RESULT_CHUNK_SHIFT;
       const owned = ensureOwnChunks();
       if (chunkIndex >= owned.length) {
         owned.push([result]);
@@ -476,8 +648,8 @@ export function applyResultUpdates(
       continue;
     }
 
-    const chunkIndex = position >> CHUNK_SHIFT;
-    ensureOwnChunk(chunkIndex)[position & CHUNK_MASK] = result;
+    const chunkIndex = position >> RESULT_CHUNK_SHIFT;
+    ensureOwnChunk(chunkIndex)[position & RESULT_CHUNK_MASK] = result;
     recordPatch(position, result);
   }
 

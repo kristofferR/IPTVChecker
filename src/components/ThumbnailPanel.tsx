@@ -237,7 +237,7 @@ export function ThumbnailPanel({
     result
       ? selectedArchiveStream(
           result,
-          getDispatcharrView(s.flatResults, s.dispatcharrOrders),
+          getDispatcharrView(s.resultChunks, s.dispatcharrOrders),
           s.selectedChannelIndices,
         )
       : null,

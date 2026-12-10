@@ -5,7 +5,7 @@ import { formatCount, t } from "../i18n";
 import { applyXtreamArchiveUpdates, applyXtreamArchiveUpdatesToPreview } from "../lib/archive";
 import { cancelArchiveProbes } from "../lib/archiveProbe";
 import { apiKeyFingerprint, normalizeDispatcharrServer } from "../lib/dispatcharr";
-import { restoreAddedRows } from "../lib/dispatcharrEdits";
+import { computeRestoredAddedRows } from "../lib/dispatcharrEdits";
 import { errorToString, formatPlaylistOpenError, formatSourceReloadError } from "../lib/errors";
 import { logger } from "../lib/logger";
 import { playbackTelemetry } from "../lib/playbackTelemetry";
@@ -56,6 +56,7 @@ import type {
   XtreamOpenRequest,
 } from "../lib/types";
 import { selectResultByIndex, useAppStore } from "../store";
+import type { SyncFromPlaylistOptions } from "./useScan";
 
 // Non-reactive store access for writes inside callbacks/effects.
 const getStore = () => useAppStore.getState();
@@ -137,12 +138,17 @@ function savedEntryToDraft(entry: SavedPlaylistEntry): SavedPlaylistDraft {
 
 export interface UsePlaylistSourcesParams {
   /** From useScan: rebuilds the scan cache when a source is (re)loaded. */
-  initFromPlaylist: (channels: Channel[], shouldApply?: () => boolean) => Promise<boolean>;
+  initFromPlaylist: (
+    channels: Channel[],
+    shouldApply?: () => boolean,
+    options?: SyncFromPlaylistOptions,
+  ) => Promise<boolean>;
   /** From useScan: re-syncs the scan cache, optionally preserving results. */
   syncFromPlaylist: (
     channels: Channel[],
     preserveExistingResults?: boolean,
     shouldApply?: () => boolean,
+    options?: SyncFromPlaylistOptions,
   ) => Promise<boolean>;
   /** From useScan: applies delayed archive metadata without desynchronizing scan state. */
   applyArchiveUpdates: (updates: XtreamArchiveChannelUpdate[]) => void;
@@ -277,61 +283,69 @@ export function usePlaylistSources({
       if (!shouldApply()) {
         return false;
       }
-
-      // A fresh open reflects Dispatcharr's current orders, so session edits
-      // are moot; clear them before the new rows appear so no edit pairs
-      // new channel ids with the old source's orders.
-      if (mode === "freshOpen") getStore().resetDispatcharrEdits();
-
-      const initStartedAt = performance.now();
-      logger.info(`[App] Preparing scan cache for ${preview.channels.length} visible channels`);
-      const initialized = await initFromPlaylist(preview.channels, shouldApply);
-      if (!initialized || !shouldApply()) {
-        return false;
-      }
-      // Streams linked from Find streams have no row in the cached source.
-      if (mode === "reapplySourceFilter") restoreAddedRows();
-      logger.info(`[App] Scan cache ready in ${(performance.now() - initStartedAt).toFixed(1)}ms`);
-
       await cancelEpgLoad().catch(() => {});
       if (!shouldApply()) {
         return false;
       }
-      const previousIdentity =
-        getStore().playlist?.source_identity ?? getStore().playlist?.file_path;
-      const nextIdentity = preview.source_identity ?? preview.file_path;
-      if (previousIdentity !== nextIdentity) {
-        playbackTelemetry.clear();
+
+      const initStartedAt = performance.now();
+      logger.info(`[App] Preparing scan cache for ${preview.channels.length} visible channels`);
+      // Prepare rows, restore linked Dispatcharr rows on source-filter reapply,
+      // and publish the new playlist/filter/selection/Dispatcharr/archive state
+      // in a single atomic commit after all async cancellation awaits settle.
+      const initialized = await initFromPlaylist(preview.channels, shouldApply, {
+        extraRows:
+          mode === "reapplySourceFilter"
+            ? (base) => computeRestoredAddedRows(base, getStore().dispatcharrAddedRows)
+            : undefined,
+        buildCommitPatch: (state) => {
+          const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
+          const nextIdentity = preview.source_identity ?? preview.file_path;
+          if (previousIdentity !== nextIdentity) {
+            playbackTelemetry.clear();
+          }
+          return {
+            playlist: preview,
+            cachedSourcePreview: cachedPreview,
+            currentSourceDescriptor: descriptor,
+            lastAppliedSourceFilter: appliedSourceFilter,
+            playlistOpenError: null,
+            ...(mode === "freshOpen"
+              ? {
+                  search: "",
+                  groupFilter: "all",
+                  statusFilter: "all",
+                  showHistory: false,
+                  // A fresh open reflects Dispatcharr's current orders, so
+                  // session edits are cleared atomically with the new rows.
+                  dispatcharrOrders: {},
+                  dispatcharrUndo: {},
+                  dispatcharrRowStates: {},
+                  dispatcharrToast: null,
+                  dispatcharrFind: null,
+                  dispatcharrAddedRows: [],
+                  dispatcharrEditEpoch: state.dispatcharrEditEpoch + 1,
+                }
+              : {
+                  // Re-applying a source filter keeps session edits: its
+                  // cached preview predates them.
+                  groupFilter: resolvePreservedGroupFilter(state.groupFilter, preview.groups),
+                }),
+            selectedChannel: null,
+            selectedChannelIndices: [],
+            selectedRowCount: 0,
+            archiveProbes: {},
+            runningArchiveProbeCount: 0,
+            archiveProbeGeneration: state.archiveProbeGeneration + 1,
+            epgLoadSummary: null,
+            pendingPlaybackChannel: null,
+          };
+        },
+      });
+      if (!initialized || !shouldApply()) {
+        return false;
       }
-      // Single atomic commit replaces 13 sequential store dispatches so
-      // subscribers never observe mismatched playlist/filter/selection state.
-      useAppStore.setState((state) => ({
-        playlist: preview,
-        cachedSourcePreview: cachedPreview,
-        currentSourceDescriptor: descriptor,
-        lastAppliedSourceFilter: appliedSourceFilter,
-        playlistOpenError: null,
-        ...(mode === "freshOpen"
-          ? {
-              search: "",
-              groupFilter: "all",
-              statusFilter: "all",
-              showHistory: false,
-            }
-          : {
-              groupFilter: resolvePreservedGroupFilter(state.groupFilter, preview.groups),
-            }),
-        selectedChannel: null,
-        selectedChannelIndices: [],
-        selectedRowCount: 0,
-        archiveProbes: {},
-        runningArchiveProbeCount: 0,
-        archiveProbeGeneration: state.archiveProbeGeneration + 1,
-        epgLoadSummary: null,
-        // Re-applying a source filter keeps session edits (reset above for a
-        // fresh open): its cached preview predates them.
-        pendingPlaybackChannel: null,
-      }));
+      logger.info(`[App] Scan cache ready in ${(performance.now() - initStartedAt).toFixed(1)}ms`);
 
       return true;
     },
@@ -616,64 +630,69 @@ export function usePlaylistSources({
 
       const nextPreview = buildVisiblePreview(cachedSourcePreview, state.lastAppliedSourceFilter);
       const visibleIndices = new Set(nextPreview.channels.map((channel) => channel.index));
-      const selectedIndex = state.selectedChannel?.index ?? null;
-      const pendingPlaybackIndex = state.pendingPlaybackChannel?.index ?? null;
-      const nextSelectedIndices = state.selectedChannelIndices.filter((index) =>
-        visibleIndices.has(index),
-      );
 
-      const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
-      const nextIdentity = nextPreview.source_identity ?? nextPreview.file_path;
-      if (previousIdentity !== nextIdentity) {
-        playbackTelemetry.clear();
-      }
-      const nextRowCount =
-        nextSelectedIndices.length === state.selectedChannelIndices.length
-          ? state.selectedRowCount
-          : Math.min(state.selectedRowCount, nextSelectedIndices.length);
-
-      useAppStore.setState((s) => ({
-        archiveProbes: {},
-        runningArchiveProbeCount: 0,
-        archiveProbeGeneration: s.archiveProbeGeneration + 1,
-        epgLoadSummary: null,
-        playlist: nextPreview,
-        groupFilter: resolvePreservedGroupFilter(s.groupFilter, nextPreview.groups),
-        // The table recounts its rows once some drop out; until then the count
-        // only has to stay within what is left.
-        selectedChannelIndices: nextSelectedIndices,
-        selectedRowCount: nextRowCount,
-        ...(selectedIndex == null || !visibleIndices.has(selectedIndex)
-          ? { selectedChannel: null }
-          : {}),
-        ...(pendingPlaybackIndex == null || !visibleIndices.has(pendingPlaybackIndex)
-          ? { pendingPlaybackChannel: null }
-          : {}),
-      }));
-
-      const shouldApply = () => {
+      const shouldApplyBeforeCommit = () => {
         const latest = getStore();
         return (
           previousHideVodContentRef.current === hideVodContent &&
           latest.cachedSourcePreview === cachedSourcePreview &&
-          latest.playlist === nextPreview
+          latest.playlist === playlist
         );
       };
 
-      void syncFromPlaylist(nextPreview.channels, true, shouldApply).then((synced) => {
-        if (synced && shouldApply()) restoreAddedRows();
+      void syncFromPlaylist(nextPreview.channels, true, shouldApplyBeforeCommit, {
+        extraRows: (base) => computeRestoredAddedRows(base, getStore().dispatcharrAddedRows),
+        buildCommitPatch: (s) => {
+          const previousIdentity = s.playlist?.source_identity ?? s.playlist?.file_path;
+          const nextIdentity = nextPreview.source_identity ?? nextPreview.file_path;
+          if (previousIdentity !== nextIdentity) {
+            playbackTelemetry.clear();
+          }
+          const latestNextSelected = s.selectedChannelIndices.filter((index) =>
+            visibleIndices.has(index),
+          );
+          const latestNextRowCount =
+            latestNextSelected.length === s.selectedChannelIndices.length
+              ? s.selectedRowCount
+              : Math.min(s.selectedRowCount, latestNextSelected.length);
+          const latestSelectedIndex = s.selectedChannel?.index ?? null;
+          const latestPendingIndex = s.pendingPlaybackChannel?.index ?? null;
+          return {
+            archiveProbes: {},
+            runningArchiveProbeCount: 0,
+            archiveProbeGeneration: s.archiveProbeGeneration + 1,
+            epgLoadSummary: null,
+            playlist: nextPreview,
+            groupFilter: resolvePreservedGroupFilter(s.groupFilter, nextPreview.groups),
+            // The table recounts its rows once some drop out; until then the count
+            // only has to stay within what is left.
+            selectedChannelIndices: latestNextSelected,
+            selectedRowCount: latestNextRowCount,
+            ...(latestSelectedIndex == null || !visibleIndices.has(latestSelectedIndex)
+              ? { selectedChannel: null }
+              : {}),
+            ...(latestPendingIndex == null || !visibleIndices.has(latestPendingIndex)
+              ? { pendingPlaybackChannel: null }
+              : {}),
+          };
+        },
+      }).then((synced) => {
+        const latest = getStore();
+        const latestSelectedIndex = latest.selectedChannel?.index ?? null;
         if (
           !synced ||
-          !shouldApply() ||
-          selectedIndex == null ||
-          !visibleIndices.has(selectedIndex)
+          previousHideVodContentRef.current !== hideVodContent ||
+          latest.cachedSourcePreview !== cachedSourcePreview ||
+          latest.playlist !== nextPreview ||
+          latestSelectedIndex == null ||
+          !visibleIndices.has(latestSelectedIndex)
         ) {
           return;
         }
 
-        const refreshed = selectResultByIndex(getStore(), selectedIndex);
+        const refreshed = selectResultByIndex(latest, latestSelectedIndex);
         if (refreshed) {
-          getStore().setSelectedChannel(refreshed);
+          latest.setSelectedChannel(refreshed);
         }
       });
     });

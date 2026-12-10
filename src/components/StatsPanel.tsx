@@ -98,7 +98,8 @@ export const StatsPanel = memo(function StatsPanel() {
   const progress = useAppStore((s) => s.progress);
   const summary = useAppStore((s) => s.summary);
   const playlist = useAppStore((s) => s.playlist);
-  const results = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
+  const statusCounts = useAppStore((s) => s.statusCounts);
   const archiveProbes = useAppStore((s) => s.archiveProbes);
   const totalChannels = playlist?.total_channels ?? 0;
   const channels = playlist?.channels ?? noChannels;
@@ -107,7 +108,6 @@ export const StatsPanel = memo(function StatsPanel() {
   const mislabeledCount = useAppStore((s) => s.uiMetrics.mislabeledCount);
   const duplicateCount = useAppStore((s) => s.duplicateIndices.size);
   const duplicateIndices = useAppStore((s) => s.duplicateIndices);
-  const completedResults = useAppStore((s) => s.flatResults);
   const statusFilter = useAppStore((s) => s.statusFilter);
   const setStatusFilter = useAppStore((s) => s.setStatusFilter);
   const toggleReportPanel = useAppStore((s) => s.toggleReportPanel);
@@ -118,8 +118,8 @@ export const StatsPanel = memo(function StatsPanel() {
   const stats = summary ?? progress;
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   const dispatcharrView = useMemo(
-    () => getDispatcharrView(results, dispatcharrOrders),
-    [results, dispatcharrOrders],
+    () => getDispatcharrView(resultChunks, dispatcharrOrders),
+    [resultChunks, dispatcharrOrders],
   );
   // Dispatcharr sources count channels rather than streams.
   const channelStats = useMemo(() => {
@@ -142,8 +142,11 @@ export const StatsPanel = memo(function StatsPanel() {
   const effectiveMislabeledCount = summary?.mislabeled ?? mislabeledCount;
   const displayScore = useMemo(() => {
     if (!summary?.playlist_score) return null;
-    return withCatchupScore(summary.playlist_score, computeCatchupScore(results, archiveProbes));
-  }, [summary?.playlist_score, results, archiveProbes]);
+    return withCatchupScore(
+      summary.playlist_score,
+      computeCatchupScore(resultChunks, archiveProbes),
+    );
+  }, [summary?.playlist_score, resultChunks, archiveProbes]);
 
   // Dispatcharr channels count once, matching the status filter's counts.
   const catchupChannels = useMemo(
@@ -172,8 +175,15 @@ export const StatsPanel = memo(function StatsPanel() {
         return channel != null && matchesDispatcharrChannel(channel, "catchup", archiveProbes);
       }).length;
     }
+    if (
+      search.trim().length === 0 &&
+      (groupFilter === "" || groupFilter === "all") &&
+      (statusFilter === "" || statusFilter === "all")
+    ) {
+      return statusCounts.catchup;
+    }
     return filterResultsShared(
-      completedResults,
+      resultChunks,
       search,
       groupFilter,
       statusFilter,
@@ -183,7 +193,8 @@ export const StatsPanel = memo(function StatsPanel() {
     ).filter(hasArchive).length;
   }, [
     dispatcharrView,
-    completedResults,
+    resultChunks,
+    statusCounts.catchup,
     search,
     groupFilter,
     statusFilter,

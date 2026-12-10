@@ -1,3 +1,4 @@
+import { isResultChunks, type ResultList } from "../hooks/useScan.helpers";
 import { t } from "../i18n";
 import { useAppStore } from "../store";
 import { hasArchive } from "./archive";
@@ -66,7 +67,7 @@ export function isArchiveVerificationBlockingPlayback(): boolean {
 export function verifyAllArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
 ): Promise<void> {
-  return verifyArchives(useAppStore.getState().flatResults, mode);
+  return verifyArchives(useAppStore.getState().resultChunks, mode);
 }
 
 /**
@@ -74,7 +75,7 @@ export function verifyAllArchives(
  * connection limits), keeping a live tally in the store.
  */
 export async function verifyArchives(
-  candidates: ChannelResult[],
+  candidates: ResultList,
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
 ): Promise<void> {
   const initialState = useAppStore.getState();
@@ -105,7 +106,19 @@ export async function verifyArchives(
   if (singleConnection) {
     initialState.setExternalPlaybackActive(false);
   }
-  const targets = candidates.filter(hasArchive);
+  const targets: ChannelResult[] = [];
+  if (isResultChunks(candidates)) {
+    for (let c = 0; c < candidates.length; c += 1) {
+      const chunk = candidates[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        if (hasArchive(chunk[i])) targets.push(chunk[i]);
+      }
+    }
+  } else {
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (hasArchive(candidates[i])) targets.push(candidates[i]);
+    }
+  }
   if (targets.length === 0) {
     return;
   }
@@ -171,8 +184,13 @@ export async function verifyArchives(
         target,
         (update) => {
           pendingProbeUpdates.set(target.index, update);
-          // Coalesce rapid intermediate updates; flush on interval so live UI stays fresh.
-          flushBatch({ ...run });
+          // Publish channel-start `running: true` immediately before network I/O
+          // so the active row indicator and `runningArchiveProbeCount` stay live
+          // even when consecutive channels finish within the coalescing window.
+          const needsImmediateStart =
+            update.running &&
+            (update.outcomes.length === 0 || useAppStore.getState().runningArchiveProbeCount === 0);
+          flushBatch({ ...run }, needsImmediateStart);
         },
         shouldCancel,
         abortController.signal,

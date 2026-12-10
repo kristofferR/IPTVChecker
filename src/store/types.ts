@@ -1,4 +1,4 @@
-import type { ScanStatusCounts, ScanUiMetrics } from "../hooks/useScan.helpers";
+import type { ResultChunks, ScanStatusCounts, ScanUiMetrics } from "../hooks/useScan.helpers";
 import type { ArchiveDownload } from "../lib/archiveDownload";
 import type { ArchiveProbeEntry } from "../lib/archiveProbe";
 import type { ArchiveVerifyRun } from "../lib/archiveVerifyRun";
@@ -60,10 +60,10 @@ export interface ScanTelemetry {
 }
 
 export interface ScanCollectionsUpdate {
-  flatResults: ChannelResult[];
+  resultChunks: ResultChunks;
+  resultCount: number;
   resultPositions: Map<number, number>;
   uiMetrics: ScanUiMetrics;
-  resultChunks?: readonly (readonly ChannelResult[])[];
   statusCounts?: ScanStatusCounts;
   resultsVersion?: number;
 }
@@ -81,13 +81,14 @@ export interface ScanRuntimeUpdate {
 }
 
 export interface ScanSlice {
-  flatResults: ChannelResult[];
-  /** Immutable 256-element chunks backing `flatResults`. */
-  resultChunks: readonly (readonly ChannelResult[])[];
+  /** Immutable 256-element chunks holding live scan results (primary store state). */
+  resultChunks: ResultChunks;
+  /** Total number of rows across `resultChunks`. */
+  resultCount: number;
   /** Monotonic counter incremented whenever scan results change. */
   resultsVersion: number;
-  /** Channel index -> position in `flatResults`. Mutated in place as results
-   *  arrive, so subscribe to `flatResults` or `resultsVersion` to observe changes. */
+  /** Channel index -> position in `resultChunks`. Mutated in place as results
+   *  arrive, so subscribe to `resultChunks` or `resultsVersion` to observe changes. */
   resultPositions: Map<number, number>;
   uiMetrics: ScanUiMetrics;
   /** Incremental status & flag tallies maintained in O(batch). */

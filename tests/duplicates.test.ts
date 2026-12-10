@@ -185,10 +185,31 @@ describe("findDuplicateChannelIndices", () => {
       "http://example.com/path with spaces",
       "http://example.com/café/stream.ts",
       "http://xn--bcher-kva.example/stream.ts",
+      "http://example.com//",
+      "http://example.com///?b=2&a=1",
+      "rtsp://example.invalid//",
+      "rtsp://example.invalid///",
+      "rtsp://example.invalid/",
+      "rtsp://example.invalid",
     ];
     for (const url of nonCanonicalEdgeCases) {
       expect(isAlreadyCanonicalHttpUrl(url)).toBe(false);
       expect(canonicalizeUrl(url)).toBe(referenceCanonicalize(url));
     }
+
+    // Non-special multi-trailing-slash URLs collapse to empty path, matching bare host
+    // while keeping single-slash root distinct.
+    expect(canonicalizeUrl("rtsp://example.invalid//")).toBe("rtsp://example.invalid");
+    expect(canonicalizeUrl("rtsp://example.invalid/")).toBe("rtsp://example.invalid/");
+    expect(canonicalizeUrl("http://example.com//")).toBe("http://example.com/");
+    expect(
+      Array.from(
+        findDuplicateChannelIndices([
+          makeResult(0, "rtsp://example.invalid//"),
+          makeResult(1, "rtsp://example.invalid"),
+          makeResult(2, "rtsp://example.invalid/"),
+        ]),
+      ).sort((a, b) => a - b),
+    ).toEqual([0, 1]);
   });
 });

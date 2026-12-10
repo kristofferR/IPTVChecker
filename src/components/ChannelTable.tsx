@@ -34,7 +34,7 @@ import {
 } from "../lib/dispatcharr";
 import { applyOrderChanges, planFix, undoChannels } from "../lib/dispatcharrEdits";
 import type { SortDirection, SortField } from "../lib/filters";
-import { filterResultsShared, sortResults } from "../lib/filters";
+import { filterResultsShared, sortResults, sortResultsWithStaticCache } from "../lib/filters";
 import { formatVideoBitrate, statusLabel } from "../lib/format";
 import { measureUiPerf } from "../lib/perf";
 import { isSingleConnectionPlaylist } from "../lib/playback";
@@ -194,8 +194,10 @@ export function ChannelTable({
   headerPortalRef,
   toolbarHeight,
 }: ChannelTableProps) {
-  const completedResults = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
+  const resultCount = useAppStore((s) => s.resultCount);
   const resultPositions = useAppStore((s) => s.resultPositions);
+  const playlist = useAppStore((s) => s.playlist);
   const duplicateIndices = useAppStore((s) => s.duplicateIndices);
   const groupFilter = useAppStore((s) => s.groupFilter);
   const statusFilter = useAppStore((s) => s.statusFilter);
@@ -216,8 +218,8 @@ export function ChannelTable({
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   const dispatcharrRowStates = useAppStore((s) => s.dispatcharrRowStates);
   const dispatcharrView = useMemo(
-    () => getDispatcharrView(completedResults, dispatcharrOrders),
-    [completedResults, dispatcharrOrders],
+    () => getDispatcharrView(resultChunks, dispatcharrOrders),
+    [resultChunks, dispatcharrOrders],
   );
   const dispatcharrViewRef = useRef(dispatcharrView);
   dispatcharrViewRef.current = dispatcharrView;
@@ -285,15 +287,22 @@ export function ChannelTable({
   const filteredResultsRef = useRef<ChannelResult[]>([]);
   const selectedIndicesRef = useRef(selectedIndices);
   const contextMenuOpenRef = useRef(contextMenuState !== null);
-  const uniquePlaylistCount = useMemo(
-    () =>
-      new Set(
-        completedResults
-          .map((result) => result.playlist.trim())
-          .filter((value) => value.length > 0),
-      ).size,
-    [completedResults],
-  );
+  const uniquePlaylistCount = useMemo(() => {
+    let first: string | null = null;
+    for (let c = 0; c < resultChunks.length; c += 1) {
+      const chunk = resultChunks[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const value = chunk[i].playlist.trim();
+        if (value.length === 0) continue;
+        if (first === null) {
+          first = value;
+        } else if (first !== value) {
+          return 2;
+        }
+      }
+    }
+    return first === null ? 0 : 1;
+  }, [resultChunks]);
   const defaultVisibleColumnOrder = useMemo(
     () =>
       uniquePlaylistCount > 1
@@ -426,7 +435,7 @@ export function ChannelTable({
                 archiveProbes,
               )
             : filterResultsShared(
-                completedResults,
+                resultChunks,
                 search,
                 groupFilter,
                 statusFilter,
@@ -435,14 +444,15 @@ export function ChannelTable({
                 archiveProbes,
               ),
         {
-          rows: completedResults.length,
+          rows: resultCount,
           search: search.length,
           group: groupFilter,
           status: statusFilter,
         },
       ),
     [
-      completedResults,
+      resultChunks,
+      resultCount,
       dispatcharrView,
       search,
       groupFilter,
@@ -459,13 +469,20 @@ export function ChannelTable({
   // stream's, not the primary's.
   const sortRows = useCallback(
     (rows: ChannelResult[]) => {
-      if (!dispatcharrView || sortField !== "catchup") return sortResults(rows, sortField, sortDir);
+      if (!dispatcharrView || sortField !== "catchup") {
+        return sortResultsWithStaticCache(
+          rows,
+          sortField,
+          sortDir,
+          dispatcharrView ? null : playlist,
+        );
+      }
       const archives = rows.map((primary) => archiveTarget(primary.index, primary));
       return sortResults(archives, sortField, sortDir).map((row) =>
         channelPrimary(dispatcharrView, row),
       );
     },
-    [dispatcharrView, sortField, sortDir, archiveTarget],
+    [dispatcharrView, sortField, sortDir, archiveTarget, playlist],
   );
   const sortedResults = useMemo(
     () =>
@@ -1282,24 +1299,30 @@ export function ChannelTable({
       return [contextMenuState.channel];
     }
     const indexSet = new Set(selectionIndices(null, selectedIndices));
-    return completedResults.filter((r) => indexSet.has(r.index)).sort((a, b) => a.index - b.index);
-  }, [selectedIndices, contextMenuState, completedResults]);
+    const source = { resultChunks, positions: resultPositions };
+    const selected: ChannelResult[] = [];
+    for (const idx of indexSet) {
+      const r = resultAtIndex(source, idx);
+      if (r) selected.push(r);
+    }
+    return selected.sort((a, b) => a.index - b.index);
+  }, [selectedIndices, contextMenuState, resultChunks, resultPositions]);
 
   const getSelectedArchives = useCallback((): ChannelResult[] => {
     if (selectedIndices.size <= 1 && contextMenuState) {
       return [contextMenuState.archive];
     }
-    const byIndex = new Map(completedResults.map((result) => [result.index, result]));
+    const source = { resultChunks, positions: resultPositions };
     // Keyed by index: a channel and its own catch-up stream can both be selected.
     const archives = new Map<number, ChannelResult>();
     for (const key of selectedIndices) {
-      const result = byIndex.get(key < 0 ? -key - 1 : key);
+      const result = resultAtIndex(source, key < 0 ? -key - 1 : key);
       if (!result) continue;
       const archive = archiveTarget(key, result);
       archives.set(archive.index, archive);
     }
     return Array.from(archives.values()).sort((a, b) => a.index - b.index);
-  }, [selectedIndices, contextMenuState, completedResults, archiveTarget]);
+  }, [selectedIndices, contextMenuState, resultChunks, resultPositions, archiveTarget]);
 
   const handleBrowseCatchup = useCallback(() => {
     const channel = contextMenuState?.archive;
@@ -1935,10 +1958,7 @@ export function ChannelTable({
             {t(
               scanSelection.length > 0 &&
                 scanSelection.every((idx) => {
-                  const r = resultAtIndex(
-                    { flatResults: completedResults, positions: resultPositions },
-                    idx,
-                  );
+                  const r = resultAtIndex({ resultChunks, positions: resultPositions }, idx);
                   return r != null && r.status !== "pending" && r.status !== "checking";
                 })
                 ? "table.contextMenu.rescanSelected"

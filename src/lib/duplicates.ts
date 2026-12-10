@@ -91,11 +91,14 @@ function decodeUnreservedPercentEncoding(value: string): string {
 }
 
 function normalizePathname(pathname: string): string {
-  let end = pathname.length;
-  while (end > 1 && pathname.charCodeAt(end - 1) === 47) {
-    end -= 1;
+  let withoutTrailingSlash = pathname;
+  if (pathname.length > 1 && pathname.charCodeAt(pathname.length - 1) === 47) {
+    let end = pathname.length - 1;
+    while (end > 0 && pathname.charCodeAt(end - 1) === 47) {
+      end -= 1;
+    }
+    withoutTrailingSlash = pathname.slice(0, end);
   }
-  const withoutTrailingSlash = end === pathname.length ? pathname : pathname.slice(0, end);
   return decodeUnreservedPercentEncoding(withoutTrailingSlash);
 }
 
@@ -344,9 +347,11 @@ export function canonicalizeUrl(url: string): string {
       parsed.password.length === 0 &&
       (nextPathname === parsed.pathname || !nextPathname.includes("/."))
     ) {
+      // WHATWG URL normalizes an empty pathname on special http(s) URLs to "/".
+      const effectivePath = nextPathname.length > 0 ? nextPathname : "/";
       return normalizedQuery.length > 0
-        ? `${parsed.origin}${nextPathname}?${normalizedQuery}`
-        : `${parsed.origin}${nextPathname}`;
+        ? `${parsed.origin}${effectivePath}?${normalizedQuery}`
+        : `${parsed.origin}${effectivePath}`;
     }
 
     if (parsed.hash.length > 0 || trimmed.includes("#")) {
