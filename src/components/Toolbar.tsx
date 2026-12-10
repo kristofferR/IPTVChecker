@@ -14,9 +14,11 @@ import {
   Radar,
   Settings,
 } from "lucide-react";
-import { lazy, memo, type PointerEvent, Suspense, useEffect, useRef, useState } from "react";
+import { memo, type PointerEvent, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
+import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { useAppStore } from "../store";
+import { LazyFeature } from "./FeatureErrorBoundary";
 import {
   SFChevronDown,
   SFClockArrow,
@@ -28,11 +30,10 @@ import {
 } from "./SFSymbols";
 import type { ToolbarProps } from "./ToolbarFull";
 
-const loadToolbarFull = () => import("./ToolbarFull");
-const ToolbarFull = lazy(loadToolbarFull);
+const toolbarFullLazy = createRetryableLazy(() => import("./ToolbarFull"));
 
 export function preloadToolbar(): void {
-  void loadToolbarFull();
+  void toolbarFullLazy.preload();
 }
 
 const toolbarBtn =
@@ -380,8 +381,12 @@ export const Toolbar = memo(function Toolbar(props: ToolbarProps) {
   }
 
   return (
-    <Suspense fallback={fallback}>
-      <ToolbarFull {...props} />
-    </Suspense>
+    <LazyFeature
+      loader={toolbarFullLazy}
+      componentProps={props}
+      featureName="ToolbarFull"
+      suspenseFallback={fallback}
+      errorFallback={fallback}
+    />
   );
 });

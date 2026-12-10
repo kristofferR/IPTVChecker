@@ -184,7 +184,12 @@ export async function runHideVodUpdate({
 
     const restoreAddedRows =
       getStore().dispatcharrAddedRows.length > 0
-        ? (await import("../lib/dispatcharrEdits")).computeRestoredAddedRows
+        ? await import("../lib/dispatcharrEdits")
+            .then((m) => m.computeRestoredAddedRows)
+            .catch((error) => {
+              logger.warn("[Playlist] Failed to load Dispatcharr edit helper:", error);
+              return null;
+            })
         : null;
     if (!isStillCurrent()) {
       return false;
@@ -209,7 +214,8 @@ export async function runHideVodUpdate({
         const visible = visibleIndices!;
         const previousIdentity = s.playlist?.source_identity ?? s.playlist?.file_path;
         const nextIdentity = preview.source_identity ?? preview.file_path;
-        if (previousIdentity !== nextIdentity) {
+        const sourceChanged = previousIdentity !== nextIdentity;
+        if (sourceChanged) {
           clearPlaybackTelemetry();
         }
         const latestNextSelected = s.selectedChannelIndices.filter((index) => visible.has(index));
@@ -226,6 +232,7 @@ export async function runHideVodUpdate({
           archiveProbeGeneration: s.archiveProbeGeneration + 1,
           epgLoadSummary: null,
           playlist: preview,
+          ...(sourceChanged ? { menuExportRequest: null } : {}),
           groupFilter: resolvePreservedGroupFilter(s.groupFilter, preview.groups),
           // The table recounts its rows once some drop out; until then the count
           // only has to stay within what is left.
@@ -243,7 +250,6 @@ export async function runHideVodUpdate({
   } finally {
     resumeProbes();
   }
-
   if (!synced || !isStillCurrent() || !visibleIndices) {
     return false;
   }
@@ -418,9 +424,19 @@ export function usePlaylistSources({
 
         const [restoreAddedRows] = await Promise.all([
           mode === "reapplySourceFilter" && getStore().dispatcharrAddedRows.length > 0
-            ? import("../lib/dispatcharrEdits").then((m) => m.computeRestoredAddedRows)
+            ? import("../lib/dispatcharrEdits")
+                .then((m) => m.computeRestoredAddedRows)
+                .catch((error) => {
+                  logger.warn("[Playlist] Failed to load Dispatcharr edit helper:", error);
+                  return null;
+                })
             : Promise.resolve(null),
-          hasDispatcharrSource(cachedPreview) ? loadDispatcharrModule() : Promise.resolve(null),
+          hasDispatcharrSource(cachedPreview)
+            ? loadDispatcharrModule().catch((error) => {
+                logger.warn("[Playlist] Failed to preload Dispatcharr module:", error);
+                return null;
+              })
+            : Promise.resolve(null),
         ]);
         if (!shouldApply()) {
           return null;
@@ -452,7 +468,8 @@ export function usePlaylistSources({
             void cancelEpgLoads();
             const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
             const nextIdentity = preview.source_identity ?? preview.file_path;
-            if (previousIdentity !== nextIdentity) {
+            const sourceChanged = previousIdentity !== nextIdentity;
+            if (sourceChanged) {
               clearPlaybackTelemetry();
             }
             return {
@@ -461,6 +478,7 @@ export function usePlaylistSources({
               currentSourceDescriptor: descriptor,
               lastAppliedSourceFilter: appliedSourceFilter,
               playlistOpenError: null,
+              ...(sourceChanged ? { menuExportRequest: null } : {}),
               ...(mode === "freshOpen"
                 ? {
                     search: "",

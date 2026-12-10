@@ -846,11 +846,16 @@ export function useScan() {
           return effectiveChannels;
         },
         computeDuplicates: async (effectiveChannels, shouldCancel) => {
-          const { findDuplicateChannelIndicesChunked } = await import("../lib/duplicates");
-          return findDuplicateChannelIndicesChunked(effectiveChannels, {
-            batchSize: 2000,
-            shouldCancel,
-          });
+          try {
+            const { findDuplicateChannelIndicesChunked } = await import("../lib/duplicates");
+            return await findDuplicateChannelIndicesChunked(effectiveChannels, {
+              batchSize: 2000,
+              shouldCancel,
+            });
+          } catch (error) {
+            logger.warn("[useScan] Failed to load duplicate detector:", error);
+            return new Set<number>();
+          }
         },
         onDuplicatesReady: (duplicates) => {
           getStore().applyScanRuntime({ duplicateIndices: duplicates });

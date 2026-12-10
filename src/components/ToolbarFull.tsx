@@ -21,9 +21,7 @@ import {
 } from "lucide-react";
 import type { PointerEvent, RefObject } from "react";
 import {
-  lazy,
   memo,
-  Suspense,
   startTransition,
   useCallback,
   useDeferredValue,
@@ -52,10 +50,12 @@ import {
   filterResultsShared,
   sharedSearchTextCache,
 } from "../lib/filters";
+import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { measureUiPerf } from "../lib/perf";
 import { validateSourceFilterPattern } from "../lib/sourceFilter";
 import type { ChannelResult } from "../lib/types";
 import { useAppStore } from "../store";
+import { LazyFeature } from "./FeatureErrorBoundary";
 import {
   SFChevronDown,
   SFClockArrow,
@@ -69,17 +69,18 @@ import {
   SFStopFill,
 } from "./SFSymbols";
 
-const loadExportMenu = () => import("./ExportMenu");
-const ExportMenu = lazy(() => loadExportMenu().then((m) => ({ default: m.ExportMenu })));
-const DispatcharrFindButton = lazy(() =>
+const exportMenuLazy = createRetryableLazy(() =>
+  import("./ExportMenu").then((m) => ({ default: m.ExportMenu })),
+);
+const dispatcharrFindButtonLazy = createRetryableLazy(() =>
   import("./DispatcharrFindPanel").then((m) => ({ default: m.DispatcharrFindButton })),
 );
-const DispatcharrFixAll = lazy(() =>
+const dispatcharrFixAllLazy = createRetryableLazy(() =>
   import("./DispatcharrFixAll").then((m) => ({ default: m.DispatcharrFixAll })),
 );
 
 export function preloadExportMenu(): void {
-  void loadExportMenu();
+  void exportMenuLazy.preload();
 }
 
 const VERIFY_MODE_STORAGE_KEY = "catchup-verify-mode";
@@ -103,9 +104,17 @@ function storeArchiveVerifyMode(mode: ArchiveVerifyMode): void {
 async function runVerifyArchives(
   targets: Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0],
   mode: ArchiveVerifyMode,
+  expectedGeneration: number,
 ): Promise<void> {
-  const { verifyArchives } = await import("../lib/archiveVerifyRun");
-  await verifyArchives(targets, mode);
+  try {
+    const { verifyArchives } = await import("../lib/archiveVerifyRun");
+    if (useAppStore.getState().archiveProbeGeneration !== expectedGeneration) {
+      return;
+    }
+    await verifyArchives(targets, mode, expectedGeneration);
+  } catch (error) {
+    console.warn("[Toolbar] Failed to load archive verification module:", error);
+  }
 }
 
 export interface ToolbarProps {
@@ -123,6 +132,7 @@ export interface ToolbarProps {
   onOpenSettings: () => void;
   onToggleReport: () => void;
   searchInputRef?: RefObject<HTMLInputElement | null>;
+  pendingSearchFocusRef?: RefObject<boolean>;
 }
 
 const toolbarBtn =
@@ -162,6 +172,7 @@ const ToolbarFull = memo(function ToolbarFull({
   onOpenSettings,
   onToggleReport,
   searchInputRef,
+  pendingSearchFocusRef,
 }: ToolbarProps) {
   // --- Store reads ---
   const platform = useAppStore((s) => s.platform);
@@ -190,6 +201,10 @@ const ToolbarFull = memo(function ToolbarFull({
   const currentSourceDescriptor = useAppStore((s) => s.currentSourceDescriptor);
   const playlistName = useAppStore((s) => s.playlist?.file_name ?? "");
   const playlistPath = useAppStore((s) => s.playlist?.file_path ?? "");
+  const playlistSourceIdentity = useAppStore((s) =>
+    s.playlist ? (s.playlist.source_identity ?? s.playlist.file_path) : null,
+  );
+  const consumeMenuExportRequest = useAppStore((s) => s.consumeMenuExportRequest);
   const groups = useAppStore((s) => s.playlist?.groups ?? EMPTY_GROUPS);
   const selectedIndices = useAppStore((s) => s.selectedChannelIndices);
   const exportDefaultScope = useAppStore((s) => defaultExportScope(s.selectedRowCount));
@@ -394,12 +409,13 @@ const ToolbarFull = memo(function ToolbarFull({
   ]);
   const startVerification = () => {
     setVerifyMenuVisible(false);
+    const expectedGeneration = useAppStore.getState().archiveProbeGeneration;
     if (verifyScope === "all") {
-      void runVerifyArchives(resultChunks, verifyMode);
+      void runVerifyArchives(resultChunks, verifyMode, expectedGeneration);
       return;
     }
     if (verifyScope === "filtered") {
-      void runVerifyArchives(filteredExportResults ?? resultChunks, verifyMode);
+      void runVerifyArchives(filteredExportResults ?? resultChunks, verifyMode, expectedGeneration);
       return;
     }
     const selected = new Set(selectedIndices);
@@ -411,7 +427,7 @@ const ToolbarFull = memo(function ToolbarFull({
         if (selected.has(result.index)) targets.push(result);
       }
     }
-    void runVerifyArchives(targets, verifyMode);
+    void runVerifyArchives(targets, verifyMode, expectedGeneration);
   };
 
   // The table already expands a selected channel to its streams (and keeps a
@@ -696,6 +712,15 @@ const ToolbarFull = memo(function ToolbarFull({
       setScanMenuVisible(false);
     }
   }, [inScanSession, scanDisabledReason]);
+
+  // Honor Cmd/Ctrl+F pressed while lazy ToolbarFull was still loading.
+  useEffect(() => {
+    if (hasPlaylist && pendingSearchFocusRef?.current && searchInputRef?.current) {
+      pendingSearchFocusRef.current = false;
+      searchInputRef.current.focus();
+      searchInputRef.current.select();
+    }
+  }, [hasPlaylist, pendingSearchFocusRef, searchInputRef]);
 
   // Platform-appropriate icons
   const IconOpen = isMac ? SFDocumentViewfinder : FolderOpen;
@@ -1224,23 +1249,29 @@ const ToolbarFull = memo(function ToolbarFull({
           className={`${isMac ? "toolbar-group" : "flex items-center gap-1.5"} ms-auto shrink-0`}
         >
           {hasPlaylist ? (
-            <Suspense fallback={exportButtonFallback}>
-              <ExportMenu
-                scopeCounts={exportScopeCounts}
-                defaultScope={exportDefaultScope}
-                resolveScopeResults={resolveExportScopeResults}
-                playlistName={playlistName}
-                playlistPath={playlistPath}
-                disabled={!hasResults}
-                showButtonText={showButtonText}
-                menuRequest={menuExportRequest}
-                scanState={scanState}
-                isMac={isMac}
-                archiveProbes={archiveProbes}
-                catchupVerdictsAvailable={catchupVerdictsAvailable}
-                onOpenChange={setExportMenuOpen}
-              />
-            </Suspense>
+            <LazyFeature
+              loader={exportMenuLazy}
+              featureName="ExportMenu"
+              suspenseFallback={exportButtonFallback}
+              errorFallback={exportButtonFallback}
+              componentProps={{
+                scopeCounts: exportScopeCounts,
+                defaultScope: exportDefaultScope,
+                resolveScopeResults: resolveExportScopeResults,
+                playlistName,
+                playlistPath,
+                sourceIdentity: playlistSourceIdentity,
+                disabled: !hasResults,
+                showButtonText,
+                menuRequest: menuExportRequest,
+                onConsumeMenuRequest: consumeMenuExportRequest,
+                scanState,
+                isMac,
+                archiveProbes,
+                catchupVerdictsAvailable,
+                onOpenChange: setExportMenuOpen,
+              }}
+            />
           ) : (
             exportButtonFallback
           )}
@@ -1422,23 +1453,30 @@ const ToolbarFull = memo(function ToolbarFull({
             />
           </div>
           {dispatcharrView && dispatcharrConnected && (
-            <Suspense fallback={null}>
-              <div className="flex shrink-0 items-center gap-2">
-                <DispatcharrFindButton view={dispatcharrView} />
-                {visibleDispatcharrPrimaries && (
-                  <DispatcharrFixAll
-                    view={dispatcharrView}
-                    visiblePrimaries={visibleDispatcharrPrimaries}
-                    filtered={
+            <div className="flex shrink-0 items-center gap-2">
+              <LazyFeature
+                loader={dispatcharrFindButtonLazy}
+                featureName="DispatcharrFindButton"
+                silent
+                componentProps={{ view: dispatcharrView }}
+              />
+              {visibleDispatcharrPrimaries && (
+                <LazyFeature
+                  loader={dispatcharrFixAllLazy}
+                  featureName="DispatcharrFixAll"
+                  silent
+                  componentProps={{
+                    view: dispatcharrView,
+                    visiblePrimaries: visibleDispatcharrPrimaries,
+                    filtered:
                       deferredSearch.trim() !== "" ||
                       groupFilter !== "all" ||
-                      statusFilter !== "all"
-                    }
-                    disabled={inScanSession}
-                  />
-                )}
-              </div>
-            </Suspense>
+                      statusFilter !== "all",
+                    disabled: inScanSession,
+                  }}
+                />
+              )}
+            </div>
           )}
         </div>
       )}

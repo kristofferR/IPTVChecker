@@ -17,7 +17,11 @@ export const createPlaylistSlice: StateCreator<AppStore, [], [], PlaylistSlice> 
     const previous = get().playlist;
     const previousIdentity = previous?.source_identity ?? previous?.file_path;
     const nextIdentity = playlist?.source_identity ?? playlist?.file_path;
-    if (previousIdentity !== nextIdentity) clearPlaybackTelemetry();
+    if (previousIdentity !== nextIdentity) {
+      clearPlaybackTelemetry();
+      set({ playlist, menuExportRequest: null });
+      return;
+    }
     set({ playlist });
   },
   setCachedSourcePreview: (cachedSourcePreview) => set({ cachedSourcePreview }),

@@ -1,10 +1,12 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ensureNativeCastStoppedIfUnknown,
   LazyCastActionQueue,
   LazyPlaybackCommandQueue,
   type LazyStreamPlayerController,
 } from "../lib/lazyPlaybackQueue";
 import type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
+import { getCastStatus, stopCast as stopCastCommand } from "../lib/tauri";
 import type { CastMediaRequest, ChannelResult, ChromecastDevice } from "../lib/types";
 import type { UseChromecastResult } from "./useChromecast";
 import type { UseStreamPlayerReturn } from "./useStreamPlayer";
@@ -22,15 +24,18 @@ const EMPTY_DEVICES: ChromecastDevice[] = [];
  * Keeps cold StartScreen completely free of `<video>` creation, Tauri cast/
  * playback listeners, and the ~140 KB playback/telemetry/cast subsystem.
  * Once `activate()` is called (when the inspector sidebar opens OR any play/
- * cast action is triggered), the lazy `PlaybackRuntime` mounts, flushes any
- * queued actions, and drives live updates through `syncRuntime`.
+ * cast action is triggered), the lazy `PlaybackRuntime` mounts, drains queued
+ * actions on a StrictMode-safe async boundary, and drives live updates.
  */
-export function useLazyPlayback() {
+export function useLazyPlayback(sourceIdentity: string | null) {
   const [activated, setActivated] = useState(false);
   const [runtime, setRuntime] = useState<PlaybackRuntimeSnapshot | null>(null);
   const runtimeRef = useRef<PlaybackRuntimeSnapshot | null>(null);
   const playbackQueueRef = useRef<LazyPlaybackCommandQueue | null>(null);
   const castQueueRef = useRef<LazyCastActionQueue | null>(null);
+  const sourceIdentityRef = useRef<string | null>(sourceIdentity);
+  const sourceEpochRef = useRef(0);
+  const nativeCastCheckedRef = useRef(false);
 
   const getPlaybackQueue = useCallback(() => {
     if (!playbackQueueRef.current) {
@@ -46,33 +51,85 @@ export function useLazyPlayback() {
     return castQueueRef.current;
   }, []);
 
+  // Invalidate queued source-bound playback/cast commands whenever the active
+  // playlist source switches or closes before PlaybackRuntime finishes loading.
+  useEffect(() => {
+    if (sourceIdentityRef.current === sourceIdentity) return;
+    sourceIdentityRef.current = sourceIdentity;
+    sourceEpochRef.current += 1;
+    const epoch = sourceEpochRef.current;
+    playbackQueueRef.current?.invalidateSource(epoch);
+    castQueueRef.current?.invalidateSource(epoch);
+  }, [sourceIdentity]);
+
   const activate = useCallback(() => {
     setActivated((prev) => (prev ? prev : true));
   }, []);
 
-  const syncRuntime = useCallback(
-    (next: PlaybackRuntimeSnapshot | null) => {
-      runtimeRef.current = next;
-      setRuntime(next);
-      if (next) {
-        getPlaybackQueue().flush(next.streamPlayer);
-        getCastQueue().flush(next.chromecast);
-      }
-    },
-    [getCastQueue, getPlaybackQueue],
-  );
+  const syncRuntime = useCallback((next: PlaybackRuntimeSnapshot | null) => {
+    runtimeRef.current = next;
+    setRuntime(next);
+  }, []);
+
+  const drainQueuedCommands = useCallback(() => {
+    const live = runtimeRef.current;
+    if (!live) return;
+    const epoch = sourceEpochRef.current;
+    playbackQueueRef.current?.flush(live.streamPlayer, epoch);
+    castQueueRef.current?.flush(live.chromecast, epoch);
+  }, []);
+
+  const failPendingCommands = useCallback((error: unknown) => {
+    runtimeRef.current = null;
+    setRuntime(null);
+    setActivated(false);
+    playbackQueueRef.current?.clear();
+    castQueueRef.current?.failAll(error);
+  }, []);
+
+  const ensureNativeCastStoppedBeforeAction = useCallback(async () => {
+    const castStatusKnown =
+      nativeCastCheckedRef.current || Boolean(runtimeRef.current?.chromecast.statusSynced);
+    if (castStatusKnown) return false;
+    const stopped = await ensureNativeCastStoppedIfUnknown({
+      castStatusKnown: false,
+      getCastStatus,
+      stopCast: stopCastCommand,
+    });
+    nativeCastCheckedRef.current = true;
+    return stopped;
+  }, []);
 
   const play = useCallback(
     (result: ChannelResult) => {
       const live = runtimeRef.current?.streamPlayer;
-      if (live) {
+      const castStatusKnown =
+        nativeCastCheckedRef.current || Boolean(runtimeRef.current?.chromecast.statusSynced);
+      if (live && castStatusKnown) {
         live.play(result);
         return;
       }
-      getPlaybackQueue().enqueue({ kind: "play", result });
-      activate();
+      const epoch = sourceEpochRef.current;
+      const dispatch = () => {
+        if (sourceEpochRef.current !== epoch) return;
+        const currentLive = runtimeRef.current?.streamPlayer;
+        if (currentLive) {
+          currentLive.play(result);
+          return;
+        }
+        getPlaybackQueue().enqueue({ kind: "play", result, sourceEpoch: epoch });
+        activate();
+      };
+      if (!castStatusKnown) {
+        activate();
+        void ensureNativeCastStoppedBeforeAction()
+          .catch(() => false)
+          .then(dispatch);
+        return;
+      }
+      dispatch();
     },
-    [activate, getPlaybackQueue],
+    [activate, ensureNativeCastStoppedBeforeAction, getPlaybackQueue],
   );
 
   const retry = useCallback(
@@ -82,7 +139,7 @@ export function useLazyPlayback() {
         live.retry(result);
         return;
       }
-      getPlaybackQueue().enqueue({ kind: "retry", result });
+      getPlaybackQueue().enqueue({ kind: "retry", result, sourceEpoch: sourceEpochRef.current });
       activate();
     },
     [activate, getPlaybackQueue],
@@ -91,14 +148,33 @@ export function useLazyPlayback() {
   const playArchive = useCallback(
     (result: ChannelResult, options: ArchivePlayOptions) => {
       const live = runtimeRef.current?.streamPlayer;
-      if (live) {
+      const castStatusKnown =
+        nativeCastCheckedRef.current || Boolean(runtimeRef.current?.chromecast.statusSynced);
+      if (live && castStatusKnown) {
         live.playArchive(result, options);
         return;
       }
-      getPlaybackQueue().enqueue({ kind: "playArchive", result, options });
-      activate();
+      const epoch = sourceEpochRef.current;
+      const dispatch = () => {
+        if (sourceEpochRef.current !== epoch) return;
+        const currentLive = runtimeRef.current?.streamPlayer;
+        if (currentLive) {
+          currentLive.playArchive(result, options);
+          return;
+        }
+        getPlaybackQueue().enqueue({ kind: "playArchive", result, options, sourceEpoch: epoch });
+        activate();
+      };
+      if (!castStatusKnown) {
+        activate();
+        void ensureNativeCastStoppedBeforeAction()
+          .catch(() => false)
+          .then(dispatch);
+        return;
+      }
+      dispatch();
     },
-    [activate, getPlaybackQueue],
+    [activate, ensureNativeCastStoppedBeforeAction, getPlaybackQueue],
   );
 
   const resumeArchive = useCallback(
@@ -108,7 +184,11 @@ export function useLazyPlayback() {
         live.resumeArchive(session);
         return;
       }
-      getPlaybackQueue().enqueue({ kind: "resumeArchive", session });
+      getPlaybackQueue().enqueue({
+        kind: "resumeArchive",
+        session,
+        sourceEpoch: sourceEpochRef.current,
+      });
       activate();
     },
     [activate, getPlaybackQueue],
@@ -121,7 +201,11 @@ export function useLazyPlayback() {
         live.seekArchive(toEpochS);
         return;
       }
-      getPlaybackQueue().enqueue({ kind: "seekArchive", toEpochS });
+      getPlaybackQueue().enqueue({
+        kind: "seekArchive",
+        toEpochS,
+        sourceEpoch: sourceEpochRef.current,
+      });
     },
     [getPlaybackQueue],
   );
@@ -132,7 +216,7 @@ export function useLazyPlayback() {
       live.goLive();
       return;
     }
-    getPlaybackQueue().enqueue({ kind: "goLive" });
+    getPlaybackQueue().enqueue({ kind: "goLive", sourceEpoch: sourceEpochRef.current });
   }, [getPlaybackQueue]);
 
   const stop = useCallback((options?: { preserveArchiveSession?: boolean }) => {
@@ -155,7 +239,11 @@ export function useLazyPlayback() {
         return;
       }
       if (session !== null || (playbackQueueRef.current && playbackQueueRef.current.length > 0)) {
-        getPlaybackQueue().enqueue({ kind: "setArchiveSession", session });
+        getPlaybackQueue().enqueue({
+          kind: "setArchiveSession",
+          session,
+          sourceEpoch: sourceEpochRef.current,
+        });
       }
     },
     [getPlaybackQueue],
@@ -167,7 +255,7 @@ export function useLazyPlayback() {
       live.togglePause();
       return;
     }
-    getPlaybackQueue().enqueue({ kind: "togglePause" });
+    getPlaybackQueue().enqueue({ kind: "togglePause", sourceEpoch: sourceEpochRef.current });
   }, [getPlaybackQueue]);
 
   const setVolume = useCallback(
@@ -209,7 +297,7 @@ export function useLazyPlayback() {
         return;
       }
       activate();
-      await getCastQueue().enqueueCast(device, request);
+      await getCastQueue().enqueueCast(device, request, sourceEpochRef.current);
     },
     [activate, getCastQueue],
   );
@@ -275,6 +363,7 @@ export function useLazyPlayback() {
       discovering: liveCast?.discovering ?? false,
       session: liveCast?.session ?? null,
       error: liveCast?.error ?? null,
+      statusSynced: liveCast?.statusSynced ?? false,
       refreshDevices,
       cast,
       stop: stopCast,
@@ -286,6 +375,9 @@ export function useLazyPlayback() {
     activated,
     activate,
     syncRuntime,
+    drainQueuedCommands,
+    failPendingCommands,
+    ensureNativeCastStoppedBeforeAction,
     streamPlayer,
     baseChromecast,
   };

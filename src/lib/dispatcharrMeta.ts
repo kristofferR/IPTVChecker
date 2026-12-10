@@ -275,10 +275,15 @@ export function getLoadedDispatcharrModule(): DispatcharrModule | null {
 export function loadDispatcharrModule(): Promise<DispatcharrModule> {
   if (loadedDispatcharrModule) return Promise.resolve(loadedDispatcharrModule);
   if (!dispatcharrModulePromise) {
-    dispatcharrModulePromise = import("./dispatcharr").then((mod) => {
-      loadedDispatcharrModule = mod;
-      return mod;
-    });
+    dispatcharrModulePromise = import("./dispatcharr")
+      .then((mod) => {
+        loadedDispatcharrModule = mod;
+        return mod;
+      })
+      .catch((error) => {
+        dispatcharrModulePromise = null;
+        throw error;
+      });
   }
   return dispatcharrModulePromise;
 }

@@ -220,6 +220,7 @@ export interface OpenSourceDialogState {
 export interface MenuExportRequest {
   id: number;
   action: "csv" | "split" | "renamed" | "m3u" | "scanlog";
+  sourceIdentity?: string | null;
 }
 
 export type { UpdateNotice, UpdatePhase } from "../lib/updateState";
@@ -282,6 +283,7 @@ export interface UiSlice {
   ) => void;
   setMenuExportRequest: (request: MenuExportRequest | null) => void;
   queueMenuExportRequest: (action: MenuExportRequest["action"]) => void;
+  consumeMenuExportRequest: (id: number) => void;
   setUpdateNotice: (notice: UpdateNotice | null) => void;
   setUpdatePhase: (phase: UpdatePhase) => void;
   setAppVersion: (version: string) => void;
