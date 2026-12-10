@@ -1,3 +1,5 @@
+import { registerPlaybackTelemetryReset } from "./playbackTelemetryBridge";
+
 /** Bounded, framework-independent playback observations. No stream URLs are retained. */
 export const PLAYBACK_SAMPLE_LIMIT = 600;
 export const PLAYBACK_EVENT_LIMIT = 200;
@@ -499,3 +501,4 @@ export class PlaybackTelemetryStore {
   }
 }
 export const playbackTelemetry = new PlaybackTelemetryStore();
+registerPlaybackTelemetryReset(() => playbackTelemetry.clear());

@@ -3,9 +3,10 @@
 // recovery-window math, and live-buffer resync/rate policy. Keep this module
 // free of React and player-instance side effects so it stays unit-testable.
 import { formatCount, type MessageKey, t } from "../i18n";
-import type { ContentType, PlaylistPreview, StreamingProxy } from "./types";
+import type { StreamMetadata } from "./playbackMeta";
+import type { ContentType, StreamingProxy } from "./types";
 
-export type PlayerState = "idle" | "loading" | "playing" | "error";
+export { isSingleConnectionPlaylist, type PlayerState, type StreamMetadata } from "./playbackMeta";
 export type StreamType = "hls" | "mpegts" | "unknown";
 export type PlaybackStartMode = "manual" | "recovery";
 
@@ -44,21 +45,6 @@ export type PlaybackRecoveryDecision =
   | PlaybackRecoveryDecisionFinish
   | PlaybackRecoveryDecisionIgnore;
 
-export interface StreamMetadata {
-  width: number | null;
-  height: number | null;
-  resolution: string | null;
-  codec: string | null;
-  fps: number | null;
-  latencyMs: number | null;
-  hdrFormat: string | null;
-  videoBitrate: string | null;
-  audioCodec: string | null;
-  audioBitrate: string | null;
-  audioChannelLayout: string | null;
-  audioOnly: boolean;
-}
-
 export function resolveAudioChannelLayout(
   channels: string | number | null | undefined,
 ): string | null {
@@ -82,20 +68,6 @@ export function resolveHlsHdrFormat(
   if (videoRange === "PQ") return "HDR10";
   if (videoRange === "HLG") return "HLG";
   return null;
-}
-
-export function isSingleConnectionPlaylist(
-  playlist: Pick<
-    PlaylistPreview,
-    "single_provider" | "xtream_max_connections" | "dispatcharr_limited_accounts"
-  > | null,
-): boolean {
-  if (!playlist) return false;
-  if (playlist.dispatcharr_limited_accounts) return true;
-  if (playlist.xtream_max_connections != null) {
-    return playlist.xtream_max_connections === 1;
-  }
-  return playlist.single_provider;
 }
 
 export function areStreamMetadataEqual(

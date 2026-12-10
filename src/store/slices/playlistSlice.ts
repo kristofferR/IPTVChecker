@@ -1,5 +1,5 @@
 import type { StateCreator } from "zustand";
-import { playbackTelemetry } from "../../lib/playbackTelemetry";
+import { clearPlaybackTelemetry } from "../../lib/playbackTelemetryBridge";
 import type { AppStore, PlaylistSlice } from "../types";
 
 export const createPlaylistSlice: StateCreator<AppStore, [], [], PlaylistSlice> = (set, get) => ({
@@ -17,7 +17,7 @@ export const createPlaylistSlice: StateCreator<AppStore, [], [], PlaylistSlice> 
     const previous = get().playlist;
     const previousIdentity = previous?.source_identity ?? previous?.file_path;
     const nextIdentity = playlist?.source_identity ?? playlist?.file_path;
-    if (previousIdentity !== nextIdentity) playbackTelemetry.clear();
+    if (previousIdentity !== nextIdentity) clearPlaybackTelemetry();
     set({ playlist });
   },
   setCachedSourcePreview: (cachedSourcePreview) => set({ cachedSourcePreview }),

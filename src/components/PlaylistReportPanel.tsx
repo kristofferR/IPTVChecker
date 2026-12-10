@@ -17,7 +17,7 @@ import { summarizeEpgCoverage } from "../lib/epgCoverage";
 import { formatNumber } from "../lib/format";
 import { summarizeLanguageDistribution } from "../lib/languageDistribution";
 import { logger } from "../lib/logger";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import {
   computePlaylistReportMetrics,
   quickselectMedianInPlace,

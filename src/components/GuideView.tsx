@@ -39,7 +39,7 @@ import {
   programmePlaybackAvailability,
   setInlineScrollOffset,
 } from "../lib/guideProgrammes";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { isInputLikeTarget } from "../lib/shortcuts";
 import { dayLabel, startOfDayEpochS, timeLabel } from "../lib/timeFormat";

@@ -45,6 +45,7 @@ import {
   tryConvertToXtreamHls,
   xtreamTimeshiftTsVariant,
 } from "../lib/playback";
+import type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
 import { observePlayback, type PlaybackObserver } from "../lib/playbackObserver";
 import { confirmPlaybackStarted } from "../lib/playbackStartup";
 import {
@@ -69,27 +70,7 @@ import { useAppStore } from "../store";
 // alongside the hook. The implementation lives in lib/playback.
 export { MAX_PLAYBACK_RECOVERY_ATTEMPTS } from "../lib/playback";
 
-/** Active catch-up playback: which channel, where in its archive, and the
- * seekable window. Present only while playing an archive URL. */
-export interface ArchiveSession {
-  baseResult: ChannelResult;
-  /** Exact synthetic URL currently loaded by the player. */
-  url: string;
-  /** Where the current archive URL starts, epoch seconds. */
-  startEpochS: number;
-  /** Earliest seekable point (programme start or the picked time). */
-  windowStartEpochS: number;
-  /** Latest seekable point (programme end, clamped to launch time). */
-  windowEndEpochS: number;
-  title: string | null;
-}
-
-export interface ArchivePlayOptions {
-  startEpochS: number;
-  /** Programme end; defaults to now (watch from start up to live edge). */
-  endEpochS?: number;
-  title?: string;
-}
+export type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
 
 export interface UseStreamPlayerReturn {
   playerState: PlayerState;

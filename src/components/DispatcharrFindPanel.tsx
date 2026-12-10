@@ -16,7 +16,7 @@ import {
 } from "../lib/dispatcharr";
 import { linkStreams } from "../lib/dispatcharrEdits";
 import { errorToString } from "../lib/errors";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { cancelQuickCheck, dispatcharrFindStreams, dispatcharrProbeStreams } from "../lib/tauri";
 import type {

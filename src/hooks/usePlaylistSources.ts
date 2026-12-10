@@ -3,13 +3,17 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatCount, t } from "../i18n";
 import { applyXtreamArchiveUpdates, applyXtreamArchiveUpdatesToPreview } from "../lib/archive";
-import { cancelArchiveProbes, suspendArchiveProbes } from "../lib/archiveProbe";
-import { apiKeyFingerprint, normalizeDispatcharrServer } from "../lib/dispatcharr";
-import { computeRestoredAddedRows } from "../lib/dispatcharrEdits";
+import { suspendArchiveProbes } from "../lib/archiveProbe";
+import {
+  apiKeyFingerprint,
+  hasDispatcharrSource,
+  loadDispatcharrModule,
+  normalizeDispatcharrServer,
+} from "../lib/dispatcharrMeta";
 import { cancelEpgLoads } from "../lib/epgLoader";
 import { errorToString, formatPlaylistOpenError, formatSourceReloadError } from "../lib/errors";
 import { logger } from "../lib/logger";
-import { playbackTelemetry } from "../lib/playbackTelemetry";
+import { clearPlaybackTelemetry } from "../lib/playbackTelemetryBridge";
 import {
   parseDispatcharrRecent,
   parseXtreamRecent,
@@ -60,6 +64,12 @@ import type { SyncFromPlaylistOptions } from "./useScan";
 
 // Non-reactive store access for writes inside callbacks/effects.
 const getStore = () => useAppStore.getState();
+
+async function cancelRunningArchiveProbes(): Promise<void> {
+  if (getStore().runningArchiveProbeCount === 0) return;
+  const { cancelArchiveProbes } = await import("../lib/archiveProbe");
+  await cancelArchiveProbes();
+}
 
 type SourceLoadMode = "freshOpen" | "reapplySourceFilter";
 
@@ -172,6 +182,14 @@ export async function runHideVodUpdate({
       return false;
     }
 
+    const restoreAddedRows =
+      getStore().dispatcharrAddedRows.length > 0
+        ? (await import("../lib/dispatcharrEdits")).computeRestoredAddedRows
+        : null;
+    if (!isStillCurrent()) {
+      return false;
+    }
+
     synced = await syncFromPlaylist([], true, isStillCurrent, {
       resolveChannels: () => {
         const latest = getStore();
@@ -183,14 +201,16 @@ export async function runHideVodUpdate({
         visibleIndices = new Set(nextPreview.channels.map((channel) => channel.index));
         return nextPreview.channels;
       },
-      extraRows: (base) => computeRestoredAddedRows(base, getStore().dispatcharrAddedRows),
+      extraRows: restoreAddedRows
+        ? (base) => restoreAddedRows(base, getStore().dispatcharrAddedRows)
+        : undefined,
       buildCommitPatch: (s) => {
         const preview = nextPreview!;
         const visible = visibleIndices!;
         const previousIdentity = s.playlist?.source_identity ?? s.playlist?.file_path;
         const nextIdentity = preview.source_identity ?? preview.file_path;
         if (previousIdentity !== nextIdentity) {
-          playbackTelemetry.clear();
+          clearPlaybackTelemetry();
         }
         const latestNextSelected = s.selectedChannelIndices.filter((index) => visible.has(index));
         const latestNextRowCount =
@@ -387,11 +407,21 @@ export function usePlaylistSources({
       const initStartedAt = performance.now();
       let initialized = false;
       try {
-        await cancelArchiveProbes();
+        await cancelRunningArchiveProbes();
         if (!shouldApply()) {
           return null;
         }
         await cancelEpgLoads();
+        if (!shouldApply()) {
+          return null;
+        }
+
+        const [restoreAddedRows] = await Promise.all([
+          mode === "reapplySourceFilter" && getStore().dispatcharrAddedRows.length > 0
+            ? import("../lib/dispatcharrEdits").then((m) => m.computeRestoredAddedRows)
+            : Promise.resolve(null),
+          hasDispatcharrSource(cachedPreview) ? loadDispatcharrModule() : Promise.resolve(null),
+        ]);
         if (!shouldApply()) {
           return null;
         }
@@ -411,10 +441,9 @@ export function usePlaylistSources({
             );
             return committedPreview.channels;
           },
-          extraRows:
-            mode === "reapplySourceFilter"
-              ? (base) => computeRestoredAddedRows(base, getStore().dispatcharrAddedRows)
-              : undefined,
+          extraRows: restoreAddedRows
+            ? (base) => restoreAddedRows(base, getStore().dispatcharrAddedRows)
+            : undefined,
           buildCommitPatch: (state) => {
             const preview = committedPreview!;
             committedSourceGenerationRef.current += 1;
@@ -424,7 +453,7 @@ export function usePlaylistSources({
             const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
             const nextIdentity = preview.source_identity ?? preview.file_path;
             if (previousIdentity !== nextIdentity) {
-              playbackTelemetry.clear();
+              clearPlaybackTelemetry();
             }
             return {
               playlist: preview,
@@ -682,7 +711,7 @@ export function usePlaylistSources({
 
         if (mode === "freshOpen") {
           invalidatePendingArchivePlayback();
-          await cancelArchiveProbes();
+          await cancelRunningArchiveProbes();
           if (!isCurrentLoad()) {
             return supersededResult();
           }
@@ -743,7 +772,7 @@ export function usePlaylistSources({
       hideVodContent,
       isCurrentHideVod: () => hideVodToggleGenerationRef.current === toggleGeneration,
       isCurrentSourceLoad: () => committedSourceGenerationRef.current === committedGeneration,
-      cancelProbes: cancelArchiveProbes,
+      cancelProbes: cancelRunningArchiveProbes,
       syncFromPlaylist,
     });
   }, [hideVodContent, invalidatePendingArchivePlayback, settingsHydrated, syncFromPlaylist]);
