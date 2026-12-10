@@ -304,8 +304,17 @@ export function DispatcharrFindPanel() {
   };
 
   const probe = async () => {
-    const target = dispatcharrTarget(getStore().playlist);
-    if (scanning || playing || unprobed.length === 0 || !target) return;
+    const liveState = getStore();
+    const target = dispatcharrTarget(liveState.playlist);
+    const livePlaying =
+      isSingleConnectionPlaylist(liveState.playlist) &&
+      (liveState.playIntentActive ||
+        liveState.castActive ||
+        liveState.externalPlaybackActive ||
+        liveState.externalLaunchPendingCount > 0);
+    if (isScanActive(liveState.scanState) || livePlaying || unprobed.length === 0 || !target) {
+      return;
+    }
     const requestId = `find-${channel.channelId}-${Date.now()}`;
     requestRef.current = requestId;
     setProbing(true);
