@@ -20,7 +20,7 @@ export function useDispatcharrStatsPush() {
     let previous = useAppStore.getState().scanState;
     // Result objects from before the scan: only rows the scan replaced are
     // pushed, so a partial rescan does not re-date older results.
-    let before: ReadonlySet<ChannelResult> = new Set();
+    let before: ReadonlySet<ChannelResult> | null = null;
     let startedAt = Date.now();
     return useAppStore.subscribe((state) => {
       const { scanState } = state;
@@ -28,21 +28,33 @@ export function useDispatcharrStatsPush() {
       const was = previous;
       previous = scanState;
       if (scanState === "scanning" && was !== "paused") {
-        before = new Set(state.flatResults);
+        // Only snapshot pre-scan rows when Dispatcharr stats push is actually
+        // active for this source; avoids pinning 50k objects on plain playlists.
+        const shouldTrack =
+          state.settings.dispatcharr_write_stats &&
+          isDispatcharrPreview(state.playlist) &&
+          dispatcharrTarget(state.playlist) !== null;
+        before = shouldTrack ? new Set(state.flatResults) : null;
         startedAt = Date.now();
         return;
       }
+      if (scanState === "cancelled" || scanState === "idle") {
+        before = null;
+        return;
+      }
       if (scanState !== "complete") return;
+      const snapshot = before;
+      before = null;
       const target = dispatcharrTarget(state.playlist);
       if (
+        !snapshot ||
         !state.settings.dispatcharr_write_stats ||
         !target ||
         !isDispatcharrPreview(state.playlist)
       ) {
         return;
       }
-      const scanned = state.flatResults.filter((result) => !before.has(result));
-      before = new Set();
+      const scanned = state.flatResults.filter((result) => !snapshot.has(result));
       const scanStartedAt = startedAt;
       pushQueue = pushQueue.then(() => pushStats(target, scanned, scanStartedAt));
     });

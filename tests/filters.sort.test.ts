@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { sortResults } from "../src/lib/filters";
-import type { ChannelResult } from "../src/lib/types";
+import { sortResults, sortResultsWithStaticCache } from "../src/lib/filters";
+import type { ChannelResult, ChannelStatus } from "../src/lib/types";
 
 function makeResult(
   index: number,
@@ -106,5 +106,97 @@ describe("sortResults bitrate/audio determinism", () => {
 
     const sorted = sortResults(withLayouts, "audio_layout", "asc");
     expect(sorted.map((result) => result.index)).toEqual([11, 13, 10, 12]);
+  });
+
+  it("handles fractional precision fallback and non-monotonic indices for bitrate sort", () => {
+    const input = [
+      makeResult(10, "128.25 kbps", null),
+      makeResult(2, "128.5 kbps", null),
+      makeResult(7, "128.25 kbps", null),
+      makeResult(1, null, null),
+      makeResult(9, null, null),
+    ];
+    expect(sortResults(input, "bitrate", "asc").map((r) => r.index)).toEqual([7, 10, 2, 1, 9]);
+    expect(sortResults(input, "bitrate", "desc").map((r) => r.index)).toEqual([2, 10, 7, 9, 1]);
+  });
+
+  it("sorts resolution, status, codec, error, and hdr deterministically in both directions", () => {
+    const rows: ChannelResult[] = [
+      {
+        ...makeResult(0, null, null),
+        status: "dead" as ChannelStatus,
+        resolution: "720p",
+        codec: "H264",
+        error_reason: "Timeout",
+        hdr_format: "HLG",
+      },
+      {
+        ...makeResult(1, null, null),
+        status: "alive" as ChannelStatus,
+        resolution: "4K",
+        codec: null,
+        error_reason: "   ",
+        hdr_format: null,
+      },
+      {
+        ...makeResult(2, null, null),
+        status: "placeholder" as ChannelStatus,
+        resolution: "720p",
+        codec: "AV1",
+        error_reason: "HTTP 502",
+        hdr_format: "HDR10",
+      },
+      {
+        ...makeResult(3, null, null),
+        status: "alive" as ChannelStatus,
+        resolution: null,
+        codec: "H264",
+        error_reason: null,
+        hdr_format: "HDR10",
+      },
+    ];
+
+    expect(sortResults(rows, "resolution", "asc").map((r) => r.index)).toEqual([1, 0, 2, 3]);
+    expect(sortResults(rows, "resolution", "desc").map((r) => r.index)).toEqual([3, 0, 2, 1]);
+
+    expect(sortResults(rows, "status", "asc").map((r) => r.index)).toEqual([1, 3, 2, 0]);
+    expect(sortResults(rows, "status", "desc").map((r) => r.index)).toEqual([0, 2, 1, 3]);
+
+    expect(sortResults(rows, "codec", "asc").map((r) => r.index)).toEqual([2, 0, 3, 1]);
+    expect(sortResults(rows, "codec", "desc").map((r) => r.index)).toEqual([3, 0, 2, 1]);
+
+    expect(sortResults(rows, "error", "asc").map((r) => r.index)).toEqual([2, 0, 1, 3]);
+    expect(sortResults(rows, "error", "desc").map((r) => r.index)).toEqual([0, 2, 3, 1]);
+
+    expect(sortResults(rows, "hdr", "asc").map((r) => r.index)).toEqual([2, 3, 0, 1]);
+    expect(sortResults(rows, "hdr", "desc").map((r) => r.index)).toEqual([0, 3, 2, 1]);
+  });
+
+  it("re-projects static sort permutations across scan flushes and invalidates on subset change", () => {
+    const owner = {};
+    const flush1: ChannelResult[] = [
+      { ...makeResult(0, null, null), name: "Zulu", status: "pending" },
+      { ...makeResult(1, null, null), name: "Alpha", status: "pending" },
+      { ...makeResult(2, null, null), name: "Mike", status: "pending" },
+    ];
+    const sorted1 = sortResultsWithStaticCache(flush1, "name", "asc", owner);
+    expect(sorted1.map((r) => r.name)).toEqual(["Alpha", "Mike", "Zulu"]);
+
+    const flush2: ChannelResult[] = [
+      flush1[0],
+      { ...flush1[1], status: "alive", latency_ms: 95 },
+      flush1[2],
+    ];
+    const sorted2 = sortResultsWithStaticCache(flush2, "name", "asc", owner);
+    expect(sorted2.map((r) => r.name)).toEqual(["Alpha", "Mike", "Zulu"]);
+    expect(sorted2[0].status).toBe("alive");
+    expect(sorted2[0].latency_ms).toBe(95);
+
+    // Filtered subset has different length/indices -> recomputes cleanly.
+    const subset = [flush2[0], flush2[2]];
+    expect(sortResultsWithStaticCache(subset, "name", "asc", owner).map((r) => r.name)).toEqual([
+      "Mike",
+      "Zulu",
+    ]);
   });
 });

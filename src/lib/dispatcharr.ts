@@ -41,36 +41,37 @@ export interface DispatcharrStreamRef {
   channelStreams: number[] | null;
 }
 
+const DISPATCHARR_ENDPOINTS: Array<[string, string[]]> = [
+  ["/proxy/", ["ts/", "hls/", "vod/"]],
+  ["/output/", ["m3u", "epg"]],
+  [
+    "/api/",
+    [
+      "channels/",
+      "m3u/",
+      "epg/",
+      "accounts/",
+      "core/",
+      "hdhr/",
+      "vod/",
+      "catchup/",
+      "connect/",
+      "plugins/",
+      "schema/",
+    ],
+  ],
+];
+
 /** Where a pasted Dispatcharr endpoint ("/proxy/ts/...", "/output/m3u",
  *  "/api/channels/...", or a bare trailing "/api") starts in a URL path. A
  *  segment such as "/api/" not followed by a Dispatcharr endpoint belongs to
  *  a reverse-proxy prefix ("/api/dispatcharr") and is kept. Mirrors the
  *  backend. */
 function dispatcharrEndpointStart(path: string): number | null {
-  const endpoints: Array<[string, string[]]> = [
-    ["/proxy/", ["ts/", "hls/", "vod/"]],
-    ["/output/", ["m3u", "epg"]],
-    [
-      "/api/",
-      [
-        "channels/",
-        "m3u/",
-        "epg/",
-        "accounts/",
-        "core/",
-        "hdhr/",
-        "vod/",
-        "catchup/",
-        "connect/",
-        "plugins/",
-        "schema/",
-      ],
-    ],
-  ];
   // Trailing slash so a path ending in a marker ("/dispatcharr/api") matches.
   const lower = `${path.toLowerCase()}/`;
   let start: number | null = null;
-  for (const [marker, next] of endpoints) {
+  for (const [marker, next] of DISPATCHARR_ENDPOINTS) {
     for (let at = lower.indexOf(marker); at >= 0; at = lower.indexOf(marker, at + 1)) {
       const rest = lower.slice(at + marker.length);
       // Only slashes left: a bare "/api/" ending the URL.
@@ -98,12 +99,47 @@ export function normalizeDispatcharrServer(value: string): string | null {
   }
 }
 
-function extinfAttribute(extinfLine: string, key: string): string | null {
-  const match = new RegExp(`\\s${key}="((?:\\\\.|[^"\\\\])*)"`).exec(extinfLine);
-  return match ? match[1].replace(/\\(.)/g, "$1") : null;
+const ADDED_ATTR = "x-dispatcharr-added";
+const DISPATCHARR_ATTR_PREFIX = "x-dispatcharr-";
+const DISPATCHARR_ATTR_PREFIX_LEN = DISPATCHARR_ATTR_PREFIX.length;
+
+function isWhitespaceCode(code: number): boolean {
+  return (
+    code === 32 ||
+    (code >= 9 && code <= 13) ||
+    (code >= 160 && /\s/.test(String.fromCharCode(code)))
+  );
 }
 
-const ADDED_ATTR = "x-dispatcharr-added";
+function parseStrictInt(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const value = Number(trimmed);
+  return Number.isInteger(value) ? value : null;
+}
+
+function parseChannelStreamsList(raw: string): number[] {
+  const out: number[] = [];
+  const len = raw.length;
+  let start = 0;
+  while (start <= len) {
+    const comma = raw.indexOf(",", start);
+    const end = comma === -1 ? len : comma;
+    if (end > start) {
+      const token = raw.slice(start, end).trim();
+      if (token.length > 0) {
+        const value = Number(token);
+        if (Number.isInteger(value)) {
+          out.push(value);
+        }
+      }
+    }
+    if (comma === -1) break;
+    start = comma + 1;
+  }
+  return out;
+}
 
 /** A candidate's row as linked to `channel` this session: titled and grouped
  *  like the channel's other rows, and marked as added. */
@@ -144,8 +180,9 @@ export function unlinkedStreams(
 ): DispatcharrStreamEntry[] {
   const seen = new Set(channel.order);
   const entries: DispatcharrStreamEntry[] = [];
-  for (const result of results) {
-    const ref = cachedIds(result.extinf_line);
+  for (let i = 0; i < results.length; i += 1) {
+    const result = results[i];
+    const ref = cachedDispatcharrIdsForResult(result);
     if (!ref || ref.empty || ref.channelId !== channel.channelId || seen.has(ref.streamId)) {
       continue;
     }
@@ -155,35 +192,150 @@ export function unlinkedStreams(
   return entries;
 }
 
+/**
+ * Single-pass scanner for `x-dispatcharr-*` EXTINF attributes. Avoids compiling
+ * 12 per-key regexes per line while preserving exact quote-unescaping and
+ * first-match semantics.
+ */
 export function parseDispatcharrIds(extinfLine: string): DispatcharrStreamRef | null {
-  if (!extinfLine.includes("x-dispatcharr-stream-id")) return null;
-  const number = (key: string) => {
-    const raw = extinfAttribute(extinfLine, key);
-    const value = raw === null || raw.trim() === "" ? Number.NaN : Number(raw);
-    return Number.isInteger(value) ? value : null;
-  };
-  const channelId = number("x-dispatcharr-channel-id");
-  const streamId = number("x-dispatcharr-stream-id");
+  let pos = extinfLine.indexOf(DISPATCHARR_ATTR_PREFIX);
+  if (pos === -1) return null;
+
+  const len = extinfLine.length;
+  let channelIdRaw: string | null = null;
+  let streamIdRaw: string | null = null;
+  let streamOrderRaw: string | null = null;
+  let streamCountRaw: string | null = null;
+  let channelUuid: string | null | undefined;
+  let account: string | null | undefined;
+  let accountIdRaw: string | null = null;
+  let addedRaw: string | null = null;
+  let emptyRaw: string | null = null;
+  let streamName: string | null | undefined;
+  let server: string | null | undefined;
+  let channelStreamsRaw: string | null = null;
+
+  while (pos !== -1) {
+    if (pos === 0 || !isWhitespaceCode(extinfLine.charCodeAt(pos - 1))) {
+      pos = extinfLine.indexOf(DISPATCHARR_ATTR_PREFIX, pos + DISPATCHARR_ATTR_PREFIX_LEN);
+      continue;
+    }
+
+    const suffixStart = pos + DISPATCHARR_ATTR_PREFIX_LEN;
+    const eqQuote = extinfLine.indexOf('="', suffixStart);
+    if (eqQuote === -1) break;
+
+    // Ensure the attribute key contains no whitespace or quotes before `="`.
+    let validKey = true;
+    for (let k = suffixStart; k < eqQuote; k += 1) {
+      const code = extinfLine.charCodeAt(k);
+      if (code === 32 || code === 34 || code === 61 || code === 9) {
+        validKey = false;
+        break;
+      }
+    }
+    if (!validKey) {
+      pos = extinfLine.indexOf(DISPATCHARR_ATTR_PREFIX, suffixStart);
+      continue;
+    }
+
+    const valueStart = eqQuote + 2;
+    const firstQuote = extinfLine.indexOf('"', valueStart);
+    if (firstQuote === -1) break;
+
+    let value: string;
+    let nextPos: number;
+    const firstBackslash = extinfLine.indexOf("\\", valueStart);
+    if (firstBackslash === -1 || firstBackslash > firstQuote) {
+      value = extinfLine.slice(valueStart, firstQuote);
+      nextPos = firstQuote + 1;
+    } else {
+      let unescaped = "";
+      let segStart = valueStart;
+      let i = valueStart;
+      let closed = false;
+      while (i < len) {
+        const ch = extinfLine.charCodeAt(i);
+        if (ch === 92) {
+          if (i + 1 >= len) break;
+          unescaped += extinfLine.slice(segStart, i) + extinfLine[i + 1];
+          i += 2;
+          segStart = i;
+        } else if (ch === 34) {
+          unescaped += extinfLine.slice(segStart, i);
+          i += 1;
+          closed = true;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      if (!closed) break;
+      value = unescaped;
+      nextPos = i;
+    }
+
+    const suffix = extinfLine.slice(suffixStart, eqQuote);
+    switch (suffix) {
+      case "channel-id":
+        if (channelIdRaw === null) channelIdRaw = value;
+        break;
+      case "stream-id":
+        if (streamIdRaw === null) streamIdRaw = value;
+        break;
+      case "stream-order":
+        if (streamOrderRaw === null) streamOrderRaw = value;
+        break;
+      case "stream-count":
+        if (streamCountRaw === null) streamCountRaw = value;
+        break;
+      case "channel-uuid":
+        if (channelUuid === undefined) channelUuid = value || null;
+        break;
+      case "account":
+        if (account === undefined) account = value || null;
+        break;
+      case "account-id":
+        if (accountIdRaw === null) accountIdRaw = value;
+        break;
+      case "added":
+        if (addedRaw === null) addedRaw = value;
+        break;
+      case "empty":
+        if (emptyRaw === null) emptyRaw = value;
+        break;
+      case "stream-name":
+        if (streamName === undefined) streamName = value || null;
+        break;
+      case "server":
+        if (server === undefined) server = value || null;
+        break;
+      case "channel-streams":
+        if (channelStreamsRaw === null) channelStreamsRaw = value;
+        break;
+    }
+
+    pos = extinfLine.indexOf(DISPATCHARR_ATTR_PREFIX, nextPos);
+  }
+
+  if (channelIdRaw === null || streamIdRaw === null) return null;
+  const channelId = parseStrictInt(channelIdRaw);
+  const streamId = parseStrictInt(streamIdRaw);
   if (channelId === null || streamId === null) return null;
+
   return {
     channelId,
     streamId,
-    streamOrder: number("x-dispatcharr-stream-order") ?? 0,
-    streamCount: number("x-dispatcharr-stream-count") ?? 1,
-    channelUuid: extinfAttribute(extinfLine, "x-dispatcharr-channel-uuid") || null,
-    account: extinfAttribute(extinfLine, "x-dispatcharr-account") || null,
-    accountId: number("x-dispatcharr-account-id"),
-    added: extinfAttribute(extinfLine, ADDED_ATTR) === "1",
-    empty: extinfAttribute(extinfLine, "x-dispatcharr-empty") === "1",
-    streamName: extinfAttribute(extinfLine, "x-dispatcharr-stream-name") || null,
-    server: extinfAttribute(extinfLine, "x-dispatcharr-server") || null,
-    channelStreams:
-      extinfAttribute(extinfLine, "x-dispatcharr-channel-streams")
-        ?.split(",")
-        // An empty list (a channel with no streams) has no ids, not a 0.
-        .filter((id) => id.trim() !== "")
-        .map(Number)
-        .filter(Number.isInteger) ?? null,
+    streamOrder: parseStrictInt(streamOrderRaw) ?? 0,
+    streamCount: parseStrictInt(streamCountRaw) ?? 1,
+    channelUuid: channelUuid ?? null,
+    account: account ?? null,
+    accountId: parseStrictInt(accountIdRaw),
+    added: addedRaw === "1",
+    empty: emptyRaw === "1",
+    streamName: streamName ?? null,
+    server: server ?? null,
+    channelStreams: channelStreamsRaw !== null ? parseChannelStreamsList(channelStreamsRaw) : null,
   };
 }
 
@@ -259,22 +411,47 @@ export interface DispatcharrView {
  *  They override the order embedded in the loaded rows. */
 export type DispatcharrOrders = Record<number, number[]>;
 
-const refCache = new Map<string, DispatcharrStreamRef | null>();
+// Primary lookup by ChannelResult object identity (GC-managed, no size limit),
+// backed by a string cache with bounded FIFO eviction instead of a >50k clear() cliff.
+const resultRefCache = new WeakMap<
+  Pick<ChannelResult, "extinf_line">,
+  DispatcharrStreamRef | null
+>();
+const EXTINF_REF_CACHE_LIMIT = 200_000;
+const EXTINF_REF_CACHE_EVICT = 25_000;
+const extinfRefCache = new Map<string, DispatcharrStreamRef | null>();
 
-function cachedIds(extinfLine: string): DispatcharrStreamRef | null {
-  let ref = refCache.get(extinfLine);
+export function cachedDispatcharrIds(extinfLine: string): DispatcharrStreamRef | null {
+  let ref = extinfRefCache.get(extinfLine);
   if (ref === undefined) {
     ref = parseDispatcharrIds(extinfLine);
-    if (refCache.size > 50_000) refCache.clear();
-    refCache.set(extinfLine, ref);
+    if (extinfRefCache.size >= EXTINF_REF_CACHE_LIMIT) {
+      let evicted = 0;
+      for (const key of extinfRefCache.keys()) {
+        extinfRefCache.delete(key);
+        evicted += 1;
+        if (evicted >= EXTINF_REF_CACHE_EVICT) break;
+      }
+    }
+    extinfRefCache.set(extinfLine, ref);
   }
+  return ref;
+}
+
+export function cachedDispatcharrIdsForResult(
+  result: Pick<ChannelResult, "extinf_line">,
+): DispatcharrStreamRef | null {
+  const cached = resultRefCache.get(result);
+  if (cached !== undefined) return cached;
+  const ref = cachedDispatcharrIds(result.extinf_line);
+  resultRefCache.set(result, ref);
   return ref;
 }
 
 /** The stand-in row of a channel with no streams: selectable (Find streams),
  *  never played. */
 export function isDispatcharrPlaceholder(result: Pick<ChannelResult, "extinf_line">): boolean {
-  return cachedIds(result.extinf_line)?.empty === true;
+  return cachedDispatcharrIdsForResult(result)?.empty === true;
 }
 
 export function dispatcharrStreamName(entry: DispatcharrStreamEntry): string {
@@ -313,13 +490,21 @@ const DOWN_ACCOUNT_MIN_STREAMS = 5;
 const DOWN_ACCOUNT_FAILED_SHARE = 0.9;
 const DOWN_ACCOUNT_SAME_CAUSE_SHARE = 0.8;
 
+const HTTP_STATUS_RE = /\bHTTP (\d{3})\b/;
+const TIMEOUT_RE = /timed out|timeout/i;
+const CONNECTION_ERROR_RE = /error sending request|connect|refused|dns|resolve/i;
+
 /** A failure's cause at the level a whole provider fails with. */
 export function failureCause(result: ChannelResult): string | null {
-  const reason = `${result.error_reason ?? ""} ${result.error_message ?? ""}`;
-  const http = /\bHTTP (\d{3})\b/.exec(reason);
+  const errReason = result.error_reason;
+  const errMessage = result.error_message;
+  if (!errReason && !errMessage) return null;
+  const reason =
+    errReason && errMessage ? `${errReason} ${errMessage}` : (errReason ?? errMessage ?? "");
+  const http = HTTP_STATUS_RE.exec(reason);
   if (http) return `HTTP ${http[1]}`;
-  if (/timed out|timeout/i.test(reason)) return "timeouts";
-  if (/error sending request|connect|refused|dns|resolve/i.test(reason)) {
+  if (TIMEOUT_RE.test(reason)) return "timeouts";
+  if (CONNECTION_ERROR_RE.test(reason)) {
     return "connection errors";
   }
   return null;
@@ -332,45 +517,91 @@ function describeFailureCause(cause: string): string {
   return cause;
 }
 
-/** Accounts whose scanned streams nearly all failed with one cause: the
- *  provider is down, not each stream. */
-export function findDownAccounts(entries: DispatcharrStreamEntry[]): DownAccount[] {
-  const byAccount = new Map<number, DispatcharrStreamEntry[]>();
-  // A stream linked to several channels is still one provider stream.
-  const seen = new Set<number>();
-  for (const entry of entries) {
-    if (entry.ref.accountId === null || seen.has(entry.ref.streamId)) continue;
-    seen.add(entry.ref.streamId);
-    const list = byAccount.get(entry.ref.accountId) ?? [];
-    list.push(entry);
-    byAccount.set(entry.ref.accountId, list);
-  }
-  const down: DownAccount[] = [];
-  for (const [accountId, list] of byAccount) {
-    const scanned = list.filter((entry) => !isUntestedStatus(entry.result.status));
-    const failed = scanned.filter((entry) => isDeadStatus(entry.result.status));
+interface AccountHealthTracker {
+  accountId: number;
+  account: string | null;
+  scanned: number;
+  failed: number;
+  causes: Map<string, number>;
+  /** Channel slots that contain at least one stream from this account. */
+  channelSlots: number[];
+}
+
+function evaluateDownAccounts(trackers: Map<number, AccountHealthTracker>): {
+  downAccounts: DownAccount[];
+  downIds: Set<number>;
+} {
+  const downAccounts: DownAccount[] = [];
+  const downIds = new Set<number>();
+
+  for (const tracker of trackers.values()) {
     if (
-      scanned.length < DOWN_ACCOUNT_MIN_STREAMS ||
-      failed.length < scanned.length * DOWN_ACCOUNT_FAILED_SHARE
+      tracker.scanned < DOWN_ACCOUNT_MIN_STREAMS ||
+      tracker.failed < tracker.scanned * DOWN_ACCOUNT_FAILED_SHARE
     ) {
       continue;
     }
-    const causes = new Map<string, number>();
-    for (const entry of failed) {
-      const cause = failureCause(entry.result);
-      if (cause) causes.set(cause, (causes.get(cause) ?? 0) + 1);
+    let bestCause = "";
+    let bestCount = 0;
+    for (const [cause, count] of tracker.causes) {
+      if (count > bestCount) {
+        bestCause = cause;
+        bestCount = count;
+      }
     }
-    const [error, count] = [...causes].sort((a, b) => b[1] - a[1])[0] ?? ["", 0];
-    if (count < failed.length * DOWN_ACCOUNT_SAME_CAUSE_SHARE) continue;
-    down.push({
-      accountId,
-      account: list[0].ref.account ?? t("dispatcharr.accountFallback", { id: accountId }),
-      failed: failed.length,
-      scanned: scanned.length,
-      error: describeFailureCause(error),
+    if (bestCount < tracker.failed * DOWN_ACCOUNT_SAME_CAUSE_SHARE) continue;
+    downIds.add(tracker.accountId);
+    downAccounts.push({
+      accountId: tracker.accountId,
+      account: tracker.account ?? t("dispatcharr.accountFallback", { id: tracker.accountId }),
+      failed: tracker.failed,
+      scanned: tracker.scanned,
+      error: describeFailureCause(bestCause),
     });
   }
-  return down;
+
+  return { downAccounts, downIds };
+}
+
+/** Accounts whose scanned streams nearly all failed with one cause: the
+ *  provider is down, not each stream. */
+export function findDownAccounts(entries: DispatcharrStreamEntry[]): DownAccount[] {
+  const trackers = new Map<number, AccountHealthTracker>();
+  // A stream linked to several channels is still one provider stream.
+  const seen = new Set<number>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const accountId = entry.ref.accountId;
+    if (accountId === null || seen.has(entry.ref.streamId)) continue;
+    seen.add(entry.ref.streamId);
+
+    let tracker = trackers.get(accountId);
+    if (!tracker) {
+      tracker = {
+        accountId,
+        account: entry.ref.account,
+        scanned: 0,
+        failed: 0,
+        causes: new Map(),
+        channelSlots: [],
+      };
+      trackers.set(accountId, tracker);
+    }
+
+    const status = entry.result.status;
+    if (!isUntestedStatus(status)) {
+      tracker.scanned += 1;
+      if (isDeadStatus(status)) {
+        tracker.failed += 1;
+        const cause = failureCause(entry.result);
+        if (cause) {
+          tracker.causes.set(cause, (tracker.causes.get(cause) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  return evaluateDownAccounts(trackers).downAccounts;
 }
 
 /** A reopened export titles each row "Channel [n/m] Stream" (see
@@ -388,63 +619,292 @@ function exportedChannelName(name: string, ref: DispatcharrStreamRef): string {
   return name === `${channelName}${marker}${channelName}` ? channelName : name;
 }
 
-function buildView(results: ChannelResult[], orders: DispatcharrOrders): DispatcharrView | null {
-  const byChannel = new Map<
-    number,
-    {
-      name: string;
-      group: string;
-      streams: DispatcharrStreamEntry[];
-      placeholder?: DispatcharrStreamEntry;
+/**
+ * Immutable Map-compatible view over a shared static key->slot index and the
+ * current snapshot's `channels` array. Constructing a fresh view on a scan
+ * flush is O(1) instead of cloning 50k+ Map entries.
+ */
+class ChannelSlotMap extends Map<number, DispatcharrChannelView> {
+  private readonly keyToSlot: Map<number, number>;
+  private readonly channels: readonly DispatcharrChannelView[];
+
+  constructor(keyToSlot: Map<number, number>, channels: readonly DispatcharrChannelView[]) {
+    super();
+    this.keyToSlot = keyToSlot;
+    this.channels = channels;
+  }
+
+  override get size(): number {
+    return this.keyToSlot.size;
+  }
+
+  override get(key: number): DispatcharrChannelView | undefined {
+    const slot = this.keyToSlot.get(key);
+    return slot === undefined ? undefined : this.channels[slot];
+  }
+
+  override has(key: number): boolean {
+    return this.keyToSlot.has(key);
+  }
+
+  override keys(): MapIterator<number> {
+    return this.keyToSlot.keys();
+  }
+
+  override *values(): MapIterator<DispatcharrChannelView> {
+    for (const slot of this.keyToSlot.values()) {
+      yield this.channels[slot];
     }
-  >();
-  const playlist = results[0]?.playlist;
-  const server = results[0] && cachedIds(results[0].extinf_line)?.server;
-  for (const result of results) {
-    const ref = cachedIds(result.extinf_line);
+  }
+
+  override *entries(): MapIterator<[number, DispatcharrChannelView]> {
+    for (const [key, slot] of this.keyToSlot) {
+      yield [key, this.channels[slot]];
+    }
+  }
+
+  override [Symbol.iterator](): MapIterator<[number, DispatcharrChannelView]> {
+    return this.entries();
+  }
+
+  override forEach(
+    callbackfn: (
+      value: DispatcharrChannelView,
+      key: number,
+      map: Map<number, DispatcharrChannelView>,
+    ) => void,
+    thisArg?: unknown,
+  ): void {
+    for (const [key, slot] of this.keyToSlot) {
+      callbackfn.call(thisArg, this.channels[slot], key, this);
+    }
+  }
+}
+
+function summarizeChannelStreams(
+  channelId: number,
+  name: string,
+  group: string,
+  order: number[],
+  streams: DispatcharrStreamEntry[],
+): DispatcharrChannelView {
+  let alive = 0;
+  let dead = 0;
+  let hasAlive = false;
+  let hasUntested = false;
+  for (let i = 0; i < streams.length; i += 1) {
+    const entry = streams[i];
+    const status = entry.result.status;
+    if (status === "alive") {
+      alive += 1;
+      hasAlive = true;
+    } else if (isUntestedStatus(status)) {
+      hasUntested = true;
+    } else if (isDeadStatus(status) && !entry.providerDown) {
+      dead += 1;
+    }
+  }
+  const first = streams[0];
+  return {
+    channelId,
+    name,
+    group,
+    streams,
+    order,
+    primary: first.result,
+    alive,
+    primaryDead: isDeadStatus(first.result.status) && !first.providerDown,
+    hasDead: dead > 0,
+    allDead: dead === streams.length,
+    primaryProviderDown: first.providerDown,
+    noWorking: !hasAlive && !hasUntested,
+    empty: false,
+  };
+}
+
+interface IncrementalViewCache {
+  results: ChannelResult[];
+  orders: DispatcharrOrders;
+  view: DispatcharrView | null;
+  channelIdToSlot: Map<number, number>;
+  primaryIndexToSlot: Map<number, number>;
+  streamIndexToSlot: Map<number, number>;
+  posToChannelSlot: Int32Array;
+  slotStreamPositions: number[][];
+  slotPlaceholderPos: Int32Array;
+  posIsAccountRep: Uint8Array;
+  posAccountId: Int32Array;
+  /** 0 = untested, 1 = scanned non-dead, 2 = scanned dead. */
+  posAccountState: Uint8Array;
+  posFailureCause: Array<string | null>;
+  accountTrackers: Map<number, AccountHealthTracker>;
+  downIds: Set<number>;
+}
+
+function buildViewWithCache(
+  results: ChannelResult[],
+  orders: DispatcharrOrders,
+): IncrementalViewCache | null {
+  const n = results.length;
+  const firstRef = n > 0 ? cachedDispatcharrIdsForResult(results[0]) : null;
+  if (!firstRef) return null;
+
+  const playlist = results[0].playlist;
+  const server = firstRef.server;
+
+  interface TempChannel {
+    name: string;
+    group: string;
+    entries: Array<{ pos: number; ref: DispatcharrStreamRef; result: ChannelResult }>;
+    placeholder?: { pos: number; ref: DispatcharrStreamRef; result: ChannelResult };
+  }
+
+  const byChannel = new Map<number, TempChannel>();
+  for (let pos = 0; pos < n; pos += 1) {
+    const result = results[pos];
+    const ref = pos === 0 ? firstRef : cachedDispatcharrIdsForResult(result);
     // Channel-first mode needs one pure Dispatcharr source: a mixed playlist
     // (a folder, or an export merged with other rows) stays a plain table,
     // and channel ids are only unique within one server.
     if (!ref || result.playlist !== playlist || ref.server !== server) return null;
+
     let channel = byChannel.get(ref.channelId);
     if (!channel) {
-      channel = { name: exportedChannelName(result.name, ref), group: result.group, streams: [] };
+      channel = {
+        name: exportedChannelName(result.name, ref),
+        group: result.group,
+        entries: [],
+      };
       byChannel.set(ref.channelId, channel);
     }
-    if (ref.empty) channel.placeholder = { ref, result, providerDown: false };
-    else if (!channel.streams.some((entry) => entry.ref.streamId === ref.streamId)) {
-      channel.streams.push({ ref, result, providerDown: false });
+
+    if (ref.empty) {
+      channel.placeholder = { pos, ref, result };
+    } else {
+      let duplicate = false;
+      for (let j = 0; j < channel.entries.length; j += 1) {
+        if (channel.entries[j].ref.streamId === ref.streamId) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        channel.entries.push({ pos, ref, result });
+      }
     }
   }
   if (byChannel.size === 0) return null;
 
-  const allEntries = [...byChannel.values()].flatMap((channel) => channel.streams);
-  const downAccounts = findDownAccounts(allEntries);
-  const downIds = new Set(downAccounts.map((account) => account.accountId));
-  for (const entry of allEntries) {
-    entry.providerDown =
-      isDeadStatus(entry.result.status) &&
-      entry.ref.accountId !== null &&
-      downIds.has(entry.ref.accountId);
+  // Build incremental account trackers in byChannel insertion order (matches findDownAccounts).
+  const posIsAccountRep = new Uint8Array(n);
+  const posAccountId = new Int32Array(n).fill(-1);
+  const posAccountState = new Uint8Array(n);
+  const posFailureCause = new Array<string | null>(n).fill(null);
+  const accountTrackers = new Map<number, AccountHealthTracker>();
+  const seenStreamIds = new Set<number>();
+
+  for (const channel of byChannel.values()) {
+    const entries = channel.entries;
+    for (let i = 0; i < entries.length; i += 1) {
+      const { pos, ref, result } = entries[i];
+      const accountId = ref.accountId;
+      if (accountId === null || seenStreamIds.has(ref.streamId)) continue;
+      seenStreamIds.add(ref.streamId);
+      posIsAccountRep[pos] = 1;
+      posAccountId[pos] = accountId;
+
+      let tracker = accountTrackers.get(accountId);
+      if (!tracker) {
+        tracker = {
+          accountId,
+          account: ref.account,
+          scanned: 0,
+          failed: 0,
+          causes: new Map(),
+          channelSlots: [],
+        };
+        accountTrackers.set(accountId, tracker);
+      }
+
+      const status = result.status;
+      if (!isUntestedStatus(status)) {
+        tracker.scanned += 1;
+        if (isDeadStatus(status)) {
+          tracker.failed += 1;
+          posAccountState[pos] = 2;
+          const cause = failureCause(result);
+          posFailureCause[pos] = cause;
+          if (cause) {
+            tracker.causes.set(cause, (tracker.causes.get(cause) ?? 0) + 1);
+          }
+        } else {
+          posAccountState[pos] = 1;
+        }
+      }
+    }
   }
-  const isDead = (entry: DispatcharrStreamEntry) =>
-    isDeadStatus(entry.result.status) && !entry.providerDown;
+
+  const { downAccounts, downIds } = evaluateDownAccounts(accountTrackers);
 
   const channels: DispatcharrChannelView[] = [];
-  const byStreamIndex = new Map<number, DispatcharrChannelView>();
+  const primaries: ChannelResult[] = [];
+  const channelIdToSlot = new Map<number, number>();
+  const primaryIndexToSlot = new Map<number, number>();
+  const streamIndexToSlot = new Map<number, number>();
+  const posToChannelSlot = new Int32Array(n).fill(-1);
+  const slotStreamPositions: number[][] = [];
+  const slotPlaceholderPositions: number[] = [];
+
   for (const [channelId, channel] of byChannel) {
-    const loaded = [...channel.streams].sort((a, b) => a.ref.streamOrder - b.ref.streamOrder);
+    const entries = channel.entries;
+    const loaded =
+      entries.length <= 1
+        ? entries
+        : entries.slice().sort((a, b) => a.ref.streamOrder - b.ref.streamOrder);
+    const customOrder = orders[channelId];
     const order =
-      orders[channelId] ??
+      customOrder ??
       loaded[0]?.ref.channelStreams ??
       channel.placeholder?.ref.channelStreams ??
       loaded.map((entry) => entry.ref.streamId);
-    const byStream = new Map(channel.streams.map((entry) => [entry.ref.streamId, entry]));
-    const streams = order.flatMap((streamId) => byStream.get(streamId) ?? []);
-    if (streams.length === 0) {
-      // No playable stream: the channel shows through its placeholder so
-      // Find streams can give it some.
+
+    // Order visible streams according to `order`. Fast-path when `order` already
+    // matches `loaded` (no Map allocation in the common unmodified case).
+    let orderedEntries: Array<{ pos: number; ref: DispatcharrStreamRef; result: ChannelResult }>;
+    if (
+      order.length === loaded.length &&
+      loaded.every((entry, idx) => entry.ref.streamId === order[idx])
+    ) {
+      orderedEntries = loaded;
+    } else if (loaded.length <= 4) {
+      orderedEntries = [];
+      for (let i = 0; i < order.length; i += 1) {
+        const sid = order[i];
+        for (let j = 0; j < entries.length; j += 1) {
+          if (entries[j].ref.streamId === sid) {
+            orderedEntries.push(entries[j]);
+            break;
+          }
+        }
+      }
+    } else {
+      const byStream = new Map<
+        number,
+        { pos: number; ref: DispatcharrStreamRef; result: ChannelResult }
+      >();
+      for (let j = 0; j < entries.length; j += 1) {
+        byStream.set(entries[j].ref.streamId, entries[j]);
+      }
+      orderedEntries = [];
+      for (let i = 0; i < order.length; i += 1) {
+        const match = byStream.get(order[i]);
+        if (match) orderedEntries.push(match);
+      }
+    }
+
+    if (orderedEntries.length === 0) {
       if (!channel.placeholder) continue;
+      const slot = channels.length;
       const view: DispatcharrChannelView = {
         channelId,
         name: channel.name,
@@ -461,57 +921,324 @@ function buildView(results: ChannelResult[], orders: DispatcharrOrders): Dispatc
         empty: true,
       };
       channels.push(view);
-      byStreamIndex.set(channel.placeholder.result.index, view);
-      for (const entry of channel.streams) byStreamIndex.set(entry.result.index, view);
+      primaries.push(view.primary);
+      channelIdToSlot.set(channelId, slot);
+      primaryIndexToSlot.set(view.primary.index, slot);
+      streamIndexToSlot.set(channel.placeholder.result.index, slot);
+      posToChannelSlot[channel.placeholder.pos] = slot;
+      for (let i = 0; i < entries.length; i += 1) {
+        streamIndexToSlot.set(entries[i].result.index, slot);
+      }
+      slotStreamPositions.push([]);
+      slotPlaceholderPositions.push(channel.placeholder.pos);
       continue;
     }
-    const dead = streams.filter(isDead).length;
-    const view: DispatcharrChannelView = {
-      channelId,
-      name: channel.name,
-      group: channel.group,
-      streams,
-      order,
-      primary: streams[0].result,
-      alive: streams.filter((entry) => entry.result.status === "alive").length,
-      primaryDead: isDead(streams[0]),
-      hasDead: dead > 0,
-      allDead: dead === streams.length,
-      primaryProviderDown: streams[0].providerDown,
-      noWorking:
-        streams.every((entry) => entry.result.status !== "alive") &&
-        streams.every((entry) => !isUntestedStatus(entry.result.status)),
-      empty: false,
-    };
+
+    const slot = channels.length;
+    const streams = new Array<DispatcharrStreamEntry>(orderedEntries.length);
+    const streamPositions = new Array<number>(orderedEntries.length);
+    const accountsAddedForSlot = orderedEntries.length > 1 ? new Set<number>() : null;
+
+    for (let i = 0; i < orderedEntries.length; i += 1) {
+      const item = orderedEntries[i];
+      const accountId = item.ref.accountId;
+      const providerDown =
+        isDeadStatus(item.result.status) && accountId !== null && downIds.has(accountId);
+      streams[i] = { ref: item.ref, result: item.result, providerDown };
+      streamPositions[i] = item.pos;
+      posToChannelSlot[item.pos] = slot;
+      if (accountId !== null) {
+        const tracker = accountTrackers.get(accountId);
+        if (tracker) {
+          if (accountsAddedForSlot === null || !accountsAddedForSlot.has(accountId)) {
+            accountsAddedForSlot?.add(accountId);
+            tracker.channelSlots.push(slot);
+          }
+        }
+      }
+    }
+
+    const view = summarizeChannelStreams(channelId, channel.name, channel.group, order, streams);
     channels.push(view);
-    for (const entry of channel.streams) byStreamIndex.set(entry.result.index, view);
-    if (channel.placeholder) byStreamIndex.set(channel.placeholder.result.index, view);
+    primaries.push(view.primary);
+    channelIdToSlot.set(channelId, slot);
+    primaryIndexToSlot.set(view.primary.index, slot);
+    for (let i = 0; i < entries.length; i += 1) {
+      streamIndexToSlot.set(entries[i].result.index, slot);
+    }
+    if (channel.placeholder) {
+      streamIndexToSlot.set(channel.placeholder.result.index, slot);
+    }
+    slotStreamPositions.push(streamPositions);
+    slotPlaceholderPositions.push(channel.placeholder?.pos ?? -1);
   }
-  return {
+
+  const view: DispatcharrView = {
     channels,
-    primaries: channels.map((channel) => channel.primary),
-    byChannelId: new Map(channels.map((channel) => [channel.channelId, channel])),
-    byPrimaryIndex: new Map(channels.map((channel) => [channel.primary.index, channel])),
-    byStreamIndex,
+    primaries,
+    byChannelId: new ChannelSlotMap(channelIdToSlot, channels),
+    byPrimaryIndex: new ChannelSlotMap(primaryIndexToSlot, channels),
+    byStreamIndex: new ChannelSlotMap(streamIndexToSlot, channels),
     downAccounts,
   };
+
+  return {
+    results,
+    orders,
+    view,
+    channelIdToSlot,
+    primaryIndexToSlot,
+    streamIndexToSlot,
+    posToChannelSlot,
+    slotStreamPositions,
+    slotPlaceholderPos: Int32Array.from(slotPlaceholderPositions),
+    posIsAccountRep,
+    posAccountId,
+    posAccountState,
+    posFailureCause,
+    accountTrackers,
+    downIds,
+  };
+}
+
+function hasOwnKeys(obj: object): boolean {
+  for (const _ in obj) return true;
+  return false;
+}
+
+function sameOrdersObject(a: DispatcharrOrders, b: DispatcharrOrders): boolean {
+  return a === b || (!hasOwnKeys(a) && !hasOwnKeys(b));
+}
+
+function tryUpdateViewIncrementally(
+  cache: IncrementalViewCache,
+  results: ChannelResult[],
+  orders: DispatcharrOrders,
+): DispatcharrView | null {
+  const prevView = cache.view;
+  if (
+    !prevView ||
+    !sameOrdersObject(cache.orders, orders) ||
+    cache.results.length !== results.length
+  ) {
+    return null;
+  }
+
+  const prevResults = cache.results;
+  const n = results.length;
+  const maxChangedForIncremental = Math.max(256, n >> 2);
+  const changedPositions: number[] = [];
+
+  for (let i = 0; i < n; i += 1) {
+    if (results[i] !== prevResults[i]) {
+      changedPositions.push(i);
+      if (changedPositions.length > maxChangedForIncremental) {
+        return null;
+      }
+    }
+  }
+
+  if (changedPositions.length === 0) {
+    cache.results = results;
+    return prevView;
+  }
+
+  // Verify no structural fields (extinf_line, playlist, group, name, index) changed.
+  for (let i = 0; i < changedPositions.length; i += 1) {
+    const pos = changedPositions[i];
+    const prev = prevResults[pos];
+    const next = results[pos];
+    if (
+      prev.extinf_line !== next.extinf_line ||
+      prev.playlist !== next.playlist ||
+      prev.group !== next.group ||
+      prev.name !== next.name ||
+      prev.index !== next.index
+    ) {
+      return null;
+    }
+  }
+
+  // Update incremental account health tallies for changed representative streams.
+  const { posIsAccountRep, posAccountId, posAccountState, posFailureCause, accountTrackers } =
+    cache;
+  let accountStatsChanged = false;
+  for (let i = 0; i < changedPositions.length; i += 1) {
+    const pos = changedPositions[i];
+    if (posIsAccountRep[pos] === 0) continue;
+
+    const tracker = accountTrackers.get(posAccountId[pos]);
+    if (!tracker) continue;
+
+    const oldState = posAccountState[pos];
+    const oldCause = posFailureCause[pos];
+    const nextResult = results[pos];
+    const nextStatus = nextResult.status;
+    const newState = isUntestedStatus(nextStatus) ? 0 : isDeadStatus(nextStatus) ? 2 : 1;
+    const newCause = newState === 2 ? failureCause(nextResult) : null;
+
+    if (oldState === newState && oldCause === newCause) continue;
+    accountStatsChanged = true;
+
+    if (oldState !== 0) {
+      tracker.scanned -= 1;
+      if (oldState === 2) {
+        tracker.failed -= 1;
+        if (oldCause) {
+          const prevCount = tracker.causes.get(oldCause) ?? 0;
+          if (prevCount <= 1) tracker.causes.delete(oldCause);
+          else tracker.causes.set(oldCause, prevCount - 1);
+        }
+      }
+    }
+    if (newState !== 0) {
+      tracker.scanned += 1;
+      if (newState === 2) {
+        tracker.failed += 1;
+        if (newCause) {
+          tracker.causes.set(newCause, (tracker.causes.get(newCause) ?? 0) + 1);
+        }
+      }
+    }
+
+    posAccountState[pos] = newState;
+    posFailureCause[pos] = newCause;
+  }
+
+  let downAccounts = prevView.downAccounts;
+  let downIds = cache.downIds;
+  const dirtySlots = new Set<number>();
+
+  if (accountStatsChanged) {
+    const evaluated = evaluateDownAccounts(accountTrackers);
+    downAccounts = evaluated.downAccounts;
+    const nextDownIds = evaluated.downIds;
+
+    // If any account flipped between healthy and down, mark all channels on it dirty.
+    for (const id of cache.downIds) {
+      if (!nextDownIds.has(id)) {
+        const slots = accountTrackers.get(id)?.channelSlots;
+        if (slots) {
+          for (let i = 0; i < slots.length; i += 1) dirtySlots.add(slots[i]);
+        }
+      }
+    }
+    for (const id of nextDownIds) {
+      if (!cache.downIds.has(id)) {
+        const slots = accountTrackers.get(id)?.channelSlots;
+        if (slots) {
+          for (let i = 0; i < slots.length; i += 1) dirtySlots.add(slots[i]);
+        }
+      }
+    }
+    downIds = nextDownIds;
+  }
+
+  const posToChannelSlot = cache.posToChannelSlot;
+  for (let i = 0; i < changedPositions.length; i += 1) {
+    const slot = posToChannelSlot[changedPositions[i]];
+    if (slot >= 0) {
+      dirtySlots.add(slot);
+    }
+  }
+
+  const nextChannels = prevView.channels.slice();
+  const nextPrimaries = prevView.primaries.slice();
+  const slotStreamPositions = cache.slotStreamPositions;
+  const slotPlaceholderPos = cache.slotPlaceholderPos;
+
+  for (const slot of dirtySlots) {
+    const prevChannel = prevView.channels[slot];
+    if (prevChannel.empty) {
+      const placeholderPos = slotPlaceholderPos[slot];
+      const nextPrimary = placeholderPos >= 0 ? results[placeholderPos] : prevChannel.primary;
+      const updated: DispatcharrChannelView = { ...prevChannel, primary: nextPrimary };
+      nextChannels[slot] = updated;
+      nextPrimaries[slot] = nextPrimary;
+      continue;
+    }
+
+    const streamPositions = slotStreamPositions[slot];
+    const prevStreams = prevChannel.streams;
+    const nextStreams = new Array<DispatcharrStreamEntry>(streamPositions.length);
+    for (let i = 0; i < streamPositions.length; i += 1) {
+      const pos = streamPositions[i];
+      const ref = prevStreams[i].ref;
+      const res = results[pos];
+      const providerDown =
+        isDeadStatus(res.status) && ref.accountId !== null && downIds.has(ref.accountId);
+      nextStreams[i] =
+        prevStreams[i].result === res && prevStreams[i].providerDown === providerDown
+          ? prevStreams[i]
+          : { ref, result: res, providerDown };
+    }
+
+    const updated = summarizeChannelStreams(
+      prevChannel.channelId,
+      prevChannel.name,
+      prevChannel.group,
+      prevChannel.order,
+      nextStreams,
+    );
+    nextChannels[slot] = updated;
+    nextPrimaries[slot] = updated.primary;
+  }
+
+  const nextView: DispatcharrView = {
+    channels: nextChannels,
+    primaries: nextPrimaries,
+    byChannelId: new ChannelSlotMap(cache.channelIdToSlot, nextChannels),
+    byPrimaryIndex: new ChannelSlotMap(cache.primaryIndexToSlot, nextChannels),
+    byStreamIndex: new ChannelSlotMap(cache.streamIndexToSlot, nextChannels),
+    downAccounts,
+  };
+
+  cache.results = results;
+  cache.orders = orders;
+  cache.view = nextView;
+  cache.downIds = downIds;
+  return nextView;
 }
 
 // Single-entry memo: the table, toolbar, and stats bar all read the same view,
 // and scans replace the results array on every flush.
-let viewKey: { results: ChannelResult[]; orders: DispatcharrOrders } | null = null;
-let viewValue: DispatcharrView | null = null;
+let viewCache: IncrementalViewCache | null = null;
+let nullViewKey: { results: ChannelResult[]; orders: DispatcharrOrders } | null = null;
 
 /** Channel-first view of a Dispatcharr source, or null for other sources. */
 export function getDispatcharrView(
   results: ChannelResult[],
   orders: DispatcharrOrders,
 ): DispatcharrView | null {
-  if (viewKey?.results === results && viewKey.orders === orders) return viewValue;
-  viewKey = { results, orders };
-  viewValue =
-    results.length > 0 && cachedIds(results[0].extinf_line) ? buildView(results, orders) : null;
-  return viewValue;
+  if (viewCache && viewCache.results === results && sameOrdersObject(viewCache.orders, orders)) {
+    return viewCache.view;
+  }
+  if (
+    nullViewKey &&
+    nullViewKey.results === results &&
+    sameOrdersObject(nullViewKey.orders, orders)
+  ) {
+    return null;
+  }
+
+  if (viewCache) {
+    const updated = tryUpdateViewIncrementally(viewCache, results, orders);
+    if (updated !== null) {
+      nullViewKey = null;
+      return updated;
+    }
+  }
+
+  const rebuilt = buildViewWithCache(results, orders);
+  if (rebuilt) {
+    viewCache = rebuilt;
+    nullViewKey = null;
+    return rebuilt.view;
+  }
+
+  viewCache = null;
+  nullViewKey = { results, orders };
+  return null;
 }
 
 /** Channel-level status filters, only offered for Dispatcharr sources. Keys
@@ -545,7 +1272,12 @@ export function matchesDispatcharrStatus(
 /** The stream Dispatcharr plays a channel's catch-up from: the first in
  *  failover order that advertises an archive. */
 export function channelArchiveStream(channel: DispatcharrChannelView): ChannelResult | null {
-  return channel.streams.find((entry) => hasArchive(entry.result))?.result ?? null;
+  for (let i = 0; i < channel.streams.length; i += 1) {
+    if (hasArchive(channel.streams[i].result)) {
+      return channel.streams[i].result;
+    }
+  }
+  return null;
 }
 
 /** What a selection's catch-up acts on. A whole selected channel (its primary
@@ -775,6 +1507,36 @@ function isProxyStreamUrl(url: string): boolean {
   }
 }
 
+/** Strict check that `url.slice(from)` is a single safe ASCII path segment
+ *  (no '/', '?', '#', '\', '%', dot-segments, or control chars). */
+function isSimpleProxyTail(url: string, from: number): boolean {
+  const len = url.length;
+  if (from === len) return true;
+  if (
+    (len - from === 1 && url.charCodeAt(from) === 46) ||
+    (len - from === 2 && url.charCodeAt(from) === 46 && url.charCodeAt(from + 1) === 46)
+  ) {
+    return false;
+  }
+  for (let i = from; i < len; i += 1) {
+    const c = url.charCodeAt(i);
+    if (
+      !(
+        (c >= 48 && c <= 57) ||
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        c === 45 ||
+        c === 46 ||
+        c === 95 ||
+        c === 126
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Same short, non-reversible key fingerprint the backend puts in source
  *  identities (first 12 hex digits of the key's SHA-256). */
 export async function apiKeyFingerprint(key: string): Promise<string> {
@@ -789,13 +1551,28 @@ export async function apiKeyFingerprint(key: string): Promise<string> {
  *  source, so a mixed playlist would lose its other channels. */
 export function dispatcharrServerOfProxyPlaylist(preview: PlaylistPreview | null): string | null {
   if (!preview || preview.channels.length === 0 || isDispatcharrPreview(preview)) return null;
-  const server = normalizeDispatcharrServer(preview.channels[0].url);
+  const firstUrl = preview.channels[0].url;
+  if (!isProxyStreamUrl(firstUrl)) return null;
+  const server = normalizeDispatcharrServer(firstUrl);
   if (!server) return null;
-  const allFromServer = preview.channels.every(
-    (channel) =>
-      isProxyStreamUrl(channel.url) && normalizeDispatcharrServer(channel.url) === server,
-  );
-  return allFromServer ? server : null;
+
+  const tsPrefix = `${server}/proxy/ts/stream/`;
+  const hlsPrefix = `${server}/proxy/hls/stream/`;
+  const channels = preview.channels;
+
+  for (let i = 1; i < channels.length; i += 1) {
+    const url = channels[i].url;
+    if (url.startsWith(tsPrefix) && isSimpleProxyTail(url, tsPrefix.length)) {
+      continue;
+    }
+    if (url.startsWith(hlsPrefix) && isSimpleProxyTail(url, hlsPrefix.length)) {
+      continue;
+    }
+    if (!isProxyStreamUrl(url) || normalizeDispatcharrServer(url) !== server) {
+      return null;
+    }
+  }
+  return server;
 }
 
 /** A full order for Dispatcharr from a new order of the visible streams:
@@ -825,18 +1602,24 @@ function escapeAttribute(value: string): string {
   return value.replace(/[\\"]/g, "\\$&");
 }
 
+const setAttributeRegexCache = new Map<string, RegExp>();
+
 function setAttribute(extinfLine: string, key: string, value: string): string {
+  let pattern = setAttributeRegexCache.get(key);
+  if (!pattern) {
+    pattern = new RegExp(`(\\s${key}=)"(?:\\\\.|[^"\\\\])*"`);
+    setAttributeRegexCache.set(key, pattern);
+  }
   // A callback keeps "$1" or "$&" in the value literal.
-  return extinfLine.replace(
-    new RegExp(`(\\s${key}=)"(?:\\\\.|[^"\\\\])*"`),
-    (_match, prefix: string) => `${prefix}"${value}"`,
-  );
+  return extinfLine.replace(pattern, (_match, prefix: string) => `${prefix}"${value}"`);
 }
 
 /** A channel's streams as playlist rows in its current Dispatcharr order,
  *  with titles and order attributes rewritten to match (for export). */
 export function dispatcharrChannelRows(channel: DispatcharrChannelView): ChannelResult[] {
   const count = channel.streams.length;
+  const orderText = channel.order.join(",");
+  const countText = `${count}`;
   return channel.streams.map((entry, position) => {
     const { result } = entry;
     const name =
@@ -844,8 +1627,8 @@ export function dispatcharrChannelRows(channel: DispatcharrChannelView): Channel
         ? `${channel.name} [${position + 1}/${count}] ${dispatcharrStreamName(entry)}`
         : channel.name;
     let extinfLine = setAttribute(result.extinf_line, "x-dispatcharr-stream-order", `${position}`);
-    extinfLine = setAttribute(extinfLine, "x-dispatcharr-stream-count", `${count}`);
-    extinfLine = setAttribute(extinfLine, "x-dispatcharr-channel-streams", channel.order.join(","));
+    extinfLine = setAttribute(extinfLine, "x-dispatcharr-stream-count", countText);
+    extinfLine = setAttribute(extinfLine, "x-dispatcharr-channel-streams", orderText);
     if (extinfLine.endsWith(result.name)) {
       extinfLine = extinfLine.slice(0, extinfLine.length - result.name.length) + name;
     }

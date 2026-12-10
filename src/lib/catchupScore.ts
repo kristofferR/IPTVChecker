@@ -12,6 +12,18 @@ function clampScore10(value: number): number {
   return Math.min(10, Math.max(0, value));
 }
 
+function hasOwnKeys(obj: Record<number, ArchiveProbeEntry>): boolean {
+  for (const _ in obj) {
+    return true;
+  }
+  return false;
+}
+
+export type CatchupScoreChannel = Pick<
+  ChannelResult,
+  "index" | "content_type" | "catchup" | "catchup_days" | "catchup_source"
+>;
+
 /**
  * Catch-up score component, or null for playlists without any catch-up.
  *
@@ -20,29 +32,36 @@ function clampScore10(value: number): number {
  * shallower partial credit, fake none), and measured depth.
  */
 export function computeCatchupScore(
-  results: ChannelResult[],
+  results: readonly CatchupScoreChannel[],
   probes: Record<number, ArchiveProbeEntry>,
 ): number | null {
-  const liveChannels = results.filter((result) => result.content_type === "live");
-  if (liveChannels.length === 0) {
-    return null;
-  }
-  const catchupChannels = liveChannels.filter(hasArchive);
-  if (catchupChannels.length === 0) {
-    return null;
-  }
-  const coverage = catchupChannels.length / liveChannels.length;
-
+  let liveCount = 0;
+  let catchupCount = 0;
   let tested = 0;
   let reliabilityPoints = 0;
   let depthSum = 0;
-  for (const channel of catchupChannels) {
-    const entry = probes[channel.index];
-    const verdict = archiveVerdict(channel, entry);
-    const completed = entry != null && !entry.running && entry.checkedAt != null;
-    if (!completed) {
+  const hasProbes = hasOwnKeys(probes);
+
+  for (let i = 0; i < results.length; i += 1) {
+    const channel = results[i];
+    if (channel.content_type !== "live") {
       continue;
     }
+    liveCount += 1;
+    if (!hasArchive(channel)) {
+      continue;
+    }
+    catchupCount += 1;
+    if (!hasProbes) {
+      continue;
+    }
+
+    const entry = probes[channel.index];
+    if (entry == null || entry.running || entry.checkedAt == null) {
+      continue;
+    }
+
+    const verdict = archiveVerdict(channel, entry);
     tested += 1;
     if (verdict === "verified") {
       reliabilityPoints += 1;
@@ -58,6 +77,11 @@ export function computeCatchupScore(
     }
   }
 
+  if (liveCount === 0 || catchupCount === 0) {
+    return null;
+  }
+
+  const coverage = catchupCount / liveCount;
   if (tested === 0) {
     return clampScore10(coverage * 10);
   }
@@ -65,7 +89,7 @@ export function computeCatchupScore(
   const reliability = reliabilityPoints / tested;
   const depthScore = Math.min(1, depthSum / tested / FULL_DEPTH_DAYS);
   const verifiedScore = coverage * 0.5 + reliability * 0.35 + depthScore * 0.15;
-  const testedFraction = tested / catchupChannels.length;
+  const testedFraction = tested / catchupCount;
   return clampScore10((coverage * (1 - testedFraction) + verifiedScore * testedFraction) * 10);
 }
 

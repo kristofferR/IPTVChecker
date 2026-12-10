@@ -190,28 +190,91 @@ const CODEC_GENERATIONS: string[][] = [
   ["MPEG1"],
 ];
 
+/** Number of distinct non-null codec ranks (0..CODEC_GENERATIONS.length inclusive). */
+export const CODEC_RANK_COUNT = CODEC_GENERATIONS.length + 1;
+
+const CODEC_RANK_CACHE_LIMIT = 512;
+const codecRankCache = new Map<string, number | null>();
+
 /** Sort rank for a video codec: lower is newer. Unlisted codecs rank after listed ones. */
 export function codecRank(value: string | null): number | null {
-  const normalized = value?.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  if (!normalized || normalized === "UNKNOWN") return null;
-  const rank = CODEC_GENERATIONS.findIndex((names) =>
-    names.some((name) => normalized.startsWith(name)),
-  );
-  return rank === -1 ? CODEC_GENERATIONS.length : rank;
+  if (!value) return null;
+  const cached = codecRankCache.get(value);
+  if (cached !== undefined) return cached;
+
+  const normalized = value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  let result: number | null;
+  if (!normalized || normalized === "UNKNOWN") {
+    result = null;
+  } else {
+    let found = CODEC_GENERATIONS.length;
+    outer: for (let i = 0; i < CODEC_GENERATIONS.length; i += 1) {
+      const names = CODEC_GENERATIONS[i];
+      for (let j = 0; j < names.length; j += 1) {
+        if (normalized.startsWith(names[j])) {
+          found = i;
+          break outer;
+        }
+      }
+    }
+    result = found;
+  }
+
+  if (codecRankCache.size >= CODEC_RANK_CACHE_LIMIT) {
+    const oldest = codecRankCache.keys().next().value;
+    if (oldest !== undefined) codecRankCache.delete(oldest);
+  }
+  codecRankCache.set(value, result);
+  return result;
 }
 
-const fixedFormats = new Map<number, Intl.NumberFormat>();
+const NUMBER_FORMAT_CACHE_LIMIT = 64;
+const numberFormats = new Map<string, Intl.NumberFormat>();
+const fixedFormats = new Map<string, Intl.NumberFormat>();
+
+/** Returns a cached `Intl.NumberFormat` for the current (or given) locale and options. */
+export function getCachedNumberFormat(
+  options?: Intl.NumberFormatOptions,
+  locale: string = getFormatLocale(),
+): Intl.NumberFormat {
+  const key = options ? `${locale}|${JSON.stringify(options)}` : locale;
+  let format = numberFormats.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat(locale, options);
+    if (numberFormats.size >= NUMBER_FORMAT_CACHE_LIMIT) {
+      const oldest = numberFormats.keys().next().value;
+      if (oldest !== undefined) numberFormats.delete(oldest);
+    }
+    numberFormats.set(key, format);
+  }
+  return format;
+}
+
+/** Formats a number using a shared cached `Intl.NumberFormat`. */
+export function formatNumber(
+  value: number,
+  options?: Intl.NumberFormatOptions,
+  locale: string = getFormatLocale(),
+): string {
+  return getCachedNumberFormat(options, locale).format(value);
+}
 
 /** Locale-aware `value.toFixed(digits)`, without digit grouping. */
 function formatFixed(value: number, digits: number): string {
-  let format = fixedFormats.get(digits);
+  const locale = getFormatLocale();
+  const key = `${locale}:${digits}`;
+  let format = fixedFormats.get(key);
   if (!format) {
-    format = new Intl.NumberFormat(getFormatLocale(), {
+    format = new Intl.NumberFormat(locale, {
       minimumFractionDigits: digits,
       maximumFractionDigits: digits,
       useGrouping: false,
     });
-    fixedFormats.set(digits, format);
+    if (fixedFormats.size >= NUMBER_FORMAT_CACHE_LIMIT) {
+      const oldest = fixedFormats.keys().next().value;
+      if (oldest !== undefined) fixedFormats.delete(oldest);
+    }
+    fixedFormats.set(key, format);
   }
   return format.format(value);
 }

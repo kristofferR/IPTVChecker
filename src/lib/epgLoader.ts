@@ -14,44 +14,62 @@ let epgLoad: {
 const EPG_LOAD_TTL_MS = 6 * 60 * 60 * 1_000;
 
 // Every guide row asks for the load key on mount; deriving it means walking
-// tens of thousands of results, so it is cached per results array identity.
+// tens of thousands of channels, so it is cached on playlist + Dispatcharr
+// added rows (which own `tvg_id` and `content_type`), avoiding invalidation
+// on every scan flush.
 let requestCache: {
   playlist: unknown;
-  results: unknown;
+  addedRows: unknown;
+  fallbackResults: unknown;
   value: { key: string; sources: string[]; tvgIds: string[] };
 } | null = null;
 
-function epgLoadRequest() {
+export function getEpgLoadRequest() {
   const state = useAppStore.getState();
+  const fallbackResults = state.playlist == null ? state.flatResults : null;
   if (
     requestCache &&
     requestCache.playlist === state.playlist &&
-    requestCache.results === state.flatResults
+    requestCache.addedRows === state.dispatcharrAddedRows &&
+    requestCache.fallbackResults === fallbackResults
   ) {
     return requestCache.value;
   }
   const sources = state.playlist?.epg_sources ?? [];
   // The guide lists every channel, so the index must cover all of them.
-  const tvgIds = Array.from(
-    new Set(
-      state.flatResults
-        .filter((result) => result.content_type === "live")
-        .map((result) => result.tvg_id)
-        .filter((id): id is string => !!id),
-    ),
-  ).sort();
+  const tvgIdSet = new Set<string>();
+  const baseChannels = state.playlist?.channels ?? state.flatResults;
+  for (let i = 0; i < baseChannels.length; i += 1) {
+    const channel = baseChannels[i];
+    if (channel.content_type === "live" && channel.tvg_id) {
+      tvgIdSet.add(channel.tvg_id);
+    }
+  }
+  const addedRows = state.dispatcharrAddedRows;
+  for (let i = 0; i < addedRows.length; i += 1) {
+    const row = addedRows[i];
+    if (row.content_type === "live" && row.tvg_id) {
+      tvgIdSet.add(row.tvg_id);
+    }
+  }
+  const tvgIds = Array.from(tvgIdSet).sort();
   const key = JSON.stringify([
     state.playlist?.source_identity ?? state.playlist?.file_path ?? "",
     sources,
     tvgIds,
   ]);
   const value = { key, sources, tvgIds };
-  requestCache = { playlist: state.playlist, results: state.flatResults, value };
+  requestCache = {
+    playlist: state.playlist,
+    addedRows: state.dispatcharrAddedRows,
+    fallbackResults,
+    value,
+  };
   return value;
 }
 
 export function ensureEpgLoaded(): Promise<void> {
-  const { key, sources, tvgIds } = epgLoadRequest();
+  const { key, sources, tvgIds } = getEpgLoadRequest();
   if (
     epgLoad?.key === key &&
     (epgLoad.loadedAt == null || Date.now() - epgLoad.loadedAt < EPG_LOAD_TTL_MS)
@@ -63,7 +81,7 @@ export function ensureEpgLoaded(): Promise<void> {
   }
   const promise = loadEpg(sources, tvgIds).then(
     (summary) => {
-      if (epgLoad?.key !== key || epgLoadRequest().key !== key) {
+      if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
         return;
       }
       epgLoad.summary = summary;
@@ -84,7 +102,7 @@ export function ensureEpgLoaded(): Promise<void> {
       }
     },
     (error) => {
-      if (epgLoad?.key !== key || epgLoadRequest().key !== key) {
+      if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
         return;
       }
       logger.warn("[EPG] Load failed:", error);
@@ -121,7 +139,7 @@ export function fetchGuideProgrammes(
   const tvgId = result.tvg_id;
   return ensureEpgLoaded()
     .then(async () => {
-      const loadKey = epgLoadRequest().key;
+      const loadKey = getEpgLoadRequest().key;
       if (programmeCache?.loadKey !== loadKey) {
         programmeCache = { loadKey, entries: new Map() };
       }
@@ -130,7 +148,11 @@ export function fetchGuideProgrammes(
       if (cached) return cached;
       const programmes = await getEpgProgrammes(epgSourcesFor(result), tvgId, from, to);
       if (programmeCache.entries.size >= PROGRAMME_CACHE_LIMIT) {
-        programmeCache.entries.clear();
+        // FIFO eviction avoids wiping all 4,000 cached rows at once.
+        const oldestKey = programmeCache.entries.keys().next().value;
+        if (oldestKey !== undefined) {
+          programmeCache.entries.delete(oldestKey);
+        }
       }
       programmeCache.entries.set(cacheKey, programmes);
       return programmes;

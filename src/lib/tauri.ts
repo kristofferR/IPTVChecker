@@ -50,8 +50,13 @@ export function setPlayerFullscreen(fullscreen: boolean): Promise<void> {
   return invoke("set_player_fullscreen", { fullscreen });
 }
 
-function toCommandChannelResults(results: ChannelResult[]) {
-  return results.map(toCommandChannelResult);
+function toCommandChannelResults(results: ChannelResult[]): ChannelResult[] {
+  for (let i = 0; i < results.length; i += 1) {
+    if (results[i].error_reason === undefined) {
+      return results.map(toCommandChannelResult);
+    }
+  }
+  return results;
 }
 
 export async function openPlaylist(

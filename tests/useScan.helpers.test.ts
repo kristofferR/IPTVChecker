@@ -1,10 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import {
   applyResultUpdates,
+  buildResultCollections,
   emptyResultCollections,
   resultAtIndex,
   type ScanResultCollections,
 } from "../src/hooks/useScan.helpers";
+import { countStatusOptions } from "../src/lib/filters";
 import type { ChannelResult } from "../src/lib/types";
 
 function buildResult(index: number, overrides: Partial<ChannelResult> = {}): ChannelResult {
@@ -126,5 +128,93 @@ describe("useScan repeated indices within one batch", () => {
     expect(next.metrics.presentCount).toBe(1);
     expect(next.metrics.lowFpsCount).toBe(1);
     expect(resultAtIndex(next, 4)?.status).toBe("alive");
+  });
+});
+
+describe("useScan chunked immutability and incremental statusCounts", () => {
+  it("preserves immutability across multiple 256-item chunks and matches full countStatusOptions", () => {
+    const initial = Array.from({ length: 600 }, (_, i) =>
+      buildResult(i, {
+        status: i % 3 === 0 ? "pending" : "alive",
+        catchup: i % 5 === 0 ? "xc" : null,
+        catchup_days: i % 5 === 0 ? 7 : null,
+      }),
+    );
+    const base = buildResultCollections(initial);
+    const snapshotBefore = base.flatResults;
+
+    const updates: ChannelResult[] = [
+      buildResult(0, { status: "dead", audio_only: true }),
+      buildResult(260, {
+        status: "placeholder",
+        frozen_video: true,
+        low_bitrate: true,
+        label_mismatches: ["Expected 4K, got 1080p"],
+      }),
+      buildResult(515, {
+        status: "geoblocked_confirmed",
+        catchup: "xc",
+        catchup_days: 3,
+      }),
+      buildResult(599, { status: "drm" }),
+      // Repeated index in the same batch transitions checking -> alive.
+      buildResult(300, { status: "checking" }),
+      buildResult(300, { status: "alive", low_framerate: true }),
+    ];
+
+    const next = applyResultUpdates(base, updates);
+
+    // Base collection remains untouched.
+    expect(snapshotBefore[0].status).toBe("pending");
+    expect(snapshotBefore[260].status).toBe("alive");
+    expect(next.flatResults).not.toBe(snapshotBefore);
+    expect(resultAtIndex(next, 260)?.status).toBe("placeholder");
+    expect(resultAtIndex(next, 300)?.status).toBe("alive");
+    expect(resultAtIndex(next, 515)?.status).toBe("geoblocked_confirmed");
+
+    const duplicates = new Set([0, 260, 9999]);
+    const probes = {
+      0: {
+        running: false,
+        checkedAt: 100,
+        outcomes: [
+          {
+            label: "Archive -1 h",
+            daysBack: 0,
+            ok: true,
+            depthVerified: true,
+            depthUnknown: false,
+            requestedStartEpochS: 0,
+            requestUrl: "http://example.invalid/a",
+            responseUrl: null,
+            latencyMs: 50,
+            error: null,
+          },
+        ],
+      },
+    };
+
+    for (const separatePlaceholder of [false, true]) {
+      const full = countStatusOptions(
+        next.flatResults,
+        "",
+        "all",
+        duplicates,
+        undefined,
+        separatePlaceholder,
+        probes,
+      );
+      const fast = countStatusOptions(
+        next.flatResults,
+        "",
+        "all",
+        duplicates,
+        undefined,
+        separatePlaceholder,
+        probes,
+        { statusCounts: next.statusCounts!, positions: next.positions },
+      );
+      expect(fast).toEqual(full);
+    }
   });
 });

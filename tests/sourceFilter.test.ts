@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   applyContentVisibilityToPreview,
   applySourceFilterToPreview,
+  buildVisiblePlaylistPreview,
   compileSourceFilterRegex,
   hasDirtySourceFilter,
   normalizeSourceFilter,
@@ -236,5 +237,29 @@ describe("sourceFilter helpers", () => {
     expect(filtered.epg_sources_by_playlist).toEqual({
       "live.m3u8": ["https://example.com/live.xml"],
     });
+  });
+
+  it("fuses source filter and hideVodContent identically to sequential passes", () => {
+    const richPreview: PlaylistPreview = {
+      ...preview,
+      epg_sources: ["https://example.com/a.xml", "https://example.com/b.xml"],
+      epg_sources_by_playlist: {
+        "a.m3u8": ["https://example.com/a.xml"],
+        "b.m3u8": ["https://example.com/b.xml"],
+      },
+      channels: [
+        { ...preview.channels[0], playlist: "a.m3u8" },
+        { ...preview.channels[1], playlist: "b.m3u8" },
+        { ...preview.channels[2], name: "Disney Movie", playlist: "b.m3u8" },
+      ],
+    };
+
+    const sequential = applyContentVisibilityToPreview(
+      applySourceFilterToPreview(richPreview, "disney"),
+      true,
+    );
+    const fused = buildVisiblePlaylistPreview(richPreview, "disney", true);
+    expect(fused).toEqual(sequential);
+    expect(buildVisiblePlaylistPreview(richPreview, "", false)).toBe(richPreview);
   });
 });

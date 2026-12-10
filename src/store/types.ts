@@ -1,4 +1,4 @@
-import type { ScanUiMetrics } from "../hooks/useScan.helpers";
+import type { ScanStatusCounts, ScanUiMetrics } from "../hooks/useScan.helpers";
 import type { ArchiveDownload } from "../lib/archiveDownload";
 import type { ArchiveProbeEntry } from "../lib/archiveProbe";
 import type { ArchiveVerifyRun } from "../lib/archiveVerifyRun";
@@ -63,6 +63,9 @@ export interface ScanCollectionsUpdate {
   flatResults: ChannelResult[];
   resultPositions: Map<number, number>;
   uiMetrics: ScanUiMetrics;
+  resultChunks?: readonly (readonly ChannelResult[])[];
+  statusCounts?: ScanStatusCounts;
+  resultsVersion?: number;
 }
 
 export interface ScanRuntimeUpdate {
@@ -79,10 +82,16 @@ export interface ScanRuntimeUpdate {
 
 export interface ScanSlice {
   flatResults: ChannelResult[];
+  /** Immutable 256-element chunks backing `flatResults`. */
+  resultChunks: readonly (readonly ChannelResult[])[];
+  /** Monotonic counter incremented whenever scan results change. */
+  resultsVersion: number;
   /** Channel index -> position in `flatResults`. Mutated in place as results
-   *  arrive, so subscribe to `flatResults` to observe changes. */
+   *  arrive, so subscribe to `flatResults` or `resultsVersion` to observe changes. */
   resultPositions: Map<number, number>;
   uiMetrics: ScanUiMetrics;
+  /** Incremental status & flag tallies maintained in O(batch). */
+  statusCounts: ScanStatusCounts;
   duplicateIndices: Set<number>;
   progress: ScanProgress | null;
   summary: ScanSummary | null;
@@ -97,6 +106,11 @@ export interface ScanSlice {
 
   applyScanCollections: (update: ScanCollectionsUpdate) => void;
   applyScanRuntime: (update: ScanRuntimeUpdate) => void;
+  /** Atomically commits scan collection and runtime updates in one store notification. */
+  applyScanFlush: (
+    collections: ScanCollectionsUpdate | null,
+    runtime: ScanRuntimeUpdate | null,
+  ) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +137,8 @@ export interface FilterSlice {
 export interface ArchiveSlice {
   /** Session-only spot-probe results for catch-up channels, keyed by channel index. */
   archiveProbes: Record<number, ArchiveProbeEntry>;
+  /** Number of entries in `archiveProbes` currently in `running: true` state (O(1) check). */
+  runningArchiveProbeCount: number;
   /** Changes whenever per-playlist archive state is reset. */
   archiveProbeGeneration: number;
   /** Whether a programme selected in the Guide is being tested. */
@@ -137,6 +153,12 @@ export interface ArchiveSlice {
   archiveDownloads: Record<string, ArchiveDownload>;
 
   setArchiveProbe: (generation: number, index: number, entry: ArchiveProbeEntry) => void;
+  /** Apply multiple probe updates (and optional verify run update) in a single spread. */
+  setArchiveProbesBatch: (
+    generation: number,
+    updates: ReadonlyArray<readonly [number, ArchiveProbeEntry]>,
+    verifyRun?: ArchiveVerifyRun | null,
+  ) => void;
   setArchiveGuideTestRunning: (running: boolean) => void;
   setEpgLoadSummary: (summary: EpgLoadSummary | null) => void;
   setArchiveVerifyRun: (run: ArchiveVerifyRun | null) => void;

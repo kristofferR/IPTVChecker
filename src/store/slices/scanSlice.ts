@@ -1,4 +1,5 @@
 import type { StateCreator } from "zustand";
+import { computeStatusCounts, emptyStatusCounts } from "../../hooks/useScan.helpers";
 import type {
   AppStore,
   ScanCollectionsUpdate,
@@ -12,10 +13,25 @@ export const EMPTY_TELEMETRY: ScanTelemetry = {
   etaSeconds: null,
 };
 
+function buildCollectionPatch(state: AppStore, update: ScanCollectionsUpdate): Partial<ScanSlice> {
+  return {
+    flatResults: update.flatResults,
+    resultChunks:
+      update.resultChunks ?? (update.flatResults.length > 0 ? [update.flatResults] : []),
+    resultsVersion: update.resultsVersion ?? state.resultsVersion + 1,
+    resultPositions: update.resultPositions,
+    uiMetrics: update.uiMetrics,
+    statusCounts: update.statusCounts ?? computeStatusCounts(update.flatResults),
+  };
+}
+
 export const createScanSlice: StateCreator<AppStore, [], [], ScanSlice> = (set) => ({
   flatResults: [],
+  resultChunks: [],
+  resultsVersion: 0,
   resultPositions: new Map(),
   uiMetrics: { presentCount: 0, lowFpsCount: 0, mislabeledCount: 0 },
+  statusCounts: emptyStatusCounts(),
   duplicateIndices: new Set(),
   progress: null,
   summary: null,
@@ -27,10 +43,16 @@ export const createScanSlice: StateCreator<AppStore, [], [], ScanSlice> = (set) 
   busyAccounts: [],
 
   applyScanCollections: (update: ScanCollectionsUpdate) =>
-    set({
-      flatResults: update.flatResults,
-      resultPositions: update.resultPositions,
-      uiMetrics: update.uiMetrics,
-    }),
+    set((state) => buildCollectionPatch(state, update)),
   applyScanRuntime: (update: ScanRuntimeUpdate) => set(update),
+  applyScanFlush: (collections: ScanCollectionsUpdate | null, runtime: ScanRuntimeUpdate | null) =>
+    set((state) => {
+      if (!collections && !runtime) return state;
+      if (!collections) return runtime!;
+      if (!runtime) return buildCollectionPatch(state, collections);
+      return {
+        ...runtime,
+        ...buildCollectionPatch(state, collections),
+      };
+    }),
 });

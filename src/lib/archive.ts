@@ -112,7 +112,40 @@ function appendQuery(url: string, query: string): string {
   return `${requestUrl}${requestUrl.includes("?") ? "&" : "?"}${query}${fragment}`;
 }
 
-/** "YYYY-MM-DD:HH-MM" in UTC, the start format Xtream timeshift URLs expect. */
+const XTREAM_TIMEZONE_FORMATTER_CACHE_LIMIT = 64;
+const xtreamTimezoneFormatters = new Map<string, Intl.DateTimeFormat | null>();
+
+function getXtreamTimezoneFormatter(timezone: string): Intl.DateTimeFormat | null {
+  const cached = xtreamTimezoneFormatters.get(timezone);
+  if (cached !== undefined) return cached;
+
+  let formatter: Intl.DateTimeFormat | null;
+  try {
+    formatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+  } catch {
+    formatter = null;
+  }
+
+  if (xtreamTimezoneFormatters.size >= XTREAM_TIMEZONE_FORMATTER_CACHE_LIMIT) {
+    const oldest = xtreamTimezoneFormatters.keys().next().value;
+    if (oldest !== undefined) xtreamTimezoneFormatters.delete(oldest);
+  }
+  xtreamTimezoneFormatters.set(timezone, formatter);
+  return formatter;
+}
+
+function pad2(value: number): string {
+  return value < 10 ? `0${value}` : String(value);
+}
+
 /**
  * "YYYY-MM-DD:HH-MM" as the Xtream panel expects it. Panels interpret the
  * start in their own timezone (the server_info `timezone`), so a UTC clock
@@ -120,28 +153,49 @@ function appendQuery(url: string, query: string): string {
  */
 function formatXtreamStart(epochS: number, timezone: string | null | undefined): string {
   const date = new Date(epochS * 1000);
-  const pad = (value: number) => String(value).padStart(2, "0");
   if (timezone) {
-    try {
-      const parts = new Intl.DateTimeFormat("en-CA", {
-        timeZone: timezone,
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hourCycle: "h23",
-      }).formatToParts(date);
-      const get = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
-      const stamp = `${get("year")}-${get("month")}-${get("day")}:${get("hour")}-${get("minute")}`;
-      if (/^\d{4}-\d{2}-\d{2}:\d{2}-\d{2}$/.test(stamp)) return stamp;
-    } catch {
-      // Unknown zone name: fall through to UTC.
+    const formatter = getXtreamTimezoneFormatter(timezone);
+    if (formatter) {
+      const parts = formatter.formatToParts(date);
+      let year = "";
+      let month = "";
+      let day = "";
+      let hour = "";
+      let minute = "";
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i];
+        switch (part.type) {
+          case "year":
+            year = part.value;
+            break;
+          case "month":
+            month = part.value;
+            break;
+          case "day":
+            day = part.value;
+            break;
+          case "hour":
+            hour = part.value;
+            break;
+          case "minute":
+            minute = part.value;
+            break;
+        }
+      }
+      if (
+        year.length === 4 &&
+        month.length === 2 &&
+        day.length === 2 &&
+        hour.length === 2 &&
+        minute.length === 2
+      ) {
+        return `${year}-${month}-${day}:${hour}-${minute}`;
+      }
     }
   }
-  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}:${pad(
+  return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}:${pad2(
     date.getUTCHours(),
-  )}-${pad(date.getUTCMinutes())}`;
+  )}-${pad2(date.getUTCMinutes())}`;
 }
 
 /** `http(s)://host[/prefix][/live]/user/pass/id[.ext]` — Xtream live URL shape. */
@@ -233,33 +287,90 @@ type ArchiveUpdateTarget = Pick<
   "index" | "catchup" | "catchup_days" | "extinf_line"
 >;
 
+function applyUpdateToItem<T extends ArchiveUpdateTarget>(
+  item: T,
+  update: XtreamArchiveChannelUpdate,
+): T {
+  if (
+    item.catchup === update.catchup &&
+    item.catchup_days === update.catchup_days &&
+    item.extinf_line === update.extinf_line
+  ) {
+    return item;
+  }
+  return {
+    ...item,
+    catchup: update.catchup,
+    catchup_days: update.catchup_days,
+    extinf_line: update.extinf_line,
+  };
+}
+
 export function applyXtreamArchiveUpdates<T extends ArchiveUpdateTarget>(
   items: T[],
   updates: XtreamArchiveChannelUpdate[],
+  positions?: ReadonlyMap<number, number>,
 ): T[] {
-  if (updates.length === 0) return items;
+  if (items.length === 0 || updates.length === 0) return items;
 
-  const updatesByIndex = new Map(updates.map((update) => [update.index, update]));
-  let changed = false;
-  const next = items.map((item) => {
-    const update = updatesByIndex.get(item.index);
-    if (
-      !update ||
-      (item.catchup === update.catchup &&
-        item.catchup_days === update.catchup_days &&
-        item.extinf_line === update.extinf_line)
-    ) {
-      return item;
+  // O(k) fast path when a position map is available.
+  if (positions) {
+    let next: T[] | null = null;
+    for (let i = 0; i < updates.length; i += 1) {
+      const update = updates[i];
+      const pos = positions.get(update.index);
+      if (pos == null) continue;
+      const current = (next ?? items)[pos];
+      if (!current) continue;
+      const updated = applyUpdateToItem(current, update);
+      if (updated !== current) {
+        if (next === null) next = items.slice();
+        next[pos] = updated;
+      }
     }
-    changed = true;
-    return {
-      ...item,
-      catchup: update.catchup,
-      catchup_days: update.catchup_days,
-      extinf_line: update.extinf_line,
-    };
-  });
-  return changed ? next : items;
+    return next ?? items;
+  }
+
+  // Avoid allocating a huge Map when updating 1–4 items against thousands of updates.
+  if (items.length <= 4 && updates.length > items.length * 4) {
+    let next: T[] | null = null;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      let matched: XtreamArchiveChannelUpdate | null = null;
+      for (let j = updates.length - 1; j >= 0; j -= 1) {
+        if (updates[j].index === item.index) {
+          matched = updates[j];
+          break;
+        }
+      }
+      if (!matched) continue;
+      const updated = applyUpdateToItem(item, matched);
+      if (updated !== item) {
+        if (next === null) next = items.slice();
+        next[i] = updated;
+      }
+    }
+    return next ?? items;
+  }
+
+  const updatesByIndex = new Map<number, XtreamArchiveChannelUpdate>();
+  for (let i = 0; i < updates.length; i += 1) {
+    updatesByIndex.set(updates[i].index, updates[i]);
+  }
+
+  // Lazy copy-on-write: only clone `items` once a channel actually changes.
+  let next: T[] | null = null;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const update = updatesByIndex.get(item.index);
+    if (!update) continue;
+    const updated = applyUpdateToItem(item, update);
+    if (updated !== item) {
+      if (next === null) next = items.slice();
+      next[i] = updated;
+    }
+  }
+  return next ?? items;
 }
 
 export function applyXtreamArchiveUpdatesToPreview(

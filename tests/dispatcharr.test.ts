@@ -716,4 +716,94 @@ describe("dispatcharr helpers", () => {
     // Full scans cover the real stream only.
     expect(dispatcharrLinkedIndices(results, {})).toEqual([0]);
   });
+
+  it("updates DispatcharrView incrementally across scan flushes including down-account transitions", () => {
+    const withAccount = (row: ChannelResult, accountId: number) => {
+      const title = row.extinf_line.lastIndexOf(",");
+      return {
+        ...row,
+        extinf_line: `${row.extinf_line.slice(0, title)} x-dispatcharr-account-id="${accountId}"${row.extinf_line.slice(title)}`,
+      };
+    };
+
+    const initial = [
+      ...channelRows(10, "News One", [
+        { id: 1, status: "pending" },
+        { id: 2, status: "pending" },
+      ]),
+      ...channelRows(20, "Sports", [{ id: 3, status: "pending" }], 2),
+      ...channelRows(30, "Movies", [{ id: 4, status: "pending" }], 3),
+      ...channelRows(40, "Kids", [{ id: 5, status: "pending" }], 4),
+      ...channelRows(50, "Docs", [{ id: 6, status: "pending" }], 5),
+    ].map((row, i) => withAccount(row, i === 1 ? 8 : 7));
+
+    const view1 = getDispatcharrView(initial, {});
+    if (!view1) throw new Error("missing view1");
+    expect(view1.downAccounts).toEqual([]);
+    expect(view1.byChannelId.get(10)?.primaryDead).toBe(false);
+
+    // Flush 1: 4 streams on account 7 fail (below min 5 threshold).
+    const flush1 = initial.slice();
+    for (const idx of [0, 2, 3, 4]) {
+      flush1[idx] = { ...flush1[idx], status: "dead", error_reason: "HTTP 502" };
+    }
+    const view2 = getDispatcharrView(flush1, {});
+    if (!view2) throw new Error("missing view2");
+    expect(view2.downAccounts).toEqual([]);
+    expect(view2.byChannelId.get(10)?.primaryDead).toBe(true);
+    // Previous view snapshot must stay untouched (immutable).
+    expect(view1.byChannelId.get(10)?.primaryDead).toBe(false);
+
+    // Flush 2: 5th stream on account 7 fails -> account 7 transitions to down,
+    // flipping earlier channels on account 7 from primaryDead to primaryProviderDown.
+    const flush2 = flush1.slice();
+    flush2[5] = { ...flush2[5], status: "dead", error_reason: "HTTP 502" };
+    const view3 = getDispatcharrView(flush2, {});
+    if (!view3) throw new Error("missing view3");
+    expect(view3.downAccounts).toHaveLength(1);
+    expect(view3.downAccounts[0].accountId).toBe(7);
+    expect(view3.byChannelId.get(10)?.primaryProviderDown).toBe(true);
+    expect(view3.byChannelId.get(10)?.primaryDead).toBe(false);
+    expect(view3.byStreamIndex.get(0)?.primaryProviderDown).toBe(true);
+
+    // Flush 3: 2 streams on account 7 recover -> drops below 90% failed threshold.
+    const flush3 = flush2.slice();
+    flush3[4] = { ...flush3[4], status: "alive", error_reason: null };
+    flush3[5] = { ...flush3[5], status: "alive", error_reason: null };
+    const view4 = getDispatcharrView(flush3, {});
+    if (!view4) throw new Error("missing view4");
+    expect(view4.downAccounts).toEqual([]);
+    expect(view4.byChannelId.get(10)?.primaryProviderDown).toBe(false);
+    expect(view4.byChannelId.get(10)?.primaryDead).toBe(true);
+  });
+
+  it("handles proxy playlist fast-path and fallback edge cases", () => {
+    const preview = (urls: string[]) =>
+      ({
+        channels: urls.map((url, index) => ({
+          ...makeResult(index, "#EXTINF:-1,Channel", "Channel"),
+          url,
+        })),
+      }) as unknown as PlaylistPreview;
+
+    expect(
+      dispatcharrServerOfProxyPlaylist(
+        preview([
+          "http://dvr.example:9191/proxy/ts/stream/abc-1",
+          "http://dvr.example:9191/proxy/hls/stream/def_2.m3u8",
+          "http://dvr.example:9191/proxy/ts/stream/ghi?token=1",
+        ]),
+      ),
+    ).toBe("http://dvr.example:9191");
+
+    // Dot-segment path traversal escapes /proxy/ts/stream/ -> rejected.
+    expect(
+      dispatcharrServerOfProxyPlaylist(
+        preview([
+          "http://dvr.example:9191/proxy/ts/stream/a",
+          "http://dvr.example:9191/proxy/ts/stream/../../../live/1.ts",
+        ]),
+      ),
+    ).toBeNull();
+  });
 });

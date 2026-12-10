@@ -2,9 +2,57 @@ import { getExtinfAttribute } from "./extinf";
 import type { StreamMetadata } from "./playback";
 import type { Channel, ChannelResult } from "./types";
 
-function pendingScanFields() {
+// Keep frontend pending-result IDs aligned with the backend parser.
+export function getChannelIdFromUrl(url: string): string {
+  if (url.length === 0) {
+    return "Unknown";
+  }
+
+  const slash = url.lastIndexOf("/");
+  const segment = slash === -1 ? url : url.slice(slash + 1);
+  if (segment.length === 0) {
+    return "Unknown";
+  }
+
+  return segment.includes(".ts") ? segment.replace(".ts", "") : segment;
+}
+
+export function getChannelErrorReason(result: Pick<ChannelResult, "error_reason">): string | null {
+  return result.error_reason?.trim() || null;
+}
+
+export function getScreenshotErrorReason(
+  result: Pick<ChannelResult, "screenshot_error_reason">,
+): string | null {
+  return result.screenshot_error_reason?.trim() || null;
+}
+
+export function toCommandChannelResult(result: ChannelResult): ChannelResult {
   return {
-    status: "pending" as const,
+    ...result,
+    error_reason: result.error_reason ?? null,
+  };
+}
+
+export function toPendingChannelResult(channel: Channel): ChannelResult {
+  return {
+    index: channel.index,
+    playlist: channel.playlist,
+    name: channel.name,
+    group: channel.group,
+    language: channel.language,
+    tvg_id: channel.tvg_id,
+    tvg_name: channel.tvg_name,
+    tvg_logo: channel.tvg_logo,
+    tvg_chno: channel.tvg_chno,
+    catchup: channel.catchup,
+    catchup_days: channel.catchup_days,
+    catchup_source: channel.catchup_source,
+    url: channel.url,
+    content_type: channel.content_type,
+    extinf_line: channel.extinf_line,
+    metadata_lines: channel.metadata_lines,
+    status: "pending",
     codec: null,
     resolution: null,
     width: null,
@@ -27,49 +75,11 @@ function pendingScanFields() {
     frozen_video: false,
     low_bitrate: false,
     error_message: null,
+    channel_id: getChannelIdFromUrl(channel.url),
     stream_url: null,
     retry_count: null,
     error_reason: null,
     drm_system: null,
-  };
-}
-
-// Keep frontend pending-result IDs aligned with the backend parser.
-export function getChannelIdFromUrl(url: string): string {
-  if (url.length === 0) {
-    return "Unknown";
-  }
-
-  const segment = url.split("/").at(-1) ?? "Unknown";
-  if (segment.length === 0) {
-    return "Unknown";
-  }
-
-  return segment.replace(".ts", "");
-}
-
-export function getChannelErrorReason(result: Pick<ChannelResult, "error_reason">): string | null {
-  return result.error_reason?.trim() || null;
-}
-
-export function getScreenshotErrorReason(
-  result: Pick<ChannelResult, "screenshot_error_reason">,
-): string | null {
-  return result.screenshot_error_reason?.trim() || null;
-}
-
-export function toCommandChannelResult(result: ChannelResult): ChannelResult {
-  return {
-    ...result,
-    error_reason: result.error_reason ?? null,
-  };
-}
-
-export function toPendingChannelResult(channel: Channel): ChannelResult {
-  return {
-    ...channel,
-    ...pendingScanFields(),
-    channel_id: getChannelIdFromUrl(channel.url),
   };
 }
 
@@ -163,6 +173,32 @@ export function mergeSuccessfulPlaybackResult(
 export function resetChannelResultForRescan(result: ChannelResult): ChannelResult {
   return {
     ...result,
-    ...pendingScanFields(),
+    status: "pending",
+    codec: null,
+    resolution: null,
+    width: null,
+    height: null,
+    fps: null,
+    latency_ms: null,
+    hdr_format: null,
+    video_bitrate: null,
+    audio_bitrate: null,
+    audio_codec: null,
+    audio_channel_layout: null,
+    audio_only: false,
+    screenshot_path: null,
+    screenshot_error_reason: null,
+    probe_error_reason: null,
+    sample_clip_path: null,
+    sample_clip_format: null,
+    label_mismatches: [],
+    low_framerate: false,
+    frozen_video: false,
+    low_bitrate: false,
+    error_message: null,
+    stream_url: null,
+    retry_count: null,
+    error_reason: null,
+    drm_system: null,
   };
 }
