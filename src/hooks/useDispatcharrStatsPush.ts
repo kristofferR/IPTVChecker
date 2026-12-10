@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { formatCount, t } from "../i18n";
-import { dispatcharrTarget, isDispatcharrPreview } from "../lib/dispatcharr";
+import { dispatcharrTarget, isDispatcharrPreview } from "../lib/dispatcharrMeta";
 import { errorToString } from "../lib/errors";
 import { logger } from "../lib/logger";
 import { dispatcharrPushStreamStats } from "../lib/tauri";

@@ -10,6 +10,13 @@ import {
 import { type MessageKey, t } from "../i18n";
 import { hasArchive } from "./archive";
 import {
+  DEFAULT_FIX_PREFERENCES,
+  DISPATCHARR_STATUS_FILTERS,
+  type DispatcharrStatusFilter,
+  type FixPreferences,
+  isDispatcharrStatusFilter,
+} from "./dispatcharrMeta";
+import {
   type ArchiveProbes,
   CATCHUP_VERDICT_FILTERS,
   filterResultsShared,
@@ -17,13 +24,25 @@ import {
 } from "./filters";
 import { codecRank } from "./format";
 import type {
-  AppSettings,
   ChannelResult,
   ChannelStatus,
   DispatcharrRankSignal,
   DispatcharrTarget,
-  PlaylistPreview,
 } from "./types";
+
+export {
+  apiKeyFingerprint,
+  DEFAULT_FIX_PREFERENCES,
+  DISPATCHARR_STATUS_FILTERS,
+  type DispatcharrStatusFilter,
+  dispatcharrServerOfProxyPlaylist,
+  dispatcharrTarget,
+  type FixPreferences,
+  fixPreferencesFrom,
+  isDispatcharrPreview,
+  isDispatcharrStatusFilter,
+  normalizeDispatcharrServer,
+} from "./dispatcharrMeta";
 
 /** Dispatcharr IDs embedded as `x-dispatcharr-*` EXTINF attributes by the
  *  backend's M3U synthesis (mirror of `dispatcharr_ids_from_extinf`). */
@@ -48,64 +67,6 @@ export interface DispatcharrStreamRef {
   /** The channel's complete stream order at load, including streams that
    *  have no row (no URL). */
   channelStreams: number[] | null;
-}
-
-const DISPATCHARR_ENDPOINTS: Array<[string, string[]]> = [
-  ["/proxy/", ["ts/", "hls/", "vod/"]],
-  ["/output/", ["m3u", "epg"]],
-  [
-    "/api/",
-    [
-      "channels/",
-      "m3u/",
-      "epg/",
-      "accounts/",
-      "core/",
-      "hdhr/",
-      "vod/",
-      "catchup/",
-      "connect/",
-      "plugins/",
-      "schema/",
-    ],
-  ],
-];
-
-/** Where a pasted Dispatcharr endpoint ("/proxy/ts/...", "/output/m3u",
- *  "/api/channels/...", or a bare trailing "/api") starts in a URL path. A
- *  segment such as "/api/" not followed by a Dispatcharr endpoint belongs to
- *  a reverse-proxy prefix ("/api/dispatcharr") and is kept. Mirrors the
- *  backend. */
-function dispatcharrEndpointStart(path: string): number | null {
-  // Trailing slash so a path ending in a marker ("/dispatcharr/api") matches.
-  const lower = `${path.toLowerCase()}/`;
-  let start: number | null = null;
-  for (const [marker, next] of DISPATCHARR_ENDPOINTS) {
-    for (let at = lower.indexOf(marker); at >= 0; at = lower.indexOf(marker, at + 1)) {
-      const rest = lower.slice(at + marker.length);
-      // Only slashes left: a bare "/api/" ending the URL.
-      const bare = rest.replaceAll("/", "") === "";
-      if ((bare || next.some((segment) => rest.startsWith(segment))) && at > (start ?? -1)) {
-        start = at;
-      }
-    }
-  }
-  return start;
-}
-
-/** Base URL of a Dispatcharr instance, accepting pasted proxy, output, or API
- *  URLs and keeping any reverse-proxy path prefix. */
-export function normalizeDispatcharrServer(value: string): string | null {
-  try {
-    const parsed = new URL(value.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (!parsed.hostname || parsed.username || parsed.password) return null;
-    const cut = dispatcharrEndpointStart(parsed.pathname);
-    const prefix = parsed.pathname.slice(0, cut ?? undefined);
-    return `${parsed.origin}${prefix.replace(/\/+$/, "")}`;
-  } catch {
-    return null;
-  }
 }
 
 const ADDED_ATTR = "x-dispatcharr-added";
@@ -405,18 +366,6 @@ export function parseDispatcharrIds(extinfLine: string): DispatcharrStreamRef | 
     server: server ?? null,
     channelStreams: channelStreamsRaw !== null ? parseChannelStreamsList(channelStreamsRaw) : null,
   };
-}
-
-/** Where writes for the loaded Dispatcharr source go, or null. */
-export function dispatcharrTarget(preview: PlaylistPreview | null): DispatcharrTarget | null {
-  const sourceIdentity = preview?.source_identity;
-  const connection = preview?.dispatcharr_connection;
-  return sourceIdentity && connection ? { sourceIdentity, connection } : null;
-}
-
-/** A native Dispatcharr source: the backend records its connection. */
-export function isDispatcharrPreview(preview: PlaylistPreview | null): boolean {
-  return Boolean(preview?.dispatcharr_connection);
 }
 
 export interface DispatcharrStreamEntry {
@@ -1397,20 +1346,6 @@ export function getDispatcharrView(
   return null;
 }
 
-/** Channel-level status filters, only offered for Dispatcharr sources. Keys
- *  are filter values; labels are translated once, at module load. */
-export const DISPATCHARR_STATUS_FILTERS = {
-  primary_dead: t("dispatcharr.statusFilters.primaryDead"),
-  has_dead: t("dispatcharr.statusFilters.hasDead"),
-  all_dead: t("dispatcharr.statusFilters.allDead"),
-};
-
-export type DispatcharrStatusFilter = keyof typeof DISPATCHARR_STATUS_FILTERS;
-
-export function isDispatcharrStatusFilter(value: string): value is DispatcharrStatusFilter {
-  return value in DISPATCHARR_STATUS_FILTERS;
-}
-
 export function matchesDispatcharrStatus(
   channel: DispatcharrChannelView,
   filter: DispatcharrStatusFilter,
@@ -1484,49 +1419,6 @@ export type FixProposal =
   | { kind: "change"; order: number[]; dead: number; lowQuality: number };
 
 /** How Fix order ranks streams (Settings > Dispatcharr). */
-export interface FixPreferences {
-  /** Signals compared in order; a tie on one falls through to the next. */
-  rankOrder: DispatcharrRankSignal[];
-  deadStreams: "unlink" | "move_to_end";
-  /** Streams flagged low bitrate or frozen follow the dead-streams policy. */
-  lowQualityAsDead: boolean;
-}
-
-const RANK_SIGNALS: DispatcharrRankSignal[] = [
-  "resolution",
-  "frame_rate",
-  "bitrate",
-  "latency",
-  "audio_bitrate",
-  "codec",
-];
-
-export const DEFAULT_FIX_PREFERENCES: FixPreferences = {
-  rankOrder: RANK_SIGNALS,
-  deadStreams: "unlink",
-  lowQualityAsDead: false,
-};
-
-/** Preferences from settings, with the rank order deduplicated and any
- *  missing signal appended, so an old or edited settings file still ranks
- *  on every signal. */
-export function fixPreferencesFrom(
-  settings: Pick<
-    AppSettings,
-    "dispatcharr_rank_order" | "dispatcharr_dead_streams" | "dispatcharr_low_quality_as_dead"
-  >,
-): FixPreferences {
-  const chosen = (settings.dispatcharr_rank_order ?? []).filter((signal) =>
-    RANK_SIGNALS.includes(signal),
-  );
-  const rankOrder = [...new Set([...chosen, ...RANK_SIGNALS])];
-  return {
-    rankOrder,
-    deadStreams: settings.dispatcharr_dead_streams ?? "unlink",
-    lowQualityAsDead: settings.dispatcharr_low_quality_as_dead ?? false,
-  };
-}
-
 function kbps(bitrate: string | null): number {
   const value = Number.parseFloat(bitrate ?? "");
   return Number.isFinite(value) ? value : 0;
@@ -1651,86 +1543,6 @@ export function expandDispatcharrSelection(
       )
     : new Set(indices);
   return Array.from(expanded).sort((a, b) => a - b);
-}
-
-const PROXY_STREAM_PATH = /\/proxy\/(?:ts|hls)\/stream\//i;
-const ENDPOINT_SEGMENTS = new Set(DISPATCHARR_ENDPOINTS.map(([marker]) => marker.slice(1, -1)));
-
-function isProxyStreamUrl(url: string): boolean {
-  try {
-    return PROXY_STREAM_PATH.test(new URL(url).pathname);
-  } catch {
-    return false;
-  }
-}
-
-/** Strict check that `url.slice(from)` is a single safe ASCII path segment
- *  (no '/', '?', '#', '\', '%', dot-segments, or control chars). */
-function isSimpleProxyTail(url: string, from: number): boolean {
-  const len = url.length;
-  if (from === len) return true;
-  if (
-    (len - from === 1 && url.charCodeAt(from) === 46) ||
-    (len - from === 2 && url.charCodeAt(from) === 46 && url.charCodeAt(from + 1) === 46)
-  ) {
-    return false;
-  }
-  for (let i = from; i < len; i += 1) {
-    const c = url.charCodeAt(i);
-    if (
-      !(
-        (c >= 48 && c <= 57) ||
-        (c >= 65 && c <= 90) ||
-        (c >= 97 && c <= 122) ||
-        c === 45 ||
-        c === 46 ||
-        c === 95 ||
-        c === 126
-      )
-    ) {
-      return false;
-    }
-  }
-  // A trailing endpoint marker takes precedence over the earlier /proxy/.
-  return !ENDPOINT_SEGMENTS.has(url.slice(from).toLowerCase());
-}
-
-/** Same short, non-reversible key fingerprint the backend puts in source
- *  identities (first 12 hex digits of the key's SHA-256). */
-export async function apiKeyFingerprint(key: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
-  return Array.from(new Uint8Array(digest).slice(0, 6), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
-/** The Dispatcharr server behind a plain M3U export, or null. Every channel
- *  must be a proxy URL of that one server: converting replaces the whole
- *  source, so a mixed playlist would lose its other channels. */
-export function dispatcharrServerOfProxyPlaylist(preview: PlaylistPreview | null): string | null {
-  if (!preview || preview.channels.length === 0 || isDispatcharrPreview(preview)) return null;
-  const firstUrl = preview.channels[0].url;
-  if (!isProxyStreamUrl(firstUrl)) return null;
-  const server = normalizeDispatcharrServer(firstUrl);
-  if (!server) return null;
-
-  const tsPrefix = `${server}/proxy/ts/stream/`;
-  const hlsPrefix = `${server}/proxy/hls/stream/`;
-  const channels = preview.channels;
-
-  for (let i = 1; i < channels.length; i += 1) {
-    const url = channels[i].url;
-    if (url.startsWith(tsPrefix) && isSimpleProxyTail(url, tsPrefix.length)) {
-      continue;
-    }
-    if (url.startsWith(hlsPrefix) && isSimpleProxyTail(url, hlsPrefix.length)) {
-      continue;
-    }
-    if (!isProxyStreamUrl(url) || normalizeDispatcharrServer(url) !== server) {
-      return null;
-    }
-  }
-  return server;
 }
 
 /** A full order for Dispatcharr from a new order of the visible streams:

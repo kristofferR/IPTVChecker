@@ -9,7 +9,7 @@ import {
   archiveVerdict,
   verifyChannelArchive,
 } from "./archiveVerification";
-import { isSingleConnectionPlaylist } from "./playback";
+import { isSingleConnectionPlaylist } from "./playbackMeta";
 import { isScanActive } from "./scanState";
 import type { ChannelResult } from "./types";
 

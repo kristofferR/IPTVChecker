@@ -46,7 +46,7 @@ import {
 import { formatVideoBitrate, statusLabel } from "../lib/format";
 import { setLogoScrolling } from "../lib/logoCache";
 import { measureUiPerf } from "../lib/perf";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import {
   isInputLikeTarget,

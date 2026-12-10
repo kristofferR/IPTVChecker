@@ -13,7 +13,7 @@ import {
 } from "../lib/archiveProbe";
 import { archiveFailure, archiveFailureSentence, archiveVerdict } from "../lib/archiveVerification";
 import { ensureEpgLoaded, epgSourcesFor } from "../lib/epgLoader";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { getEpgProgrammes } from "../lib/tauri";
 import { dayLabel, localeTimeLabel } from "../lib/timeFormat";

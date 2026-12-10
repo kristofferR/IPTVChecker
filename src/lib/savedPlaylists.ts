@@ -1,5 +1,5 @@
 import { isolateLtr, t } from "../i18n";
-import { normalizeDispatcharrServer } from "./dispatcharr";
+import { normalizeDispatcharrServer } from "./dispatcharrMeta";
 import type {
   CurrentSourceDescriptor,
   RenameSourceDescriptor,

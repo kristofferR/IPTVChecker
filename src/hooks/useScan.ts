@@ -6,7 +6,6 @@ import {
   resetChannelResultForRescan,
   toPendingChannelResult,
 } from "../lib/channelResults";
-import { findDuplicateChannelIndicesChunked } from "../lib/duplicates";
 import { logger } from "../lib/logger";
 import { pendingScanErrorMessageForRun, runScopedScanErrorMessage } from "../lib/scanErrorEvents";
 import { cancelScan, pauseScan, resetScan, resumeScan, startScan } from "../lib/tauri";
@@ -846,11 +845,13 @@ export function useScan() {
           );
           return effectiveChannels;
         },
-        computeDuplicates: (effectiveChannels, shouldCancel) =>
-          findDuplicateChannelIndicesChunked(effectiveChannels, {
+        computeDuplicates: async (effectiveChannels, shouldCancel) => {
+          const { findDuplicateChannelIndicesChunked } = await import("../lib/duplicates");
+          return findDuplicateChannelIndicesChunked(effectiveChannels, {
             batchSize: 2000,
             shouldCancel,
-          }),
+          });
+        },
         onDuplicatesReady: (duplicates) => {
           getStore().applyScanRuntime({ duplicateIndices: duplicates });
           logger.debug(

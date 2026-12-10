@@ -1,5 +1,5 @@
 import { getExtinfAttribute } from "./extinf";
-import type { StreamMetadata } from "./playback";
+import type { StreamMetadata } from "./playbackMeta";
 import type { Channel, ChannelResult } from "./types";
 
 // Keep frontend pending-result IDs aligned with the backend parser.

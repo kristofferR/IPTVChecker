@@ -20,7 +20,6 @@
     "perf:ui-batching": "bun run scripts/benchmark-result-batching.ts"
   },
   "dependencies": {
-    "@bradleyhodges/sfsymbols": "^8.1.3",
     "@tanstack/react-virtual": "^3.14.26",
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-dialog": "^2.8.4",

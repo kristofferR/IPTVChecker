@@ -2,7 +2,7 @@ import { Cpu, KeyRound, Link2, Network, Server, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { t, tRich } from "../i18n";
 import { withFinally } from "../lib/asyncCleanup";
-import { normalizeDispatcharrServer } from "../lib/dispatcharr";
+import { normalizeDispatcharrServer } from "../lib/dispatcharrMeta";
 import { testXtreamServers } from "../lib/tauri";
 import type {
   DispatcharrOpenRequest,
