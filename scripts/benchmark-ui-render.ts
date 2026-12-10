@@ -384,11 +384,13 @@ function measureVirtualizerFlushes(results: ChannelResult[]): {
   rebuiltKeyPerFlush: MetricResult;
 } {
   const count = results.length;
+  const initialRect = { width: 1200, height: 800 };
   const positionalVirtualizer = new Virtualizer({
     count,
     getScrollElement: () => null,
     estimateSize: () => 34,
     overscan: 8,
+    initialRect,
     scrollToFn: elementScroll,
     observeElementRect,
     observeElementOffset,
@@ -399,23 +401,27 @@ function measureVirtualizerFlushes(results: ChannelResult[]): {
   const positionalKey = measure(
     "TanStack Virtual 50 flushes (50k rows, positional key)",
     () => {
+      let runItems = 0;
       for (let flush = 0; flush < 50; flush += 1) {
         positionalVirtualizer.setOptions({
           ...positionalVirtualizer.options,
           count,
         });
-        positionalItems += positionalVirtualizer.getVirtualItems().length;
+        runItems += positionalVirtualizer.getVirtualItems().length;
       }
+      positionalItems = runItems;
     },
-    { warmup: 1, iterations: 5, extra: { totalItems: positionalItems } },
+    { warmup: 1, iterations: 5 },
   );
+  positionalKey.extra = { visibleItemsPerRun: positionalItems };
 
   const unstableVirtualizer = new Virtualizer({
     count,
     getScrollElement: () => null,
     getItemKey: (index) => results[index]?.index ?? index,
     estimateSize: () => 34,
-    overscan: 20,
+    overscan: 8,
+    initialRect,
     scrollToFn: elementScroll,
     observeElementRect,
     observeElementOffset,
@@ -426,17 +432,26 @@ function measureVirtualizerFlushes(results: ChannelResult[]): {
   const rebuiltKeyPerFlush = measure(
     "TanStack Virtual 50 flushes (50k rows, per-flush getItemKey rebuild)",
     () => {
+      let runItems = 0;
       for (let flush = 0; flush < 50; flush += 1) {
         unstableVirtualizer.setOptions({
           ...unstableVirtualizer.options,
           count,
           getItemKey: (index) => results[index]?.index ?? index,
         });
-        unstableItems += unstableVirtualizer.getVirtualItems().length;
+        runItems += unstableVirtualizer.getVirtualItems().length;
       }
+      unstableItems = runItems;
     },
-    { warmup: 1, iterations: 5, extra: { totalItems: unstableItems } },
+    { warmup: 1, iterations: 5 },
   );
+  rebuiltKeyPerFlush.extra = { visibleItemsPerRun: unstableItems };
+
+  if (positionalItems <= 0 || positionalItems !== unstableItems) {
+    throw new Error(
+      `Virtualizer benchmark visible-item mismatch: positional=${positionalItems}, rebuilt=${unstableItems}`,
+    );
+  }
 
   return { positionalKey, rebuiltKeyPerFlush };
 }
@@ -481,10 +496,10 @@ async function main() {
     `logoCache 500-URL rapid-scroll burst: loadsStarted=${logoBurst.loadsStarted}, maxConcurrent=${logoBurst.maxConcurrentLoads}, notifications=${logoBurst.notifications}, time=${logoBurst.medianMs.toFixed(2)}ms`,
   );
   console.log(
-    `${virtualizerMetrics.positionalKey.name}: median=${virtualizerMetrics.positionalKey.medianMs.toFixed(2)}ms p95=${virtualizerMetrics.positionalKey.p95Ms.toFixed(2)}ms`,
+    `${virtualizerMetrics.positionalKey.name}: median=${virtualizerMetrics.positionalKey.medianMs.toFixed(2)}ms p95=${virtualizerMetrics.positionalKey.p95Ms.toFixed(2)}ms (visibleItemsPerRun=${virtualizerMetrics.positionalKey.extra?.visibleItemsPerRun})`,
   );
   console.log(
-    `${virtualizerMetrics.rebuiltKeyPerFlush.name}: median=${virtualizerMetrics.rebuiltKeyPerFlush.medianMs.toFixed(2)}ms p95=${virtualizerMetrics.rebuiltKeyPerFlush.p95Ms.toFixed(2)}ms`,
+    `${virtualizerMetrics.rebuiltKeyPerFlush.name}: median=${virtualizerMetrics.rebuiltKeyPerFlush.medianMs.toFixed(2)}ms p95=${virtualizerMetrics.rebuiltKeyPerFlush.p95Ms.toFixed(2)}ms (visibleItemsPerRun=${virtualizerMetrics.rebuiltKeyPerFlush.extra?.visibleItemsPerRun})`,
   );
 }
 
