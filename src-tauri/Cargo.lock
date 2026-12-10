@@ -2803,6 +2803,7 @@ dependencies = [
  "local-ip-address",
  "log",
  "mdns-sd",
+ "memchr",
  "objc2",
  "quick-xml 0.42.0",
  "rand 0.10.3",

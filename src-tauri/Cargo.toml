@@ -41,7 +41,8 @@ dirs = "7"
 base64 = "0.23"
 sha2 = "0.11"
 quick-xml = { version = "0.42", features = ["encoding"] }
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
+memchr = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-updater = "2"
 # Dev-only agent control; `bun tauri dev` enables the `mcp` feature.

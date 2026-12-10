@@ -2,19 +2,21 @@
 //! and an in-memory programme index filtered to the playlist's tvg-ids so a
 //! multi-hundred-MB provider guide does not balloon into memory.
 
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use quick_xml::encoding::DecodingReader;
+use quick_xml::encoding::{DecodingReader, DetectedEncoding, detect_encoding};
 use quick_xml::escape::resolve_predefined_entity;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::remote_cache::PLAYLIST_DOWNLOAD_USER_AGENT;
@@ -31,15 +33,34 @@ const EPG_MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 const EPG_MISSING_STOP_FALLBACK: i64 = 6 * 60 * 60;
 /// Keep recently used EPG downloads bounded across distinct playlist sources.
 const EPG_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Buffered I/O size for reading and gunzipping multi-hundred-MB guides.
+const EPG_READ_BUF_CAPACITY: usize = 128 * 1024;
+/// Buffered async write size for streaming EPG downloads to disk.
+const EPG_WRITE_BUF_CAPACITY: usize = 256 * 1024;
+/// Initial bytes inspected to detect UTF-8 vs non-UTF-8 encodings before parsing.
+const ENCODING_PREFIX_PROBE_LEN: usize = 256;
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 struct PartialEpgDownload {
-    path: PathBuf,
+    path: Option<PathBuf>,
+}
+
+impl PartialEpgDownload {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
 }
 
 impl Drop for PartialEpgDownload {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -88,51 +109,92 @@ pub struct EpgProgramme {
     pub title: String,
 }
 
+#[derive(Debug, Default, Clone)]
+struct ChannelProgrammes {
+    items: Vec<EpgProgramme>,
+    /// Longest `stop - start` duration across `items`, enabling exact binary-search
+    /// lower bounds on `[from, to)` overlap queries even when programmes vary in length.
+    max_duration: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct EpgIndex {
-    programmes: HashMap<(String, String), Vec<EpgProgramme>>,
+    /// Nested as `source_identity -> tvg_id -> programmes` (sorted by `start`).
+    sources: HashMap<String, HashMap<String, ChannelProgrammes>>,
 }
 
 impl EpgIndex {
+    const OVERLAP_TOLERANCE_S: i64 = 60;
+
     pub fn channel_count(&self) -> usize {
-        self.programmes
-            .keys()
-            .map(|(_, tvg_id)| tvg_id)
-            .collect::<HashSet<_>>()
-            .len()
+        if self.sources.len() <= 1 {
+            return self.sources.values().next().map_or(0, HashMap::len);
+        }
+        let mut ids = HashSet::new();
+        for channels in self.sources.values() {
+            ids.extend(channels.keys().map(String::as_str));
+        }
+        ids.len()
     }
 
     pub fn matched_channel_count(&self, tvg_ids: &[String]) -> usize {
-        let matched_ids = self
-            .programmes
-            .keys()
-            .map(|(_, tvg_id)| tvg_id.as_str())
-            .collect::<HashSet<_>>();
-        tvg_ids
-            .iter()
-            .filter(|tvg_id| matched_ids.contains(tvg_id.as_str()))
-            .collect::<HashSet<_>>()
-            .len()
+        if self.sources.is_empty() || tvg_ids.is_empty() {
+            return 0;
+        }
+        let mut seen = HashSet::with_capacity(tvg_ids.len());
+        let mut matched = 0usize;
+        for tvg_id in tvg_ids {
+            if seen.insert(tvg_id.as_str())
+                && self
+                    .sources
+                    .values()
+                    .any(|channels| channels.contains_key(tvg_id.as_str()))
+            {
+                matched += 1;
+            }
+        }
+        matched
     }
 
     pub fn programme_count(&self) -> usize {
-        self.programmes.values().map(Vec::len).sum()
+        self.sources
+            .values()
+            .flat_map(HashMap::values)
+            .map(|channel| channel.items.len())
+            .sum()
     }
 
     pub fn has_channel(&self, tvg_id: &str) -> bool {
-        self.programmes.keys().any(|(_, id)| id == tvg_id)
+        self.sources
+            .values()
+            .any(|channels| channels.contains_key(tvg_id))
     }
 
     pub fn matched_channel_ids(&self) -> Vec<String> {
-        self.programmes
-            .keys()
-            .map(|(_, tvg_id)| tvg_id.clone())
+        self.sources
+            .values()
+            .flat_map(HashMap::keys)
+            .cloned()
             .collect()
     }
 
     /// Programmes overlapping `[from, to)`, oldest first.
     pub fn programmes_for(&self, tvg_id: &str, from: i64, to: i64) -> Vec<EpgProgramme> {
         self.programmes_for_sources(&[], tvg_id, from, to)
+    }
+
+    fn overlapping_slice(channel: &ChannelProgrammes, from: i64, to: i64) -> &[EpgProgramme] {
+        let items = &channel.items;
+        let end_idx = items.partition_point(|programme| programme.start < to);
+        if end_idx == 0 {
+            return &[];
+        }
+        // Every item satisfies `stop - start <= max_duration`, so `start <= from - max_duration`
+        // implies `stop <= from`, which cannot overlap `[from, to)`.
+        let min_start = (from as i128) - (channel.max_duration as i128);
+        let start_idx =
+            items[..end_idx].partition_point(|programme| (programme.start as i128) <= min_start);
+        &items[start_idx..end_idx]
     }
 
     pub fn programmes_for_sources(
@@ -142,20 +204,48 @@ impl EpgIndex {
         from: i64,
         to: i64,
     ) -> Vec<EpgProgramme> {
-        let default_source = String::new();
-        let requested_sources = if sources.is_empty() {
-            std::slice::from_ref(&default_source)
-        } else {
-            sources
-        };
-        let tvg_id = tvg_id.to_string();
-        let mut programmes = requested_sources
-            .iter()
-            .filter_map(|source| self.programmes.get(&(source.clone(), tvg_id.clone())))
-            .flat_map(|programmes| programmes.iter())
-            .filter(|programme| programme.stop > from && programme.start < to)
-            .cloned()
-            .collect::<Vec<_>>();
+        if sources.len() <= 1 {
+            let source_key = sources.first().map_or("", String::as_str);
+            let Some(channel) = self
+                .sources
+                .get(source_key)
+                .and_then(|channels| channels.get(tvg_id))
+            else {
+                return Vec::new();
+            };
+            let candidates = Self::overlapping_slice(channel, from, to);
+            let mut programmes = Vec::with_capacity(candidates.len());
+            let mut last_stop = i64::MIN;
+            for programme in candidates {
+                if programme.stop <= from {
+                    continue;
+                }
+                if programme.start < last_stop.saturating_sub(Self::OVERLAP_TOLERANCE_S) {
+                    continue;
+                }
+                if programmes.last() == Some(programme) {
+                    continue;
+                }
+                last_stop = last_stop.max(programme.stop);
+                programmes.push(programme.clone());
+            }
+            return programmes;
+        }
+
+        let mut programmes = Vec::new();
+        for source in sources {
+            if let Some(channel) = self
+                .sources
+                .get(source.as_str())
+                .and_then(|channels| channels.get(tvg_id))
+            {
+                for programme in Self::overlapping_slice(channel, from, to) {
+                    if programme.stop > from {
+                        programmes.push(programme.clone());
+                    }
+                }
+            }
+        }
         programmes.sort_by_key(|programme| programme.start);
         programmes.dedup();
         Self::drop_overlaps(&mut programmes);
@@ -167,10 +257,9 @@ impl EpgIndex {
     /// entry and drop anything that starts inside it; a minute of overlap is
     /// tolerated as rounding.
     fn drop_overlaps(programmes: &mut Vec<EpgProgramme>) {
-        const OVERLAP_TOLERANCE_S: i64 = 60;
         let mut last_stop = i64::MIN;
         programmes.retain(|programme| {
-            if programme.start < last_stop.saturating_sub(OVERLAP_TOLERANCE_S) {
+            if programme.start < last_stop.saturating_sub(Self::OVERLAP_TOLERANCE_S) {
                 return false;
             }
             last_stop = last_stop.max(programme.stop);
@@ -179,10 +268,38 @@ impl EpgIndex {
     }
 
     pub fn merge(&mut self, other: EpgIndex) {
-        for (channel, mut programmes) in other.programmes {
-            let merged = self.programmes.entry(channel).or_default();
-            merged.append(&mut programmes);
-            Self::finalize_programmes(merged);
+        for (source, other_channels) in other.sources {
+            if other_channels.is_empty() {
+                continue;
+            }
+            match self.sources.entry(source) {
+                Entry::Vacant(entry) => {
+                    // Brand-new source whose channels were already finalized when parsed.
+                    entry.insert(other_channels);
+                }
+                Entry::Occupied(mut entry) => {
+                    Self::merge_channel_map(entry.get_mut(), other_channels);
+                }
+            }
+        }
+    }
+
+    fn merge_channel_map(
+        target: &mut HashMap<String, ChannelProgrammes>,
+        incoming: HashMap<String, ChannelProgrammes>,
+    ) {
+        for (tvg_id, mut channel) in incoming {
+            match target.entry(tvg_id) {
+                Entry::Vacant(ch_entry) => {
+                    // Brand-new channel in this source, already finalized.
+                    ch_entry.insert(channel);
+                }
+                Entry::Occupied(mut ch_entry) => {
+                    let merged = ch_entry.get_mut();
+                    merged.items.append(&mut channel.items);
+                    Self::finalize_programmes(merged);
+                }
+            }
         }
     }
 
@@ -192,37 +309,62 @@ impl EpgIndex {
         sources: &HashSet<String>,
         tvg_ids: &HashSet<String>,
     ) {
-        self.programmes.extend(
-            other
-                .programmes
-                .iter()
-                .filter(|((source, tvg_id), _)| {
-                    sources.contains(source) && tvg_ids.contains(tvg_id)
-                })
-                .map(|(channel, programmes)| (channel.clone(), programmes.clone())),
-        );
-    }
-
-    fn finalize(&mut self) {
-        for programmes in self.programmes.values_mut() {
-            Self::finalize_programmes(programmes);
-        }
-    }
-
-    fn finalize_programmes(programmes: &mut Vec<EpgProgramme>) {
-        programmes.sort_by_key(|programme| programme.start);
-        for index in 0..programmes.len() {
-            if programmes[index].stop == programmes[index].start {
-                let start = programmes[index].start;
-                let stop = programmes[index + 1..]
-                    .iter()
-                    .find(|programme| programme.start > start)
-                    .map(|programme| programme.start)
-                    .unwrap_or(start.saturating_add(EPG_MISSING_STOP_FALLBACK));
-                programmes[index].stop = stop;
+        for source in sources {
+            let Some(other_channels) = other.sources.get(source.as_str()) else {
+                continue;
+            };
+            let mut copied = HashMap::new();
+            for (tvg_id, channel) in other_channels {
+                if tvg_ids.contains(tvg_id) {
+                    copied.insert(tvg_id.clone(), channel.clone());
+                }
+            }
+            if copied.is_empty() {
+                continue;
+            }
+            match self.sources.entry(source.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(copied);
+                }
+                Entry::Occupied(mut entry) => {
+                    entry.get_mut().extend(copied);
+                }
             }
         }
+    }
+
+    fn finalize_channels(channels: &mut HashMap<String, ChannelProgrammes>) {
+        for channel in channels.values_mut() {
+            Self::finalize_programmes(channel);
+        }
+    }
+
+    fn finalize_programmes(channel: &mut ChannelProgrammes) {
+        let programmes = &mut channel.items;
+        if !programmes.is_sorted_by_key(|programme| programme.start) {
+            programmes.sort_by_key(|programme| programme.start);
+        }
+        // O(n) backward pass: for any programme omitting `stop` (sentinel `stop == start`),
+        // inherit the next strictly greater `start` or fall back to EPG_MISSING_STOP_FALLBACK.
+        let mut next_distinct_start: Option<i64> = None;
+        let mut last_seen_start: Option<i64> = None;
+        let mut max_duration = 0u64;
+        for programme in programmes.iter_mut().rev() {
+            let start = programme.start;
+            if let Some(prev_start) = last_seen_start
+                && prev_start > start
+            {
+                next_distinct_start = Some(prev_start);
+            }
+            last_seen_start = Some(start);
+            if programme.stop == start {
+                programme.stop = next_distinct_start
+                    .unwrap_or_else(|| start.saturating_add(EPG_MISSING_STOP_FALLBACK));
+            }
+            max_duration = max_duration.max(programme.stop.abs_diff(start));
+        }
         programmes.dedup();
+        channel.max_duration = max_duration;
     }
 }
 
@@ -237,27 +379,62 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146097 + day_of_era - 719468
 }
 
+#[inline]
+fn parse_2_digits(bytes: &[u8]) -> i64 {
+    ((bytes[0] - b'0') as i64) * 10 + (bytes[1] - b'0') as i64
+}
+
+#[inline]
+fn parse_4_digits(bytes: &[u8]) -> i64 {
+    ((bytes[0] - b'0') as i64) * 1000
+        + ((bytes[1] - b'0') as i64) * 100
+        + ((bytes[2] - b'0') as i64) * 10
+        + (bytes[3] - b'0') as i64
+}
+
 /// Parse an XMLTV timestamp (`YYYYMMDDHHMMSS ±HHMM`, seconds and offset
 /// optional) into unix epoch seconds. Timestamps without an offset are UTC.
 pub fn parse_xmltv_time(raw: &str) -> Option<i64> {
-    let raw = raw.trim();
+    let raw_bytes = raw.as_bytes();
+    let trimmed = if raw_bytes
+        .first()
+        .is_some_and(|b| !b.is_ascii_whitespace() && *b < 0x80)
+        && raw_bytes
+            .last()
+            .is_some_and(|b| !b.is_ascii_whitespace() && *b < 0x80)
+    {
+        raw
+    } else {
+        raw.trim()
+    };
+    let bytes = trimmed.as_bytes();
     // The offset starts at the first space or sign after the date digits.
-    let (digits, offset) = match raw.find([' ', '+', '-']) {
-        Some(position) if position >= 12 => (&raw[..position], raw[position..].trim()),
-        _ => (raw, ""),
+    let split = bytes
+        .iter()
+        .position(|&b| b == b' ' || b == b'+' || b == b'-');
+    let (digits, offset) = match split {
+        Some(position) if position >= 12 => {
+            let tail = &bytes[position..];
+            let offset_bytes = if tail.len() == 6 && tail[0] == b' ' {
+                &tail[1..]
+            } else {
+                trimmed[position..].trim().as_bytes()
+            };
+            (&bytes[..position], offset_bytes)
+        }
+        _ => (bytes, &b""[..]),
     };
 
-    if digits.len() < 12 || !digits.chars().all(|c| c.is_ascii_digit()) {
+    if digits.len() < 12 || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let field = |from: usize, to: usize| digits[from..to].parse::<i64>().ok();
-    let year = field(0, 4)?;
-    let month = field(4, 6)?;
-    let day = field(6, 8)?;
-    let hour = field(8, 10)?;
-    let minute = field(10, 12)?;
+    let year = parse_4_digits(&digits[0..4]);
+    let month = parse_2_digits(&digits[4..6]);
+    let day = parse_2_digits(&digits[6..8]);
+    let hour = parse_2_digits(&digits[8..10]);
+    let minute = parse_2_digits(&digits[10..12]);
     let second = if digits.len() >= 14 {
-        field(12, 14)?
+        parse_2_digits(&digits[12..14])
     } else {
         0
     };
@@ -269,20 +446,1763 @@ pub fn parse_xmltv_time(raw: &str) -> Option<i64> {
         days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
 
     // Offset formats: "+0200", "-0530", "0200" (sign consumed by split above).
-    let offset = offset.trim();
     if !offset.is_empty() {
-        let (sign, body) = match offset.as_bytes()[0] {
+        let (sign, body) = match offset[0] {
             b'-' => (-1, &offset[1..]),
             b'+' => (1, &offset[1..]),
             _ => (1, offset),
         };
-        if body.len() == 4 && body.chars().all(|c| c.is_ascii_digit()) {
-            let hours = body[0..2].parse::<i64>().ok()?;
-            let minutes = body[2..4].parse::<i64>().ok()?;
+        if body.len() == 4 && body.iter().all(u8::is_ascii_digit) {
+            let hours = parse_2_digits(&body[0..2]);
+            let minutes = parse_2_digits(&body[2..4]);
             epoch -= sign * (hours * 3_600 + minutes * 60);
         }
     }
     Some(epoch)
+}
+
+#[derive(Default)]
+struct XmltvTimeCache {
+    prev_stop_raw: [u8; 32],
+    prev_stop_len: usize,
+    prev_stop_ts: i64,
+    last_date_raw: [u8; 8],
+    has_last_date: bool,
+    last_date_epoch: i64,
+}
+
+impl XmltvTimeCache {
+    #[inline]
+    fn parse_start(&mut self, raw: &[u8]) -> Option<i64> {
+        if self.prev_stop_len > 0
+            && raw.len() == self.prev_stop_len
+            && raw == &self.prev_stop_raw[..self.prev_stop_len]
+        {
+            return Some(self.prev_stop_ts);
+        }
+        self.parse_bytes(raw)
+    }
+
+    #[inline]
+    fn parse_stop(&mut self, raw: &[u8]) -> Option<i64> {
+        let ts = self.parse_bytes(raw)?;
+        if raw.len() <= self.prev_stop_raw.len() {
+            self.prev_stop_raw[..raw.len()].copy_from_slice(raw);
+            self.prev_stop_len = raw.len();
+            self.prev_stop_ts = ts;
+        } else {
+            self.prev_stop_len = 0;
+        }
+        Some(ts)
+    }
+
+    #[inline]
+    fn parse_bytes(&mut self, raw: &[u8]) -> Option<i64> {
+        if !raw.is_ascii() {
+            return std::str::from_utf8(raw).ok().and_then(parse_xmltv_time);
+        }
+        let bytes = raw.trim_ascii();
+        let split = bytes
+            .iter()
+            .position(|&b| b == b' ' || b == b'+' || b == b'-');
+        let (digits, offset) = match split {
+            Some(position) if position >= 12 => {
+                (&bytes[..position], bytes[position..].trim_ascii())
+            }
+            _ => (bytes, &b""[..]),
+        };
+
+        if digits.len() < 12 || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+
+        let date_epoch = if self.has_last_date && digits[0..8] == self.last_date_raw {
+            self.last_date_epoch
+        } else {
+            let year = parse_4_digits(&digits[0..4]);
+            let month = parse_2_digits(&digits[4..6]);
+            let day = parse_2_digits(&digits[6..8]);
+            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+                return None;
+            }
+            let epoch = days_from_civil(year, month, day) * 86_400;
+            self.last_date_raw.copy_from_slice(&digits[0..8]);
+            self.last_date_epoch = epoch;
+            self.has_last_date = true;
+            epoch
+        };
+
+        let hour = parse_2_digits(&digits[8..10]);
+        let minute = parse_2_digits(&digits[10..12]);
+        if hour > 23 || minute > 59 {
+            return None;
+        }
+        let second = if digits.len() >= 14 {
+            parse_2_digits(&digits[12..14])
+        } else {
+            0
+        };
+
+        let mut epoch = date_epoch + hour * 3_600 + minute * 60 + second;
+
+        if !offset.is_empty() {
+            let (sign, body) = match offset[0] {
+                b'-' => (-1, &offset[1..]),
+                b'+' => (1, &offset[1..]),
+                _ => (1, offset),
+            };
+            if body.len() == 4 && body.iter().all(u8::is_ascii_digit) {
+                let hours = parse_2_digits(&body[0..2]);
+                let minutes = parse_2_digits(&body[2..4]);
+                epoch -= sign * (hours * 3_600 + minutes * 60);
+            }
+        }
+        Some(epoch)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProgrammeTagAttrs {
+    channel: Option<(usize, usize)>,
+    start: Option<(usize, usize)>,
+    stop: Option<(usize, usize)>,
+    end: usize,
+    self_closing: bool,
+}
+
+#[derive(Default)]
+struct ChannelRunState {
+    parsed_channels: HashMap<String, ChannelProgrammes>,
+    last_raw_channel: Vec<u8>,
+    last_channel_decoded: String,
+    last_channel_wanted: bool,
+    has_last_channel: bool,
+    pending_items: Vec<EpgProgramme>,
+    ts_cache: XmltvTimeCache,
+}
+
+impl ChannelRunState {
+    fn flush(&mut self) {
+        if self.pending_items.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .parsed_channels
+            .get_mut(self.last_channel_decoded.as_str())
+        {
+            existing.items.append(&mut self.pending_items);
+        } else {
+            self.parsed_channels.insert(
+                self.last_channel_decoded.clone(),
+                ChannelProgrammes {
+                    items: std::mem::take(&mut self.pending_items),
+                    max_duration: 0,
+                },
+            );
+        }
+    }
+
+    /// Check whether `ch_raw` is wanted (using the single-channel run cache) and,
+    /// if so, parse and validate `(start, stop)`.
+    fn evaluate_programme(
+        &mut self,
+        ch_raw: Option<&[u8]>,
+        start_raw: Option<&[u8]>,
+        stop_raw: Option<&[u8]>,
+        wanted: &HashSet<String>,
+    ) -> Result<Option<(i64, Option<i64>)>, AppError> {
+        let Some(ch_raw) = ch_raw else {
+            return Ok(None);
+        };
+        let is_wanted = if self.has_last_channel && ch_raw == self.last_raw_channel.as_slice() {
+            self.last_channel_wanted
+        } else {
+            self.flush();
+            let channel = decode_attr_value(ch_raw)?;
+            let matched = wanted.is_empty() || wanted.contains(channel.as_ref());
+            self.last_raw_channel.clear();
+            self.last_raw_channel.extend_from_slice(ch_raw);
+            self.last_channel_decoded.clear();
+            if matched {
+                self.last_channel_decoded.push_str(channel.as_ref());
+            }
+            self.last_channel_wanted = matched;
+            self.has_last_channel = true;
+            matched
+        };
+        if !is_wanted {
+            return Ok(None);
+        }
+        let start_ts = match start_raw {
+            Some(raw)
+                if memchr::memchr3(b'&', b'\r', b'\n', raw).is_none()
+                    && memchr::memchr(b'\t', raw).is_none() =>
+            {
+                self.ts_cache.parse_start(raw)
+            }
+            Some(raw) => {
+                let decoded = decode_attr_value(raw)?;
+                parse_xmltv_time(decoded.as_ref())
+            }
+            None => None,
+        };
+        let stop_ts = match stop_raw {
+            Some(raw)
+                if memchr::memchr3(b'&', b'\r', b'\n', raw).is_none()
+                    && memchr::memchr(b'\t', raw).is_none() =>
+            {
+                self.ts_cache.parse_stop(raw)
+            }
+            Some(raw) => {
+                let decoded = decode_attr_value(raw)?;
+                parse_xmltv_time(decoded.as_ref())
+            }
+            None => None,
+        };
+        if let Some(start_ts) = start_ts
+            && stop_ts.is_none_or(|stop_ts| stop_ts > start_ts)
+        {
+            Ok(Some((start_ts, stop_ts)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+struct XmltvFinders<'a> {
+    end_programme: memchr::memmem::Finder<'a>,
+    open_programme: memchr::memmem::Finder<'a>,
+    end_channel: memchr::memmem::Finder<'a>,
+    open_channel: memchr::memmem::Finder<'a>,
+    cdata_end: memchr::memmem::Finder<'a>,
+    comment_end: memchr::memmem::Finder<'a>,
+}
+
+impl XmltvFinders<'static> {
+    fn new() -> Self {
+        Self {
+            end_programme: memchr::memmem::Finder::new(b"</programme"),
+            open_programme: memchr::memmem::Finder::new(b"<programme"),
+            end_channel: memchr::memmem::Finder::new(b"</channel"),
+            open_channel: memchr::memmem::Finder::new(b"<channel"),
+            cdata_end: memchr::memmem::Finder::new(b"]]>"),
+            comment_end: memchr::memmem::Finder::new(b"-->"),
+        }
+    }
+}
+
+#[inline]
+fn is_xml_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+enum DetectedXmlEncoding {
+    Utf8,
+    /// UTF-16 (LE/BE, with or without BOM) — auto-detected by `DecodingReader`.
+    Utf16,
+    /// ASCII-compatible non-UTF-8 declared in `<?xml ... encoding="..."?>` (e.g. windows-1252).
+    /// Carries the byte range of the declaration inside `prefix`.
+    NonUtf8AsciiCompat(usize, usize),
+    /// Unknown/unparsed declaration — fall back to `DecodingReader` auto-detection.
+    Fallback,
+}
+
+/// Decide from the initial bytes whether this XMLTV stream can safely bypass
+/// `DecodingReader` and be read directly as UTF-8. Non-UTF-8 encodings
+/// (windows-1252, UTF-16, ISO-8859-1, etc.) or overly long/truncated XML
+/// declarations fall back to `DecodingReader`.
+fn detect_xml_prefix_encoding(prefix: &[u8]) -> DetectedXmlEncoding {
+    if prefix.is_empty() {
+        return DetectedXmlEncoding::Utf8;
+    }
+    if matches!(
+        detect_encoding(prefix),
+        Some(
+            DetectedEncoding::Utf16BeBom
+                | DetectedEncoding::Utf16LeBom
+                | DetectedEncoding::Utf16BeLike
+                | DetectedEncoding::Utf16LeLike
+        )
+    ) {
+        return DetectedXmlEncoding::Utf16;
+    }
+    if prefix.iter().take(4).any(|&b| b == 0) {
+        return DetectedXmlEncoding::Utf16;
+    }
+    let bom_len = if prefix.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let after_bom = &prefix[bom_len..];
+    let trimmed_start = after_bom
+        .iter()
+        .position(|&b| !is_xml_ws(b))
+        .unwrap_or(after_bom.len());
+    let decl_start = bom_len + trimmed_start;
+    let rest = &prefix[decl_start..];
+    if rest.starts_with(b"<?xml") && (rest.len() == 5 || is_xml_ws(rest[5]) || rest[5] == b'?') {
+        let Some(rel_end) = rest[2..].windows(2).position(|window| window == b"?>") else {
+            return DetectedXmlEncoding::Fallback;
+        };
+        let decl_end = decl_start + rel_end + 4;
+        let decl_slice = &prefix[decl_start..decl_end];
+        let mut decl_reader = Reader::from_reader(decl_slice);
+        let mut tmp_buf = Vec::new();
+        return match decl_reader.read_event_into(&mut tmp_buf) {
+            Ok(Event::Decl(declaration)) => match declaration.encoder() {
+                None => DetectedXmlEncoding::Utf8,
+                Some(encoding) if encoding.name() == "UTF-8" => DetectedXmlEncoding::Utf8,
+                Some(_) => DetectedXmlEncoding::NonUtf8AsciiCompat(decl_start, decl_end),
+            },
+            _ => DetectedXmlEncoding::Fallback,
+        };
+    }
+    DetectedXmlEncoding::Utf8
+}
+
+#[inline]
+fn push_xml10_text(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    if memchr::memchr(b'\r', bytes).is_none() {
+        out.push_str(text);
+        return;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = memchr::memchr(b'\r', &bytes[start..]) {
+        let idx = start + rel;
+        out.push_str(&text[start..idx]);
+        out.push('\n');
+        start = idx + 1;
+        if bytes.get(start) == Some(&b'\n') {
+            start += 1;
+        }
+    }
+    out.push_str(&text[start..]);
+}
+
+/// Validate and append UTF-8 bytes to `out` with XML 1.0 `\r\n`/`\r` normalization.
+/// When `allow_incomplete_tail` is true, any trailing incomplete multi-byte UTF-8
+/// sequence (or trailing `\r` that might pair with a following `\n`) is left unconsumed
+/// so the caller can refill the buffer before decoding it.
+fn push_valid_utf8_prefix(
+    out: &mut String,
+    chunk: &[u8],
+    allow_incomplete_tail: bool,
+) -> Result<usize, AppError> {
+    if chunk.is_empty() {
+        return Ok(0);
+    }
+    let valid = match std::str::from_utf8(chunk) {
+        Ok(s) => s,
+        Err(error) => {
+            if allow_incomplete_tail && error.error_len().is_none() {
+                let valid_len = error.valid_up_to();
+                if valid_len == 0 {
+                    return Ok(0);
+                }
+                std::str::from_utf8(&chunk[..valid_len])
+                    .map_err(|e| AppError::Other(format!("Failed to parse XMLTV: {e}")))?
+            } else {
+                return Err(AppError::Other(format!("Failed to parse XMLTV: {error}")));
+            }
+        }
+    };
+    let emit = if allow_incomplete_tail && valid.ends_with('\r') {
+        &valid[..valid.len() - 1]
+    } else {
+        valid
+    };
+    push_xml10_text(out, emit);
+    Ok(emit.len())
+}
+
+fn decode_attr_value(raw: &[u8]) -> Result<Cow<'_, str>, AppError> {
+    if memchr::memchr3(b'&', b'\r', b'\n', raw).is_none() && memchr::memchr(b'\t', raw).is_none() {
+        return std::str::from_utf8(raw)
+            .map(Cow::Borrowed)
+            .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")));
+    }
+    let s = std::str::from_utf8(raw)
+        .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                out.push(' ');
+                i += 1;
+                if bytes.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'\n' | b'\t' => {
+                out.push(' ');
+                i += 1;
+            }
+            b'&' => {
+                if let Some(rel_semi) = memchr::memchr(b';', &bytes[i + 1..]) {
+                    let ent = &s[i + 1..i + 1 + rel_semi];
+                    if let Ok(Some(ch)) = BytesRef::new(ent).resolve_char_ref() {
+                        out.push(ch);
+                        i += rel_semi + 2;
+                        continue;
+                    }
+                    if let Some(val) = resolve_predefined_entity(ent) {
+                        out.push_str(val);
+                        i += rel_semi + 2;
+                        continue;
+                    }
+                }
+                out.push('&');
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && !matches!(bytes[i], b'&' | b'\r' | b'\n' | b'\t') {
+                    i += 1;
+                }
+                out.push_str(&s[start..i]);
+            }
+        }
+    }
+    Ok(Cow::Owned(out))
+}
+
+/// Replays the initial encoding-probe bytes ahead of `inner` when falling back
+/// to `DecodingReader` for non-UTF-8 encodings.
+struct PrefixChainReader<R> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: R,
+}
+
+impl<R: Read> Read for PrefixChainReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let available = &self.prefix[self.pos..];
+            let n = available.len().min(buf.len());
+            buf[..n].copy_from_slice(&available[..n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Streaming zero-copy UTF-8 XMLTV scanner operating directly on a 128 KiB
+/// sliding buffer. Keeps all `EPG_MAX_DECOMPRESSED_BYTES` (`LimitedReader`) and
+/// `CancellableReader` checks on every buffer refill while avoiding per-event
+/// copies, double UTF-8 validation, and tag-stack allocations.
+struct FastXmltvScanner<R> {
+    inner: R,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+impl<R: Read> FastXmltvScanner<R> {
+    fn new(mut inner: R) -> std::io::Result<Self> {
+        let mut buf = vec![0u8; EPG_READ_BUF_CAPACITY];
+        let mut len = 0usize;
+        let mut eof = false;
+        while len < ENCODING_PREFIX_PROBE_LEN {
+            match inner.read(&mut buf[len..]) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => len += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Self {
+            inner,
+            buf,
+            pos: 0,
+            len,
+            eof,
+        })
+    }
+
+    fn buffered(&self) -> &[u8] {
+        &self.buf[self.pos..self.len]
+    }
+
+    fn into_prefix_reader(mut self) -> PrefixChainReader<R> {
+        self.buf.truncate(self.len);
+        PrefixChainReader {
+            prefix: self.buf,
+            pos: self.pos,
+            inner: self.inner,
+        }
+    }
+
+    fn refill(&mut self) -> Result<usize, AppError> {
+        if self.eof {
+            return Ok(0);
+        }
+        let rem = self.len - self.pos;
+        if rem > 0 && self.pos > 0 {
+            self.buf.copy_within(self.pos..self.len, 0);
+        }
+        self.pos = 0;
+        self.len = rem;
+        if self.len == self.buf.len() {
+            let new_cap = self.buf.len().saturating_mul(2);
+            self.buf.resize(new_cap, 0);
+        }
+        loop {
+            match self.inner.read(&mut self.buf[self.len..]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Ok(n) => {
+                    self.len += n;
+                    return Ok(n);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(AppError::Other(format!("Failed to parse XMLTV: {error}")));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure(&mut self, needed: usize) -> Result<bool, AppError> {
+        while self.len - self.pos < needed {
+            if self.refill()? == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Advance `self.pos` to the next `<` byte, returning `Ok(true)` if found or
+    /// `Ok(false)` at EOF.
+    #[inline]
+    fn skip_to_next_lt(&mut self) -> Result<bool, AppError> {
+        loop {
+            if let Some(rel) = memchr::memchr(b'<', &self.buf[self.pos..self.len]) {
+                self.pos += rel;
+                return Ok(true);
+            }
+            self.pos = self.len;
+            if self.refill()? == 0 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Skip bytes until `first` followed immediately by `end` (e.g. `?>`).
+    /// Returns `Ok(true)` if found, `Ok(false)` on EOF.
+    fn skip_until_2(&mut self, first: u8, end: u8) -> Result<bool, AppError> {
+        let mut prev_was_first = false;
+        loop {
+            let slice = &self.buf[self.pos..self.len];
+            if !slice.is_empty() {
+                match memchr::memchr(end, slice) {
+                    Some(i) => {
+                        let matched = if i == 0 {
+                            prev_was_first
+                        } else {
+                            slice[i - 1] == first
+                        };
+                        self.pos += i + 1;
+                        if matched {
+                            return Ok(true);
+                        }
+                        prev_was_first = false;
+                        continue;
+                    }
+                    None => {
+                        prev_was_first = slice[slice.len() - 1] == first;
+                        self.pos = self.len;
+                    }
+                }
+            }
+            if self.refill()? == 0 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Skip bytes until two consecutive `rep` bytes followed by `end` (e.g. `-->` or `]]>`).
+    /// Returns `Ok(true)` if found, `Ok(false)` on EOF.
+    fn skip_until_3(&mut self, rep: u8, end: u8) -> Result<bool, AppError> {
+        let mut rep_run = 0usize;
+        loop {
+            let slice = &self.buf[self.pos..self.len];
+            if !slice.is_empty() {
+                match memchr::memchr(end, slice) {
+                    Some(i) => {
+                        let matched = match i {
+                            0 => rep_run >= 2,
+                            1 => slice[0] == rep && rep_run >= 1,
+                            _ => slice[i - 1] == rep && slice[i - 2] == rep,
+                        };
+                        self.pos += i + 1;
+                        if matched {
+                            return Ok(true);
+                        }
+                        rep_run = 0;
+                        continue;
+                    }
+                    None => {
+                        let slen = slice.len();
+                        rep_run = if slen >= 2 && slice[slen - 1] == rep && slice[slen - 2] == rep {
+                            2
+                        } else if slice[slen - 1] == rep {
+                            if slen == 1 { (rep_run + 1).min(2) } else { 1 }
+                        } else {
+                            0
+                        };
+                        self.pos = self.len;
+                    }
+                }
+            }
+            if self.refill()? == 0 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Skip through the next unquoted `>`, respecting `'...'` and `"..."` quotes.
+    /// Returns `Ok(Some(self_closing))` if `>` was found, or `Ok(None)` on EOF.
+    fn skip_tag_end_with_quote(
+        &mut self,
+        mut quote: Option<u8>,
+        mut prev_byte: u8,
+    ) -> Result<Option<bool>, AppError> {
+        loop {
+            let slice = &self.buf[self.pos..self.len];
+            if !slice.is_empty() {
+                if let Some(q) = quote {
+                    match memchr::memchr(q, slice) {
+                        Some(i) => {
+                            prev_byte = q;
+                            quote = None;
+                            self.pos += i + 1;
+                            continue;
+                        }
+                        None => {
+                            prev_byte = slice[slice.len() - 1];
+                            self.pos = self.len;
+                        }
+                    }
+                } else {
+                    match memchr::memchr3(b'>', b'"', b'\'', slice) {
+                        Some(i) => {
+                            let found = slice[i];
+                            let before = if i == 0 { prev_byte } else { slice[i - 1] };
+                            self.pos += i + 1;
+                            if found == b'>' {
+                                return Ok(Some(before == b'/'));
+                            }
+                            prev_byte = found;
+                            quote = Some(found);
+                            continue;
+                        }
+                        None => {
+                            prev_byte = slice[slice.len() - 1];
+                            self.pos = self.len;
+                        }
+                    }
+                }
+            }
+            if self.refill()? == 0 {
+                return Ok(None);
+            }
+        }
+    }
+
+    #[inline]
+    fn skip_tag_end(&mut self) -> Result<Option<bool>, AppError> {
+        self.skip_tag_end_with_quote(None, 0)
+    }
+
+    /// Skip `<!-- ... -->`, `<![CDATA[ ... ]]>`, or `<!DOCTYPE ...>` after `<!` has been consumed.
+    fn skip_bang_markup(&mut self) -> Result<bool, AppError> {
+        if !self.ensure(1)? {
+            return Ok(false);
+        }
+        match self.buf[self.pos] {
+            b'-' => {
+                if self.ensure(2)? && self.buf[self.pos + 1] == b'-' {
+                    self.pos += 2;
+                    return self.skip_until_3(b'-', b'>');
+                }
+                Ok(self.skip_tag_end()?.is_some())
+            }
+            b'[' => {
+                if self.ensure(7)? && &self.buf[self.pos..self.pos + 7] == b"[CDATA[" {
+                    self.pos += 7;
+                    return self.skip_until_3(b']', b'>');
+                }
+                Ok(self.skip_tag_end()?.is_some())
+            }
+            _ => {
+                // DOCTYPE or other declaration; handle optional internal subset `[ ... ]`.
+                let mut quote: Option<u8> = None;
+                let mut bracket_depth = 0usize;
+                loop {
+                    if self.pos >= self.len && self.refill()? == 0 {
+                        return Ok(false);
+                    }
+                    let slice = &self.buf[self.pos..self.len];
+                    if let Some(q) = quote {
+                        match memchr::memchr(q, slice) {
+                            Some(i) => {
+                                self.pos += i + 1;
+                                quote = None;
+                            }
+                            None => self.pos = self.len,
+                        }
+                    } else {
+                        let mut i = 0usize;
+                        while i < slice.len() {
+                            match slice[i] {
+                                b'"' | b'\'' => {
+                                    quote = Some(slice[i]);
+                                    self.pos += i + 1;
+                                    break;
+                                }
+                                b'[' => {
+                                    bracket_depth += 1;
+                                    i += 1;
+                                }
+                                b']' => {
+                                    bracket_depth = bracket_depth.saturating_sub(1);
+                                    i += 1;
+                                }
+                                b'>' if bracket_depth == 0 => {
+                                    self.pos += i + 1;
+                                    return Ok(true);
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                        if quote.is_none() {
+                            self.pos = self.len;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ensure the complete tag starting at `self.pos` (`self.buf[self.pos] == b'<'`)
+    /// is contiguous in `self.buf`, returning `(start, end)` where `buf[end] == b'>'`.
+    /// Does not advance `self.pos`; caller advances past `end + 1` after inspecting.
+    fn read_tag_bounds(&mut self) -> Result<(usize, usize), AppError> {
+        let mut scan_rel = 1usize; // relative to `self.pos`
+        let mut quote: Option<u8> = None;
+        loop {
+            let start = self.pos;
+            let slice = &self.buf[start + scan_rel..self.len];
+            if !slice.is_empty() {
+                if let Some(q) = quote {
+                    match memchr::memchr(q, slice) {
+                        Some(i) => {
+                            scan_rel += i + 1;
+                            quote = None;
+                            continue;
+                        }
+                        None => {
+                            scan_rel += slice.len();
+                        }
+                    }
+                } else {
+                    match memchr::memchr3(b'>', b'"', b'\'', slice) {
+                        Some(i) => {
+                            let found = slice[i];
+                            let abs = start + scan_rel + i;
+                            if found == b'>' {
+                                return Ok((start, abs));
+                            }
+                            scan_rel += i + 1;
+                            quote = Some(found);
+                            continue;
+                        }
+                        None => {
+                            scan_rel += slice.len();
+                        }
+                    }
+                }
+            }
+            if self.refill()? == 0 {
+                return Err(AppError::Other(
+                    "Failed to parse XMLTV: unclosed tag".to_string(),
+                ));
+            }
+        }
+    }
+
+    /// Skip the entire body of an open `tag_name` element including its matching
+    /// `</tag_name...>` closing tag. Operates directly on the 128 KiB slice in
+    /// registers without per-tag refills or event copies.
+    fn skip_element(&mut self, tag_name: &[u8]) -> Result<bool, AppError> {
+        debug_assert!(!tag_name.is_empty());
+        let first_tag_byte = tag_name[0];
+        let tag_len = tag_name.len();
+        let mut depth = 1usize;
+
+        loop {
+            let len = self.len;
+            let mut p = self.pos;
+            let mut need_refill = false;
+
+            'in_buf: loop {
+                let slice = &self.buf[..len];
+                let Some(rel) = memchr::memchr(b'<', &slice[p..len]) else {
+                    self.pos = len;
+                    need_refill = true;
+                    break;
+                };
+                p += rel;
+                if p + 2 > len {
+                    self.pos = p;
+                    need_refill = true;
+                    break;
+                }
+                match slice[p + 1] {
+                    b'/' => {
+                        let name_end = p + 2 + tag_len;
+                        if name_end >= len {
+                            self.pos = p;
+                            need_refill = true;
+                            break;
+                        }
+                        if &slice[p + 2..name_end] == tag_name
+                            && (slice[name_end] == b'>' || is_xml_ws(slice[name_end]))
+                        {
+                            if slice[name_end] == b'>' {
+                                p = name_end + 1;
+                                depth -= 1;
+                                if depth == 0 {
+                                    self.pos = p;
+                                    return Ok(true);
+                                }
+                            } else {
+                                self.pos = name_end + 1;
+                                if self.skip_tag_end()?.is_none() {
+                                    return Ok(false);
+                                }
+                                depth -= 1;
+                                if depth == 0 {
+                                    return Ok(true);
+                                }
+                                break;
+                            }
+                        } else {
+                            match memchr::memchr3(b'>', b'"', b'\'', &slice[p + 2..len]) {
+                                Some(i) if slice[p + 2 + i] == b'>' => {
+                                    p = p + 2 + i + 1;
+                                }
+                                _ => {
+                                    self.pos = p + 2;
+                                    if self.skip_tag_end()?.is_none() {
+                                        return Ok(false);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    b'!' => {
+                        self.pos = p + 2;
+                        if !self.skip_bang_markup()? {
+                            return Ok(false);
+                        }
+                        break;
+                    }
+                    b'?' => {
+                        self.pos = p + 2;
+                        if !self.skip_until_2(b'?', b'>')? {
+                            return Ok(false);
+                        }
+                        break;
+                    }
+                    other if other != first_tag_byte => {
+                        p += 1;
+                        let mut quote = 0u8;
+                        loop {
+                            if quote == 0 {
+                                match memchr::memchr3(b'>', b'"', b'\'', &slice[p..len]) {
+                                    Some(i) => {
+                                        let found = slice[p + i];
+                                        p += i + 1;
+                                        if found == b'>' {
+                                            break;
+                                        }
+                                        quote = found;
+                                    }
+                                    None => {
+                                        self.pos = len;
+                                        if self.skip_tag_end_with_quote(None, 0)?.is_none() {
+                                            return Ok(false);
+                                        }
+                                        break 'in_buf;
+                                    }
+                                }
+                            } else {
+                                match memchr::memchr(quote, &slice[p..len]) {
+                                    Some(i) => {
+                                        p += i + 1;
+                                        quote = 0;
+                                    }
+                                    None => {
+                                        self.pos = len;
+                                        if self
+                                            .skip_tag_end_with_quote(Some(quote), quote)?
+                                            .is_none()
+                                        {
+                                            return Ok(false);
+                                        }
+                                        break 'in_buf;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let name_end = p + 1 + tag_len;
+                        if name_end >= len {
+                            self.pos = p;
+                            need_refill = true;
+                            break;
+                        }
+                        let is_same = &slice[p + 1..name_end] == tag_name
+                            && matches!(
+                                slice[name_end],
+                                b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'
+                            );
+                        self.pos = p + 1;
+                        let Some(self_closing) = self.skip_tag_end()? else {
+                            return Ok(false);
+                        };
+                        if is_same && !self_closing {
+                            depth += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if need_refill && self.refill()? == 0 {
+                self.pos = self.len;
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Read a `<![CDATA[ ... ]]>` body (after `<![CDATA[` has been consumed)
+    /// into `out`, validating UTF-8 and normalizing `\r\n`/`\r` to `\n`.
+    fn read_cdata_into(&mut self, out: &mut String) -> Result<bool, AppError> {
+        loop {
+            let slice = &self.buf[self.pos..self.len];
+            if let Some(rel) = memchr::memmem::find(slice, b"]]>") {
+                push_valid_utf8_prefix(out, &slice[..rel], false)?;
+                self.pos += rel + 3;
+                return Ok(true);
+            }
+            // Leave trailing 2 bytes in case `]]>` straddles a refill boundary.
+            if slice.len() > 2 {
+                let safe = slice.len() - 2;
+                let consumed = push_valid_utf8_prefix(out, &slice[..safe], true)?;
+                self.pos += consumed;
+            }
+            if self.refill()? == 0 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Read text, CDATA, and entity references inside an open `<title ...>` until
+    /// its matching `</title>` into `out`. Preserves bare `&`, predefined/numeric
+    /// entities, undeclared entities, and spaces around entities identically to
+    /// `quick_xml` with `allow_dangling_amp = true` and `trim_text(false)`.
+    fn read_title_into(&mut self, out: &mut String) -> Result<bool, AppError> {
+        out.clear();
+        let mut depth = 1usize;
+
+        loop {
+            let slice = &self.buf[self.pos..self.len];
+            if slice.is_empty() {
+                if self.refill()? == 0 {
+                    return Ok(false);
+                }
+                continue;
+            }
+            match memchr::memchr2(b'<', b'&', slice) {
+                None => {
+                    let consumed = push_valid_utf8_prefix(out, slice, true)?;
+                    self.pos += consumed;
+                    if self.refill()? == 0 {
+                        // Validate any trailing bytes left by an incomplete UTF-8 char or `\r`.
+                        let rem = &self.buf[self.pos..self.len];
+                        if !rem.is_empty() {
+                            push_valid_utf8_prefix(out, rem, false)?;
+                            self.pos = self.len;
+                        }
+                        return Ok(false);
+                    }
+                }
+                Some(rel) => {
+                    if rel > 0 {
+                        push_valid_utf8_prefix(out, &slice[..rel], false)?;
+                        self.pos += rel;
+                    }
+                    if self.buf[self.pos] == b'&' {
+                        // Any predefined entity or numeric character reference is short;
+                        // undeclared references stay literal (`&name;`), which matches
+                        // emitting `&` and scanning the remaining bytes as text.
+                        let _ = self.ensure(65)?;
+                        let avail = &self.buf[self.pos + 1..self.len.min(self.pos + 65)];
+                        if let Some(i) = memchr::memchr3(b';', b'&', b'<', avail)
+                            && avail[i] == b';'
+                        {
+                            let ent_bytes = &avail[..i];
+                            if let Ok(ent) = std::str::from_utf8(ent_bytes) {
+                                if let Ok(Some(ch)) = BytesRef::new(ent).resolve_char_ref() {
+                                    out.push(ch);
+                                    self.pos += i + 2;
+                                    continue;
+                                }
+                                if let Some(val) = resolve_predefined_entity(ent) {
+                                    out.push_str(val);
+                                    self.pos += i + 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push('&');
+                        self.pos += 1;
+                    } else {
+                        // Positioned at `<`.
+                        if !self.ensure(2)? {
+                            return Ok(false);
+                        }
+                        match self.buf[self.pos + 1] {
+                            b'/' => {
+                                let (start, end) = self.read_tag_bounds()?;
+                                let inner = &self.buf[start + 2..end];
+                                let name_end = inner
+                                    .iter()
+                                    .position(|&b| is_xml_ws(b))
+                                    .unwrap_or(inner.len());
+                                let is_title = &inner[..name_end] == b"title";
+                                self.pos = end + 1;
+                                if is_title {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                            b'!' => {
+                                self.pos += 2;
+                                if self.ensure(7)?
+                                    && &self.buf[self.pos..self.pos + 7] == b"[CDATA["
+                                {
+                                    self.pos += 7;
+                                    if !self.read_cdata_into(out)? {
+                                        return Ok(false);
+                                    }
+                                } else if !self.skip_bang_markup()? {
+                                    return Ok(false);
+                                }
+                            }
+                            b'?' => {
+                                self.pos += 2;
+                                if !self.skip_until_2(b'?', b'>')? {
+                                    return Ok(false);
+                                }
+                            }
+                            _ => {
+                                let (start, end) = self.read_tag_bounds()?;
+                                let self_closing = end > start + 1 && self.buf[end - 1] == b'/';
+                                let inner =
+                                    &self.buf[start + 1..if self_closing { end - 1 } else { end }];
+                                let name_end = inner
+                                    .iter()
+                                    .position(|&b| is_xml_ws(b))
+                                    .unwrap_or(inner.len());
+                                let is_title = &inner[..name_end] == b"title";
+                                self.pos = end + 1;
+                                if is_title && !self_closing {
+                                    depth += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fast SIMD-accelerated element skipper for `</programme` and `</channel`.
+    /// Jumps straight to the matching closing tag in one `memmem` pass when the
+    /// skipped body has no unclosed comment/CDATA/PI or nested same-name open
+    /// tag, and falls back to `skip_element` on buffer boundaries or nesting.
+    fn skip_element_fast(
+        &mut self,
+        tag_name: &[u8],
+        end_finder: &memchr::memmem::Finder<'_>,
+        open_finder: &memchr::memmem::Finder<'_>,
+        finders: &XmltvFinders<'_>,
+    ) -> Result<bool, AppError> {
+        let close_prefix_len = 2 + tag_name.len();
+
+        loop {
+            let p = self.pos;
+            let len = self.len;
+            let slice = &self.buf[..len];
+
+            let Some(cand_rel) = end_finder.find(&slice[p..len]) else {
+                return self.skip_element(tag_name);
+            };
+            let cand = p + cand_rel;
+            let after = cand + close_prefix_len;
+            if after >= len {
+                return self.skip_element(tag_name);
+            }
+            let delim = slice[after];
+            if delim != b'>' && !is_xml_ws(delim) {
+                // False prefix match like `</programmes>`; continue past it only if safe.
+                return self.skip_element(tag_name);
+            }
+
+            enum SkipCheck {
+                Done,
+                JumpComment(usize),
+                JumpCdata(usize),
+                JumpPi(usize),
+                Fallback,
+            }
+
+            let action = {
+                let span = &slice[p..cand];
+                let mut scan = 0usize;
+                let mut result = SkipCheck::Done;
+                while let Some(rel) = memchr::memchr2(b'!', b'?', &span[scan..]) {
+                    let i = scan + rel;
+                    if i == 0 || span[i - 1] != b'<' {
+                        scan = i + 1;
+                        continue;
+                    }
+                    if span[i] == b'!' {
+                        if span[i..].starts_with(b"!--") {
+                            if let Some(ce) = finders.comment_end.find(&span[i + 3..]) {
+                                scan = i + 3 + ce + 3;
+                            } else {
+                                result = SkipCheck::JumpComment(p + i + 3);
+                                break;
+                            }
+                        } else if span[i..].starts_with(b"![CDATA[") {
+                            if let Some(ce) = finders.cdata_end.find(&span[i + 8..]) {
+                                scan = i + 8 + ce + 3;
+                            } else {
+                                result = SkipCheck::JumpCdata(p + i + 8);
+                                break;
+                            }
+                        } else {
+                            result = SkipCheck::Fallback;
+                            break;
+                        }
+                    } else if let Some(pe) = span[i + 1..].windows(2).position(|w| w == b"?>") {
+                        scan = i + 1 + pe + 2;
+                    } else {
+                        result = SkipCheck::JumpPi(p + i + 1);
+                        break;
+                    }
+                }
+                if matches!(result, SkipCheck::Done) && open_finder.find(span).is_some() {
+                    result = SkipCheck::Fallback;
+                }
+                result
+            };
+
+            match action {
+                SkipCheck::Done => {}
+                SkipCheck::JumpComment(next_pos) => {
+                    self.pos = next_pos;
+                    if !self.skip_until_3(b'-', b'>')? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                SkipCheck::JumpCdata(next_pos) => {
+                    self.pos = next_pos;
+                    if !self.skip_until_3(b']', b'>')? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                SkipCheck::JumpPi(next_pos) => {
+                    self.pos = next_pos;
+                    if !self.skip_until_2(b'?', b'>')? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                SkipCheck::Fallback => {
+                    return self.skip_element(tag_name);
+                }
+            }
+
+            if delim == b'>' {
+                self.pos = after + 1;
+                return Ok(true);
+            }
+            self.pos = after + 1;
+            return Ok(self.skip_tag_end()?.is_some());
+        }
+    }
+
+    /// Single-pass fast parser for `<programme ...>` when the full opening tag
+    /// lies inside the current 128 KiB buffer. Returns `None` on buffer boundary
+    /// or unusual syntax so the caller falls back to `read_tag_bounds`.
+    #[inline]
+    fn try_parse_programme_tag_fast(&self) -> Option<ProgrammeTagAttrs> {
+        let len = self.len;
+        let start = self.pos;
+        if start + 11 > len {
+            return None;
+        }
+        let slice = &self.buf[..len];
+        if &slice[start..start + 10] != b"<programme" || !is_xml_ws(slice[start + 10]) {
+            return None;
+        }
+        let mut p = start + 11;
+        let mut channel = None;
+        let mut start_range = None;
+        let mut stop_range = None;
+
+        loop {
+            while p < len && is_xml_ws(slice[p]) {
+                p += 1;
+            }
+            if p >= len {
+                return None;
+            }
+            let b = slice[p];
+            if b == b'>' {
+                return Some(ProgrammeTagAttrs {
+                    channel,
+                    start: start_range,
+                    stop: stop_range,
+                    end: p,
+                    self_closing: false,
+                });
+            }
+            if b == b'/' {
+                return if p + 1 < len && slice[p + 1] == b'>' {
+                    Some(ProgrammeTagAttrs {
+                        channel,
+                        start: start_range,
+                        stop: stop_range,
+                        end: p + 1,
+                        self_closing: true,
+                    })
+                } else {
+                    None
+                };
+            }
+            let key_start = p;
+            while p < len && !is_xml_ws(slice[p]) && slice[p] != b'=' {
+                p += 1;
+            }
+            let key = &slice[key_start..p];
+            while p < len && is_xml_ws(slice[p]) {
+                p += 1;
+            }
+            if p >= len || slice[p] != b'=' {
+                return None;
+            }
+            p += 1;
+            while p < len && is_xml_ws(slice[p]) {
+                p += 1;
+            }
+            if p >= len {
+                return None;
+            }
+            let quote = slice[p];
+            if quote != b'"' && quote != b'\'' {
+                return None;
+            }
+            p += 1;
+            let val_start = p;
+            let rel_end = memchr::memchr(quote, &slice[p..len])?;
+            let val_end = p + rel_end;
+            p = val_end + 1;
+
+            match key {
+                b"channel" => channel = Some((val_start, val_end)),
+                b"start" => start_range = Some((val_start, val_end)),
+                b"stop" => stop_range = Some((val_start, val_end)),
+                _ => {}
+            }
+        }
+    }
+
+    /// Read inside a kept `<programme ...>` until `</programme>` is consumed,
+    /// returning the first non-empty trimmed `<title>` if present.
+    fn read_programme_title(
+        &mut self,
+        title_buf: &mut String,
+        finders: &XmltvFinders<'_>,
+    ) -> Result<Option<Option<String>>, AppError> {
+        // Fast path: `<title ...>plain or CDATA</title>` immediately after `<programme ...>`.
+        let len = self.len;
+        let mut p = self.pos;
+        while p < len && is_xml_ws(self.buf[p]) {
+            p += 1;
+        }
+        if p + 7 < len
+            && &self.buf[p..p + 6] == b"<title"
+            && (self.buf[p + 6] == b'>' || is_xml_ws(self.buf[p + 6]))
+        {
+            // Find the closing `>` of `<title ...>`.
+            let mut tag_p = p + 6;
+            let mut title_open_end = None;
+            let mut quote = 0u8;
+            while tag_p < len {
+                let b = self.buf[tag_p];
+                if quote == 0 {
+                    if b == b'>' {
+                        title_open_end = Some(tag_p);
+                        break;
+                    } else if b == b'"' || b == b'\'' {
+                        quote = b;
+                    }
+                } else if b == quote {
+                    quote = 0;
+                }
+                tag_p += 1;
+            }
+            if let Some(open_end) = title_open_end
+                && self.buf[open_end - 1] != b'/'
+            {
+                let content_start = open_end + 1;
+                let content_slice = &self.buf[content_start..len];
+                // Case 1: plain text title with no entities, no `\r`, followed by `</title>`.
+                if let Some(rel) = memchr::memchr2(b'<', b'&', content_slice) {
+                    if rel > 0
+                        && content_slice[rel..].starts_with(b"</title>")
+                        && memchr::memchr(b'\r', &content_slice[..rel]).is_none()
+                    {
+                        let raw_title =
+                            std::str::from_utf8(&content_slice[..rel]).map_err(|error| {
+                                AppError::Other(format!("Failed to parse XMLTV: {error}"))
+                            })?;
+                        let trimmed = raw_title.trim();
+                        self.pos = content_start + rel + 8;
+                        if !trimmed.is_empty() {
+                            let title = trimmed.to_string();
+                            if !self.skip_element_fast(
+                                b"programme",
+                                &finders.end_programme,
+                                &finders.open_programme,
+                                finders,
+                            )? {
+                                return Ok(None);
+                            }
+                            return Ok(Some(Some(title)));
+                        }
+                    } else if rel == 0 && content_slice.starts_with(b"<![CDATA[") {
+                        // Case 2: single CDATA title followed directly by `</title>`.
+                        if let Some(cdata_rel) = finders.cdata_end.find(&content_slice[9..]) {
+                            let after_cdata = 9 + cdata_rel + 3;
+                            if content_slice[after_cdata..].starts_with(b"</title>")
+                                && memchr::memchr(b'\r', &content_slice[9..9 + cdata_rel]).is_none()
+                            {
+                                let raw_title = std::str::from_utf8(
+                                    &content_slice[9..9 + cdata_rel],
+                                )
+                                .map_err(|error| {
+                                    AppError::Other(format!("Failed to parse XMLTV: {error}"))
+                                })?;
+                                let trimmed = raw_title.trim();
+                                self.pos = content_start + after_cdata + 8;
+                                if !trimmed.is_empty() {
+                                    let title = trimmed.to_string();
+                                    if !self.skip_element_fast(
+                                        b"programme",
+                                        &finders.end_programme,
+                                        &finders.open_programme,
+                                        finders,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                    return Ok(Some(Some(title)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut current_title: Option<String> = None;
+        let mut child_name_scratch: Vec<u8> = Vec::new();
+
+        loop {
+            if !self.skip_to_next_lt()? {
+                return Ok(None);
+            }
+            if !self.ensure(2)? {
+                return Ok(None);
+            }
+            match self.buf[self.pos + 1] {
+                b'/' => {
+                    let (start, end) = self.read_tag_bounds()?;
+                    let inner = &self.buf[start + 2..end];
+                    let name_end = inner
+                        .iter()
+                        .position(|&b| is_xml_ws(b))
+                        .unwrap_or(inner.len());
+                    let is_programme = &inner[..name_end] == b"programme";
+                    self.pos = end + 1;
+                    if is_programme {
+                        return Ok(Some(current_title));
+                    }
+                }
+                b'!' => {
+                    self.pos += 2;
+                    if !self.skip_bang_markup()? {
+                        return Ok(None);
+                    }
+                }
+                b'?' => {
+                    self.pos += 2;
+                    if !self.skip_until_2(b'?', b'>')? {
+                        return Ok(None);
+                    }
+                }
+                _ => {
+                    let (start, end) = self.read_tag_bounds()?;
+                    let self_closing = end > start + 1 && self.buf[end - 1] == b'/';
+                    let content_end = if self_closing { end - 1 } else { end };
+                    let inner = &self.buf[start + 1..content_end];
+                    let name_end = inner
+                        .iter()
+                        .position(|&b| is_xml_ws(b))
+                        .unwrap_or(inner.len());
+                    let is_title = &inner[..name_end] == b"title";
+                    if !is_title && !self_closing {
+                        child_name_scratch.clear();
+                        child_name_scratch.extend_from_slice(&inner[..name_end]);
+                    }
+                    self.pos = end + 1;
+
+                    if self_closing {
+                        continue;
+                    }
+                    if is_title {
+                        if !self.read_title_into(title_buf)? {
+                            return Ok(None);
+                        }
+                        let trimmed = title_buf.trim();
+                        if !trimmed.is_empty() {
+                            current_title = Some(trimmed.to_string());
+                            // First non-empty title captured; skip all remaining siblings
+                            // (`<desc>`, `<category>`, `<icon>`, etc.) through `</programme>`.
+                            if !self.skip_element_fast(
+                                b"programme",
+                                &finders.end_programme,
+                                &finders.open_programme,
+                                finders,
+                            )? {
+                                return Ok(None);
+                            }
+                            return Ok(Some(current_title));
+                        }
+                    } else if !child_name_scratch.is_empty()
+                        && !self.skip_element(&child_name_scratch)?
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn consume_programme_body(
+        &mut self,
+        kept: Option<(i64, Option<i64>)>,
+        run: &mut ChannelRunState,
+        title_buf: &mut String,
+        finders: &XmltvFinders<'_>,
+    ) -> Result<bool, AppError> {
+        if let Some((start_ts, stop_ts)) = kept {
+            let Some(title) = self.read_programme_title(title_buf, finders)? else {
+                return Ok(false);
+            };
+            run.pending_items.push(EpgProgramme {
+                start: start_ts,
+                // `start` is an internal sentinel for an omitted stop time;
+                // finalize replaces it with the following programme or fallback.
+                stop: stop_ts.unwrap_or(start_ts),
+                title: title.unwrap_or_else(|| "Untitled".to_string()),
+            });
+            Ok(true)
+        } else {
+            self.skip_element_fast(
+                b"programme",
+                &finders.end_programme,
+                &finders.open_programme,
+                finders,
+            )
+        }
+    }
+
+    fn parse(
+        &mut self,
+        wanted: &HashSet<String>,
+        source_identity: &str,
+        index: &mut EpgIndex,
+    ) -> Result<(), AppError> {
+        if self.buffered().starts_with(UTF8_BOM) {
+            self.pos += UTF8_BOM.len();
+        }
+
+        let finders = XmltvFinders::new();
+        let mut run = ChannelRunState::default();
+        let mut title_buf = String::with_capacity(128);
+        let mut child_name_scratch: Vec<u8> = Vec::new();
+        let mut saw_xmltv_root = false;
+        let mut closed_xmltv_root = false;
+        let mut tv_depth = 0usize;
+
+        while self.skip_to_next_lt()? {
+            // Hot path: `<programme ...>` direct child of `<tv>` lying in current buffer.
+            if tv_depth == 1
+                && let Some(attrs) = self.try_parse_programme_tag_fast()
+            {
+                if attrs.self_closing {
+                    self.pos = attrs.end + 1;
+                    continue;
+                }
+                let kept = run.evaluate_programme(
+                    attrs.channel.map(|(s, e)| &self.buf[s..e]),
+                    attrs.start.map(|(s, e)| &self.buf[s..e]),
+                    attrs.stop.map(|(s, e)| &self.buf[s..e]),
+                    wanted,
+                )?;
+                self.pos = attrs.end + 1;
+                if !self.consume_programme_body(kept, &mut run, &mut title_buf, &finders)? {
+                    break;
+                }
+                continue;
+            }
+
+            if !self.ensure(2)? {
+                return Err(AppError::Other(
+                    "Failed to parse XMLTV: unclosed tag".to_string(),
+                ));
+            }
+            match self.buf[self.pos + 1] {
+                b'!' => {
+                    self.pos += 2;
+                    if !self.skip_bang_markup()? {
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: unclosed markup".to_string(),
+                        ));
+                    }
+                }
+                b'?' => {
+                    self.pos += 2;
+                    if !self.skip_until_2(b'?', b'>')? {
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: unclosed processing instruction".to_string(),
+                        ));
+                    }
+                }
+                b'/' => {
+                    let (start, end) = self.read_tag_bounds()?;
+                    let inner = &self.buf[start + 2..end];
+                    let name_end = inner
+                        .iter()
+                        .position(|&b| is_xml_ws(b))
+                        .unwrap_or(inner.len());
+                    let is_tv = &inner[..name_end] == b"tv";
+                    self.pos = end + 1;
+                    if is_tv && tv_depth > 0 {
+                        tv_depth -= 1;
+                        if tv_depth == 0 {
+                            closed_xmltv_root = true;
+                        }
+                    }
+                }
+                _ => {
+                    let (start, end) = self.read_tag_bounds()?;
+                    let self_closing = end > start + 1 && self.buf[end - 1] == b'/';
+                    let content_end = if self_closing { end - 1 } else { end };
+                    let inner = &self.buf[start + 1..content_end];
+                    let name_end = inner
+                        .iter()
+                        .position(|&b| is_xml_ws(b))
+                        .unwrap_or(inner.len());
+                    let tag_name = &inner[..name_end];
+
+                    if !saw_xmltv_root {
+                        if tag_name != b"tv" {
+                            return Err(AppError::Other(
+                                "Failed to parse XMLTV: document root is not <tv>".to_string(),
+                            ));
+                        }
+                        saw_xmltv_root = true;
+                        if self_closing {
+                            closed_xmltv_root = true;
+                        } else {
+                            tv_depth = 1;
+                        }
+                        self.pos = end + 1;
+                        continue;
+                    }
+
+                    if tv_depth == 1 && tag_name == b"programme" {
+                        if self_closing {
+                            self.pos = end + 1;
+                            continue;
+                        }
+                        let attrs = extract_programme_attrs(&inner[name_end..]);
+                        let kept =
+                            run.evaluate_programme(attrs.channel, attrs.start, attrs.stop, wanted)?;
+                        self.pos = end + 1;
+                        if !self.consume_programme_body(kept, &mut run, &mut title_buf, &finders)? {
+                            break;
+                        }
+                    } else if tv_depth == 1 && tag_name == b"channel" {
+                        self.pos = end + 1;
+                        if !self_closing
+                            && !self.skip_element_fast(
+                                b"channel",
+                                &finders.end_channel,
+                                &finders.open_channel,
+                                &finders,
+                            )?
+                        {
+                            break;
+                        }
+                    } else if tag_name == b"tv" {
+                        self.pos = end + 1;
+                        if !self_closing {
+                            tv_depth += 1;
+                        }
+                    } else {
+                        child_name_scratch.clear();
+                        child_name_scratch.extend_from_slice(tag_name);
+                        self.pos = end + 1;
+                        if !self_closing
+                            && !child_name_scratch.is_empty()
+                            && !self.skip_element(&child_name_scratch)?
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        run.flush();
+
+        if !saw_xmltv_root {
+            return Err(AppError::Other(
+                "Failed to parse XMLTV: missing <tv> root".to_string(),
+            ));
+        }
+        if !closed_xmltv_root {
+            return Err(AppError::Other(
+                "Failed to parse XMLTV: document ended before </tv>".to_string(),
+            ));
+        }
+
+        if !run.parsed_channels.is_empty() {
+            EpgIndex::finalize_channels(&mut run.parsed_channels);
+            if let Some(existing) = index.sources.get_mut(source_identity) {
+                EpgIndex::merge_channel_map(existing, run.parsed_channels);
+            } else {
+                index
+                    .sources
+                    .insert(source_identity.to_string(), run.parsed_channels);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RawProgrammeAttrs<'a> {
+    channel: Option<&'a [u8]>,
+    start: Option<&'a [u8]>,
+    stop: Option<&'a [u8]>,
+}
+
+#[inline]
+fn extract_programme_attrs(attrs: &[u8]) -> RawProgrammeAttrs<'_> {
+    let mut channel_raw = None;
+    let mut start_raw = None;
+    let mut stop_raw = None;
+    let mut i = 0usize;
+    let len = attrs.len();
+
+    while i < len {
+        while i < len && is_xml_ws(attrs[i]) {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key_start = i;
+        while i < len && !is_xml_ws(attrs[i]) && attrs[i] != b'=' {
+            i += 1;
+        }
+        let key = &attrs[key_start..i];
+        while i < len && is_xml_ws(attrs[i]) {
+            i += 1;
+        }
+        if i >= len || attrs[i] != b'=' {
+            break;
+        }
+        i += 1;
+        while i < len && is_xml_ws(attrs[i]) {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let quote = attrs[i];
+        if quote != b'"' && quote != b'\'' {
+            break;
+        }
+        i += 1;
+        let val_start = i;
+        let Some(rel_end) = memchr::memchr(quote, &attrs[i..]) else {
+            break;
+        };
+        let val = &attrs[val_start..i + rel_end];
+        i += rel_end + 1;
+
+        match key {
+            b"channel" => channel_raw = Some(val),
+            b"start" => start_raw = Some(val),
+            b"stop" => stop_raw = Some(val),
+            _ => {}
+        }
+    }
+
+    RawProgrammeAttrs {
+        channel: channel_raw,
+        start: start_raw,
+        stop: stop_raw,
+    }
 }
 
 /// Parse an XMLTV document into `index`, keeping only programmes whose
@@ -302,16 +2222,62 @@ pub fn parse_xmltv_into_with_source<R: Read>(
     source_identity: &str,
     index: &mut EpgIndex,
 ) -> Result<(), AppError> {
-    // DecodingReader transcodes non-UTF-8 guides (e.g. windows-1252) to UTF-8.
-    let mut reader = Reader::from_reader(DecodingReader::new(BufReader::new(source)));
+    let mut scanner = FastXmltvScanner::new(source)
+        .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
+    let detected = detect_xml_prefix_encoding(scanner.buffered());
+    match detected {
+        DetectedXmlEncoding::Utf8 => scanner.parse(wanted, source_identity, index),
+        DetectedXmlEncoding::Utf16 | DetectedXmlEncoding::Fallback => {
+            // DecodingReader transcodes non-UTF-8 guides (e.g. windows-1252, UTF-16) to UTF-8.
+            let chained = scanner.into_prefix_reader();
+            let buffered = BufReader::with_capacity(EPG_READ_BUF_CAPACITY, chained);
+            let mut reader = Reader::from_reader(DecodingReader::new(buffered));
+            let allow_decl_override = matches!(detected, DetectedXmlEncoding::Fallback);
+            parse_xmltv_with_decoding_reader(
+                &mut reader,
+                allow_decl_override,
+                wanted,
+                source_identity,
+                index,
+            )
+        }
+        DetectedXmlEncoding::NonUtf8AsciiCompat(decl_start, decl_end) => {
+            // Pre-apply the declared ASCII-compatible encoding before any reads so
+            // declarations longer than DecodingReader's 64-byte prefix never panic.
+            let decl_bytes = scanner.buffered()[decl_start..decl_end].to_vec();
+            let chained = scanner.into_prefix_reader();
+            let buffered = BufReader::with_capacity(EPG_READ_BUF_CAPACITY, chained);
+            let mut decoding = DecodingReader::new(buffered);
+            let mut decl_reader = Reader::from_reader(decl_bytes.as_slice());
+            let mut tmp_buf = Vec::new();
+            if let Ok(Event::Decl(declaration)) = decl_reader.read_event_into(&mut tmp_buf)
+                && let Some(encoding) = declaration.encoder()
+            {
+                decoding.set_encoding(encoding);
+            }
+            let mut reader = Reader::from_reader(decoding);
+            parse_xmltv_with_decoding_reader(&mut reader, false, wanted, source_identity, index)
+        }
+    }
+}
+
+fn parse_xmltv_with_decoding_reader<R: Read>(
+    reader: &mut Reader<DecodingReader<BufReader<R>>>,
+    allow_decl_override: bool,
+    wanted: &HashSet<String>,
+    source_identity: &str,
+    index: &mut EpgIndex,
+) -> Result<(), AppError> {
     // Provider guides often contain a bare `&` ("Tom & Jerry"); keep it as text.
     reader.config_mut().allow_dangling_amp = true;
 
-    let mut buffer = Vec::new();
-    let mut current: Option<(String, i64, Option<i64>)> = None;
+    let mut buffer = Vec::with_capacity(512);
+    let mut parsed_channels: HashMap<String, ChannelProgrammes> = HashMap::new();
+    let mut current_channel = String::new();
+    let mut current: Option<(i64, Option<i64>)> = None;
     let mut current_title: Option<String> = None;
-    // Text, CDATA and entity references of the title being read, if any.
-    let mut title_text: Option<String> = None;
+    let mut title_buf = String::new();
+    let mut reading_title = false;
     let mut saw_xmltv_root = false;
     let mut closed_xmltv_root = false;
     let mut element_depth = 0usize;
@@ -320,14 +2286,20 @@ pub fn parse_xmltv_into_with_source<R: Read>(
         buffer.clear();
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Decl(declaration)) => {
-                // Unknown encoding names keep the UTF-8 default.
-                if let Some(encoding) = declaration.encoder() {
+                // Never override a BOM-detected UTF-16 encoding (e.g. `encoding="UTF-16"`
+                // maps to UTF-16LE in encoding_rs and would corrupt or panic on UTF-16BE).
+                if allow_decl_override
+                    && !reader.get_ref().encoding().name().starts_with("UTF-16")
+                    && let Some(encoding) = declaration.encoder()
+                {
                     reader.get_mut().set_encoding(encoding);
                 }
             }
             Ok(Event::Start(element)) => {
+                let tag_name = element.name();
+                let tag_str = tag_name.as_ref();
                 if !saw_xmltv_root {
-                    if element.name().as_ref() != "tv" {
+                    if tag_str != "tv" {
                         return Err(AppError::Other(
                             "Failed to parse XMLTV: document root is not <tv>".to_string(),
                         ));
@@ -336,34 +2308,54 @@ pub fn parse_xmltv_into_with_source<R: Read>(
                 }
                 element_depth += 1;
 
-                match element.name().as_ref() {
-                    "programme" => {
-                        let mut channel = None;
-                        let mut start = None;
-                        let mut stop = None;
+                match tag_str {
+                    "programme" if element_depth == 2 => {
+                        let mut channel_attr = None;
+                        let mut start_attr = None;
+                        let mut stop_attr = None;
                         for attribute in element.attributes().flatten() {
-                            let value = attribute
-                                .normalized_value(XmlVersion::Implicit1_0)
-                                .unwrap_or_default();
                             match attribute.key.as_ref() {
-                                "channel" => channel = Some(value.into_owned()),
-                                "start" => start = parse_xmltv_time(&value),
-                                "stop" => stop = parse_xmltv_time(&value),
+                                "channel" => channel_attr = Some(attribute),
+                                "start" => start_attr = Some(attribute),
+                                "stop" => stop_attr = Some(attribute),
                                 _ => {}
                             }
                         }
-                        current = match (channel, start, stop) {
-                            (Some(channel), Some(start), stop)
-                                if wanted.is_empty() || wanted.contains(&channel) =>
-                            {
-                                Some((channel, start, stop))
+                        current = None;
+                        if let Some(channel_attr) = channel_attr {
+                            let channel = channel_attr
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .unwrap_or_default();
+                            if wanted.is_empty() || wanted.contains(channel.as_ref()) {
+                                let start = start_attr.and_then(|attr| {
+                                    let value = attr
+                                        .normalized_value(XmlVersion::Implicit1_0)
+                                        .unwrap_or_default();
+                                    parse_xmltv_time(value.as_ref())
+                                });
+                                let stop = stop_attr.and_then(|attr| {
+                                    let value = attr
+                                        .normalized_value(XmlVersion::Implicit1_0)
+                                        .unwrap_or_default();
+                                    parse_xmltv_time(value.as_ref())
+                                });
+                                if let Some(start) = start
+                                    && stop.is_none_or(|stop| stop > start)
+                                {
+                                    current_channel.clear();
+                                    current_channel.push_str(channel.as_ref());
+                                    current = Some((start, stop));
+                                }
                             }
-                            _ => None,
-                        };
+                        }
                         current_title = None;
+                        reading_title = false;
                     }
-                    "title" if current.is_some() && current_title.is_none() => {
-                        title_text = Some(String::new());
+                    "title"
+                        if element_depth == 3 && current.is_some() && current_title.is_none() =>
+                    {
+                        title_buf.clear();
+                        reading_title = true;
                     }
                     _ => {}
                 }
@@ -380,58 +2372,64 @@ pub fn parse_xmltv_into_with_source<R: Read>(
                 }
             }
             Ok(Event::Text(text)) => {
-                if let Some(title) = title_text.as_mut() {
-                    title.push_str(&text.xml10_content());
+                if reading_title {
+                    title_buf.push_str(&text.xml10_content());
                 }
             }
             Ok(Event::CData(text)) => {
-                if let Some(title) = title_text.as_mut() {
-                    title.push_str(&text.xml10_content());
+                if reading_title {
+                    title_buf.push_str(&text.xml10_content());
                 }
             }
             Ok(Event::GeneralRef(entity)) => {
-                if let Some(title) = title_text.as_mut() {
+                if reading_title {
                     if let Ok(Some(ch)) = entity.resolve_char_ref() {
-                        title.push(ch);
+                        title_buf.push(ch);
                     } else if let Some(value) = resolve_predefined_entity(&entity) {
-                        title.push_str(value);
+                        title_buf.push_str(value);
                     } else {
                         // Undeclared entities (e.g. HTML's `&nbsp;`) stay literal.
-                        title.push('&');
-                        title.push_str(&entity);
-                        title.push(';');
+                        title_buf.push('&');
+                        title_buf.push_str(&entity);
+                        title_buf.push(';');
                     }
                 }
             }
             Ok(Event::End(element)) => {
-                let closes_root = element_depth == 1 && element.name().as_ref() == "tv";
-                match element.name().as_ref() {
-                    "programme" => {
-                        if let Some((channel, start, stop)) = current.take()
-                            && stop.is_none_or(|stop| stop > start)
-                        {
-                            index
-                                .programmes
-                                .entry((source_identity.to_string(), channel))
-                                .or_default()
-                                .push(EpgProgramme {
-                                    start,
-                                    // `start` is an internal sentinel for an omitted stop time;
-                                    // finalize replaces it with the following programme or fallback.
-                                    stop: stop.unwrap_or(start),
-                                    title: current_title
-                                        .take()
-                                        .unwrap_or_else(|| "Untitled".to_string()),
-                                });
-                        }
-                        title_text = None;
-                    }
-                    "title" => {
-                        if let Some(title) = title_text.take() {
-                            let title = title.trim();
-                            if !title.is_empty() {
-                                current_title = Some(title.to_string());
+                let tag_name = element.name();
+                let tag_str = tag_name.as_ref();
+                let closes_root = element_depth == 1 && tag_str == "tv";
+                match tag_str {
+                    "programme" if element_depth == 2 => {
+                        if let Some((start, stop)) = current.take() {
+                            let programme = EpgProgramme {
+                                start,
+                                stop: stop.unwrap_or(start),
+                                title: current_title
+                                    .take()
+                                    .unwrap_or_else(|| "Untitled".to_string()),
+                            };
+                            if let Some(channel_programmes) =
+                                parsed_channels.get_mut(current_channel.as_str())
+                            {
+                                channel_programmes.items.push(programme);
+                            } else {
+                                parsed_channels.insert(
+                                    current_channel.clone(),
+                                    ChannelProgrammes {
+                                        items: vec![programme],
+                                        max_duration: 0,
+                                    },
+                                );
                             }
+                        }
+                        reading_title = false;
+                    }
+                    "title" if reading_title && element_depth == 3 => {
+                        reading_title = false;
+                        let trimmed = title_buf.trim();
+                        if !trimmed.is_empty() {
+                            current_title = Some(trimmed.to_string());
                         }
                     }
                     _ => {}
@@ -461,7 +2459,16 @@ pub fn parse_xmltv_into_with_source<R: Read>(
         }
     }
 
-    index.finalize();
+    if !parsed_channels.is_empty() {
+        EpgIndex::finalize_channels(&mut parsed_channels);
+        if let Some(existing) = index.sources.get_mut(source_identity) {
+            EpgIndex::merge_channel_map(existing, parsed_channels);
+        } else {
+            index
+                .sources
+                .insert(source_identity.to_string(), parsed_channels);
+        }
+    }
     Ok(())
 }
 
@@ -475,7 +2482,10 @@ pub fn open_guide_file(path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
         .map_err(AppError::Io)?;
     if read == 2 && magic == [0x1f, 0x8b] {
         Ok(Box::new(LimitedReader::new(
-            flate2::read::MultiGzDecoder::new(file),
+            flate2::bufread::MultiGzDecoder::new(BufReader::with_capacity(
+                EPG_READ_BUF_CAPACITY,
+                file,
+            )),
             EPG_MAX_DECOMPRESSED_BYTES,
         )))
     } else {
@@ -507,8 +2517,9 @@ pub fn redact_epg_source(source: &str) -> String {
     url.to_string()
 }
 
-fn cache_is_fresh(path: &Path) -> bool {
-    std::fs::metadata(path)
+async fn cache_is_fresh_async(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|modified| modified.elapsed().ok())
@@ -547,7 +2558,20 @@ fn remove_stale_partial_downloads(cache_dir: &Path) {
     }
 }
 
-fn prune_epg_cache(cache_dir: &Path, keep: &Path, max_bytes: u64) {
+/// Ensure the EPG cache directory exists and clear any stale `.part` files on a
+/// blocking worker thread.
+pub async fn prepare_epg_cache_dir(cache_dir: &Path) -> Result<(), AppError> {
+    let dir = cache_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(AppError::Io)?;
+        remove_stale_partial_downloads(&dir);
+        Ok::<(), AppError>(())
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("EPG cache setup task failed: {error}")))?
+}
+
+fn prune_epg_cache_keeping(cache_dir: &Path, keep: &HashSet<PathBuf>, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return;
     };
@@ -556,7 +2580,7 @@ fn prune_epg_cache(cache_dir: &Path, keep: &Path, max_bytes: u64) {
         .filter_map(|entry| {
             let path = entry.path();
             let name = path.file_name()?.to_str()?;
-            if path == keep || !name.starts_with("epg-") || !name.ends_with(".bin") {
+            if keep.contains(&path) || !name.starts_with("epg-") || !name.ends_with(".bin") {
                 return None;
             }
             let metadata = entry.metadata().ok()?;
@@ -570,9 +2594,11 @@ fn prune_epg_cache(cache_dir: &Path, keep: &Path, max_bytes: u64) {
         })
         .collect::<Vec<_>>();
     let mut total_bytes = cached.iter().map(|(_, size, _)| size).sum::<u64>();
-    total_bytes += std::fs::metadata(keep)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    for kept in keep {
+        total_bytes += std::fs::metadata(kept)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+    }
     cached.sort_by_key(|(modified, _, _)| *modified);
 
     for (_, size, path) in cached {
@@ -586,29 +2612,53 @@ fn prune_epg_cache(cache_dir: &Path, keep: &Path, max_bytes: u64) {
     }
 }
 
-/// Download one EPG source into the cache (streamed), reusing a fresh copy.
-pub async fn download_epg_source(
-    url: &str,
-    cache_dir: &Path,
-    accept_invalid_certs: bool,
-    force_refresh: bool,
-    cancel: &CancellationToken,
-) -> Result<PathBuf, AppError> {
-    std::fs::create_dir_all(cache_dir).map_err(AppError::Io)?;
-    remove_stale_partial_downloads(cache_dir);
-    let target = cache_path_for(cache_dir, url);
-    if !force_refresh && cache_is_fresh(&target) {
-        log::info!("EPG cache hit for {}", redact_epg_source(url));
-        return Ok(target);
-    }
+#[cfg(test)]
+fn prune_epg_cache(cache_dir: &Path, keep: &Path, max_bytes: u64) {
+    let keep_set = HashSet::from([keep.to_path_buf()]);
+    prune_epg_cache_keeping(cache_dir, &keep_set, max_bytes);
+}
 
-    let client = reqwest::Client::builder()
+pub async fn prune_epg_cache_async(cache_dir: &Path, keep: HashSet<PathBuf>) {
+    let dir = cache_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        prune_epg_cache_keeping(&dir, &keep, EPG_CACHE_MAX_BYTES);
+    })
+    .await;
+}
+
+pub fn build_epg_http_client(accept_invalid_certs: bool) -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(EPG_DOWNLOAD_CONNECT_TIMEOUT)
         .timeout(EPG_DOWNLOAD_TIMEOUT)
         .danger_accept_invalid_certs(accept_invalid_certs)
         .build()
-        .map_err(|error| AppError::Other(format!("Failed to build HTTP client: {error}")))?;
+        .map_err(|error| AppError::Other(format!("Failed to build HTTP client: {error}")))
+}
+
+/// Download one EPG source using a shared `reqwest::Client`, returning `(path, downloaded_fresh)`.
+/// Callers must call `prepare_epg_cache_dir(cache_dir)` beforehand.
+pub(crate) async fn download_epg_source_with_client(
+    url: &str,
+    cache_dir: &Path,
+    client_slot: &tokio::sync::OnceCell<reqwest::Client>,
+    accept_invalid_certs: bool,
+    force_refresh: bool,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, bool), AppError> {
+    let target = cache_path_for(cache_dir, url);
+    if !force_refresh && cache_is_fresh_async(&target).await {
+        log::info!("EPG cache hit for {}", redact_epg_source(url));
+        return Ok((target, false));
+    }
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Other("EPG load superseded".to_string()));
+    }
+
+    let client = client_slot
+        .get_or_try_init(|| async { build_epg_http_client(accept_invalid_certs) })
+        .await?;
 
     let response = tokio::select! {
         _ = cancel.cancelled() => return Err(AppError::Other("EPG load superseded".to_string())),
@@ -627,8 +2677,9 @@ pub async fn download_epg_source(
     }
 
     let temp = temporary_cache_path(&target);
-    let _partial_download = PartialEpgDownload { path: temp.clone() };
-    let mut file = tokio::fs::File::create(&temp).await.map_err(AppError::Io)?;
+    let mut partial_download = PartialEpgDownload::new(temp.clone());
+    let file = tokio::fs::File::create(&temp).await.map_err(AppError::Io)?;
+    let mut writer = BufWriter::with_capacity(EPG_WRITE_BUF_CAPACITY, file);
     let mut downloaded: u64 = 0;
     let mut stream = response;
     loop {
@@ -648,16 +2699,48 @@ pub async fn download_epg_source(
                 EPG_MAX_DOWNLOAD_BYTES / (1024 * 1024)
             )));
         }
-        file.write_all(&chunk).await.map_err(AppError::Io)?;
+        writer.write_all(&chunk).await.map_err(AppError::Io)?;
     }
-    file.flush().await.map_err(AppError::Io)?;
-    drop(file);
-    crate::engine::disk::atomic_rename(&target, &temp)?;
-    prune_epg_cache(cache_dir, &target, EPG_CACHE_MAX_BYTES);
+    writer.flush().await.map_err(AppError::Io)?;
+    drop(writer);
+    let rename_target = target.clone();
+    let rename_temp = temp.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::engine::disk::atomic_rename(&rename_target, &rename_temp)
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("EPG rename task failed: {error}")))??;
+    partial_download.disarm();
     log::info!(
         "Downloaded EPG {} ({downloaded} bytes)",
         redact_epg_source(url)
     );
+    Ok((target, true))
+}
+
+/// Download one EPG source into the cache (streamed), reusing a fresh copy.
+pub async fn download_epg_source(
+    url: &str,
+    cache_dir: &Path,
+    accept_invalid_certs: bool,
+    force_refresh: bool,
+    cancel: &CancellationToken,
+) -> Result<PathBuf, AppError> {
+    prepare_epg_cache_dir(cache_dir).await?;
+    let client_slot = tokio::sync::OnceCell::new();
+    let (target, downloaded_fresh) = download_epg_source_with_client(
+        url,
+        cache_dir,
+        &client_slot,
+        accept_invalid_certs,
+        force_refresh,
+        cancel,
+    )
+    .await?;
+    if downloaded_fresh {
+        let keep = HashSet::from([target.clone()]);
+        prune_epg_cache_async(cache_dir, keep).await;
+    }
     Ok(target)
 }
 
@@ -1172,5 +3255,261 @@ mod tests {
         assert_eq!(index.programme_count(), 1);
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf
+                .len()
+                .min(self.chunk_size)
+                .min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn parses_utf8_bom_utf16_le_and_utf16_be_guides() {
+        let doc = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"café\"><title>Café Live</title></programme></tv>";
+        let mut utf8_bom = UTF8_BOM.to_vec();
+        utf8_bom.extend_from_slice(doc.as_bytes());
+        let wanted = HashSet::from(["café".to_string()]);
+        let mut idx = EpgIndex::default();
+        parse_xmltv_into(utf8_bom.as_slice(), &wanted, &mut idx).expect("utf8 bom");
+        assert_eq!(
+            idx.programmes_for("café", 0, i64::MAX)[0].title,
+            "Café Live"
+        );
+
+        let utf16_doc = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"café\"><title>Café UTF-16</title></programme></tv>";
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in utf16_doc.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut idx_le = EpgIndex::default();
+        parse_xmltv_into(utf16_le.as_slice(), &wanted, &mut idx_le).expect("utf16 le");
+        assert_eq!(
+            idx_le.programmes_for("café", 0, i64::MAX)[0].title,
+            "Café UTF-16"
+        );
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in utf16_doc.encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let mut idx_be = EpgIndex::default();
+        parse_xmltv_into(utf16_be.as_slice(), &wanted, &mut idx_be).expect("utf16 be");
+        assert_eq!(
+            idx_be.programmes_for("café", 0, i64::MAX)[0].title,
+            "Café UTF-16"
+        );
+
+        // Long (>64 byte) windows-1252 declaration must also decode without panicking.
+        let long_win1252 = b"<?xml version=\"1.0\"                                   encoding=\"windows-1252\" standalone=\"yes\"?><tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"caf\xe9\"><title>Caf\xe9 Long</title></programme></tv>";
+        let mut idx_win = EpgIndex::default();
+        parse_xmltv_into(long_win1252.as_slice(), &wanted, &mut idx_win)
+            .expect("long windows-1252 decl");
+        assert_eq!(
+            idx_win.programmes_for("café", 0, i64::MAX)[0].title,
+            "Café Long"
+        );
+    }
+
+    #[test]
+    fn fast_skip_handles_comments_cdata_pis_nesting_and_1byte_chunks() {
+        let xml = concat!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE tv [ <!ELEMENT tv ANY> ]>\n",
+            "<tv>\n",
+            "  <channel id=\"ch1\"><!-- </channel> --><display-name><![CDATA[</channel>]]></display-name></channel>\n",
+            "  <programme start=\"20260828190000\" stop=\"20260828200000\" channel=\"skip\">\n",
+            "    <title>Ignored! Why?</title>\n",
+            "    <desc><!-- </programme> --><![CDATA[</programme>]]><?pi </programme> ?></desc>\n",
+            "    <programme><nested/></programme>\n",
+            "  </programme>\n",
+            "  <programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"a&amp;b\">\n",
+            "    <desc>Before title! Check? https://img.example/?x=1</desc>\n",
+            "    <title>   </title>\n",
+            "    <title lang=\"en\"> Tom &amp; Jerry &#8211; <![CDATA[Café & Co]]> \r\n</title>\n",
+            "    <desc><!-- </programme> -->After title</desc>\n",
+            "  </programme>\n",
+            "  <programme start=\"20260828210000\" stop=\"20260828220000\" channel=\"a&amp;b\">\n",
+            "    <desc>No title element</desc>\n",
+            "  </programme>\n",
+            "</tv>\n"
+        );
+
+        let wanted = HashSet::from(["a&b".to_string()]);
+        for chunk_size in [1usize, 3, 7, 17, xml.len()] {
+            let mut index = EpgIndex::default();
+            parse_xmltv_into(
+                ChunkedReader {
+                    data: xml.as_bytes(),
+                    pos: 0,
+                    chunk_size,
+                },
+                &wanted,
+                &mut index,
+            )
+            .unwrap_or_else(|e| panic!("failed at chunk_size={chunk_size}: {e}"));
+
+            let progs = index.programmes_for("a&b", 0, i64::MAX);
+            assert_eq!(progs.len(), 2, "chunk_size={chunk_size}");
+            assert_eq!(progs[0].title, "Tom & Jerry \u{2013} Café & Co");
+            assert_eq!(progs[1].title, "Untitled");
+        }
+    }
+
+    #[test]
+    fn finalizes_equal_start_missing_stops_in_linear_time() {
+        let mut programmes = Vec::with_capacity(5_002);
+        for i in 0..5_000 {
+            programmes.push(EpgProgramme {
+                start: 1_000,
+                stop: 1_000,
+                title: format!("Slot {i}"),
+            });
+        }
+        programmes.push(EpgProgramme {
+            start: 2_000,
+            stop: 2_000,
+            title: "Next".into(),
+        });
+        programmes.push(EpgProgramme {
+            start: 2_000,
+            stop: 2_000,
+            title: "Next Dup".into(),
+        });
+
+        let mut channel = ChannelProgrammes {
+            items: programmes,
+            max_duration: 0,
+        };
+        EpgIndex::finalize_programmes(&mut channel);
+
+        assert_eq!(channel.items[0].stop, 2_000);
+        assert_eq!(channel.items[4_999].stop, 2_000);
+        assert_eq!(channel.items[5_000].stop, 2_000 + EPG_MISSING_STOP_FALLBACK);
+        assert_eq!(channel.items[5_001].stop, 2_000 + EPG_MISSING_STOP_FALLBACK);
+        assert_eq!(channel.max_duration, EPG_MISSING_STOP_FALLBACK as u64);
+    }
+
+    #[test]
+    fn binary_search_queries_respect_boundaries_and_long_programmes() {
+        let xml = r#"<tv>
+  <programme start="20260828000000" stop="20260829000000" channel="ch1"><title>24h Marathon</title></programme>
+  <programme start="20260828100000" stop="20260828110000" channel="ch1"><title>Midday</title></programme>
+  <programme start="20260828110000" stop="20260828120000" channel="ch1"><title>Noon</title></programme>
+  <programme start="20260828200000" stop="20260828210000" channel="ch1"><title>Evening</title></programme>
+</tv>"#;
+        let mut index = EpgIndex::default();
+        parse_xmltv_into(xml.as_bytes(), &HashSet::new(), &mut index).expect("parse");
+
+        let t0 = parse_xmltv_time("20260828000000").unwrap();
+        let t10 = parse_xmltv_time("20260828100000").unwrap();
+        let t11 = parse_xmltv_time("20260828110000").unwrap();
+        let t12 = parse_xmltv_time("20260828120000").unwrap();
+        let t20 = parse_xmltv_time("20260828200000").unwrap();
+        let t24 = parse_xmltv_time("20260829000000").unwrap();
+
+        // Exact half-open [from, to) boundaries:
+        // stop == from is excluded; start == to is excluded.
+        let before = index.programmes_for("ch1", t0 - 3600, t0);
+        assert!(before.is_empty());
+
+        let after = index.programmes_for("ch1", t24, t24 + 3600);
+        assert!(after.is_empty());
+
+        // Long earlier 24h marathon must still be found at [t20, t20+600)
+        // (and overlaps Midday/Noon/Evening per drop_overlaps).
+        let evening = index.programmes_for("ch1", t20, t20 + 600);
+        assert_eq!(evening.len(), 1);
+        assert_eq!(evening[0].title, "24h Marathon");
+
+        // Test separate channel without the 24h overlap for exact boundary slicing.
+        let xml2 = r#"<tv>
+  <programme start="20260828100000" stop="20260828110000" channel="ch2"><title>Midday</title></programme>
+  <programme start="20260828110000" stop="20260828120000" channel="ch2"><title>Noon</title></programme>
+  <programme start="20260828200000" stop="20260828210000" channel="ch2"><title>Evening</title></programme>
+</tv>"#;
+        let mut index2 = EpgIndex::default();
+        parse_xmltv_into(xml2.as_bytes(), &HashSet::new(), &mut index2).expect("parse");
+        let exact_noon = index2.programmes_for("ch2", t11, t12);
+        assert_eq!(exact_noon.len(), 1);
+        assert_eq!(exact_noon[0].title, "Noon");
+
+        let midday_and_noon = index2.programmes_for("ch2", t10 + 1, t11 + 1);
+        assert_eq!(midday_and_noon.len(), 2);
+        assert_eq!(midday_and_noon[0].title, "Midday");
+        assert_eq!(midday_and_noon[1].title, "Noon");
+
+        // Merging two finalized indices preserves brand-new sources and merges overlapping ones.
+        index.merge(index2);
+        assert_eq!(index.channel_count(), 2);
+        assert!(index.has_channel("ch1"));
+        assert!(index.has_channel("ch2"));
+    }
+
+    #[test]
+    fn enforces_decompressed_size_cap_while_fast_skipping() {
+        let mut xml = String::from("<tv><channel id=\"c\"><display-name>");
+        xml.push_str(&"x".repeat(4096));
+        xml.push_str("</display-name></channel></tv>");
+        let limited = LimitedReader::new(xml.as_bytes(), 512);
+        let mut index = EpgIndex::default();
+        let error = parse_xmltv_into(limited, &HashSet::new(), &mut index)
+            .expect_err("must reject stream exceeding size cap");
+        assert!(error.to_string().contains("decompressed size limit"));
+    }
+
+    #[test]
+    fn rejects_parse_when_cancelled_mid_stream() {
+        struct FailAfterBytes<'a> {
+            data: &'a [u8],
+            pos: usize,
+            fail_at: usize,
+        }
+        impl Read for FailAfterBytes<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.fail_at {
+                    return Err(std::io::Error::other("EPG load superseded"));
+                }
+                let n = buf
+                    .len()
+                    .min(self.fail_at - self.pos)
+                    .min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let xml = format!(
+            "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"skip\"><desc>{}</desc></programme></tv>",
+            "a".repeat(2048)
+        );
+        let mut index = EpgIndex::default();
+        let error = parse_xmltv_into(
+            FailAfterBytes {
+                data: xml.as_bytes(),
+                pos: 0,
+                fail_at: 300,
+            },
+            &HashSet::from(["wanted".to_string()]),
+            &mut index,
+        )
+        .expect_err("cancelled stream must fail");
+        assert!(error.to_string().contains("superseded"));
     }
 }
