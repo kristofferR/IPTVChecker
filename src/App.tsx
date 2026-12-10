@@ -42,7 +42,7 @@ import { firstResultInChunks } from "./hooks/useScan.helpers";
 import { useSettings } from "./hooks/useSettings";
 import { type ArchivePlayOptions, useStreamPlayer } from "./hooks/useStreamPlayer";
 import { useUpdateCheck } from "./hooks/useUpdateCheck";
-import { getFormatLocale, getLanguageSuggestion, getLocale, localeDirection, t } from "./i18n";
+import { getLanguageSuggestion, getLocale, localeDirection, t } from "./i18n";
 import { resolveArchivePlayback } from "./lib/archive";
 import { cancelArchiveProbes } from "./lib/archiveProbe";
 import { registerArchiveTimezoneResolver } from "./lib/archiveTimezone";
@@ -55,6 +55,7 @@ import {
   getDispatcharrView,
   isDispatcharrPlaceholder,
 } from "./lib/dispatcharr";
+import { formatNumber } from "./lib/format";
 import {
   captureSampleClip,
   checkFfmpegAvailable,
@@ -141,10 +142,10 @@ function formatScanNotificationBody(stats: {
     t("app.scanNotification.geoblocked", { count: stats.geoblocked }),
   ];
   if (stats.playlist_score) {
-    const score = new Intl.NumberFormat(getFormatLocale(), {
+    const score = formatNumber(stats.playlist_score.overall, {
       minimumFractionDigits: 1,
       maximumFractionDigits: 1,
-    }).format(stats.playlist_score.overall);
+    });
     parts.push(t("app.scanNotification.score", { score }));
   }
   return parts.join(" | ");
@@ -203,6 +204,29 @@ function ScanPauseBanners() {
       )}
     </>
   );
+}
+
+function purgeLegacyCatchupVerdicts(): void {
+  try {
+    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+      const key = localStorage.key(index);
+      if (key?.startsWith("catchup-verdicts:")) localStorage.removeItem(key);
+    }
+  } catch {
+    // Storage can be unavailable; old entries are never read again.
+  }
+}
+
+async function runSampleCaptureScoped(
+  result: ChannelResult,
+  sourceKey: string,
+): Promise<SampleClip> {
+  getStore().setSampleCaptureActive(true);
+  try {
+    return await captureSampleClip(result, sourceKey);
+  } finally {
+    getStore().setSampleCaptureActive(false);
+  }
 }
 
 function SelectedChannelSidebar({
@@ -308,7 +332,7 @@ function SelectedChannelSidebar({
   return (
     <div
       className="relative border-e border-border-app bg-panel-muted shrink-0"
-      style={{ width: `${sidebarWidth}px` }}
+      style={{ width: `var(--sidebar-width, ${sidebarWidth}px)` }}
     >
       <div
         onMouseDown={onResizeStart}
@@ -604,16 +628,21 @@ export default function App() {
   >(null);
   const archiveProbeActive = useAppStore((state) => state.runningArchiveProbeCount > 0);
   const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
-  const liveSelectedChannel = useAppStore(selectLiveSelectedChannel);
+  const selectedChannelIndex = useAppStore((s) => s.selectedChannel?.index ?? null);
   const showHistory = useAppStore((s) => s.showHistory);
-  const historyEntries = useAppStore((s) => s.historyEntries);
-  const historyLoading = useAppStore((s) => s.historyLoading);
-  const historyError = useAppStore((s) => s.historyError);
-  const historyClearing = useAppStore((s) => s.historyClearing);
   const modKey = isMac ? "Cmd" : "Ctrl";
 
-  const sidebarDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
-  const reportSidebarDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const appShellRef = useRef<HTMLDivElement>(null);
+  const sidebarDragRef = useRef<{
+    startX: number;
+    startWidth: number;
+    currentWidth: number;
+  } | null>(null);
+  const reportSidebarDragRef = useRef<{
+    startX: number;
+    startWidth: number;
+    currentWidth: number;
+  } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pendingArchivePlaybackRef = useRef<ArchivePlayOptions | null>(null);
 
@@ -630,6 +659,7 @@ export default function App() {
   const {
     activeChannelIndex: playbackChannelIndex,
     play: playStream,
+    playArchive: playArchiveStream,
     resumeArchive,
     stop: stopStream,
     setArchiveSession,
@@ -666,7 +696,7 @@ export default function App() {
   useEffect(() => {
     chromecastRef.current = chromecast;
   }, [chromecast]);
-  const castSession = chromecast.session;
+  const castSession = baseChromecast.session;
   const isCasting = isCastSessionActive(castSession);
   const hadActiveCastRef = useRef(false);
 
@@ -758,14 +788,7 @@ export default function App() {
 
   // Remove verdicts saved by older builds. Probe results are session-only.
   useEffect(() => {
-    try {
-      for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-        const key = localStorage.key(index);
-        if (key?.startsWith("catchup-verdicts:")) localStorage.removeItem(key);
-      }
-    } catch {
-      // Storage can be unavailable; old entries are never read again.
-    }
+    purgeLegacyCatchupVerdicts();
   }, []);
 
   useEffect(() => {
@@ -880,9 +903,8 @@ export default function App() {
       getStore().setHistoryEntries(items);
     } catch (err) {
       getStore().setHistoryError(errorToString(err));
-    } finally {
-      getStore().setHistoryLoading(false);
     }
+    getStore().setHistoryLoading(false);
   }, [playlist]);
 
   const handleClearHistory = useCallback(async () => {
@@ -895,9 +917,8 @@ export default function App() {
       await refreshHistory();
     } catch (err) {
       getStore().setHistoryError(errorToString(err));
-    } finally {
-      getStore().setHistoryClearing(false);
     }
+    getStore().setHistoryClearing(false);
   }, [playlist, refreshHistory]);
 
   const openHistoryPanel = useCallback(() => {
@@ -1200,82 +1221,97 @@ export default function App() {
     [startScanWithSelection],
   );
 
-  handlePlaybackFailedRef.current = (result) => {
-    // Set "checking" status immediately, then run a lightweight backend check
-    const latestResult = selectResultByIndex(getStore(), result.index) ?? result;
-    const checking = { ...latestResult, status: "checking" as const };
-    updateResult(checking);
-    quickCheckChannel(latestResult).then(
-      (checked) => updateResult(checked),
-      () => updateResult({ ...latestResult, status: "dead" as const }),
-    );
-  };
+  useEffect(() => {
+    handlePlaybackFailedRef.current = (result) => {
+      // Set "checking" status immediately, then run a lightweight backend check
+      const latestResult = selectResultByIndex(getStore(), result.index) ?? result;
+      const checking = { ...latestResult, status: "checking" as const };
+      updateResult(checking);
+      quickCheckChannel(latestResult).then(
+        (checked) => updateResult(checked),
+        () => updateResult({ ...latestResult, status: "dead" as const }),
+      );
+    };
+  }, [updateResult]);
 
-  const handleSidebarDragStart = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      sidebarDragRef.current = { startX: e.clientX, startWidth: sidebarWidth };
-      // The sidebar sits at the inline start; in RTL that is the right edge.
-      const grow = localeDirection(getLocale()) === "rtl" ? -1 : 1;
+  const handleSidebarDragStart = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    const initialWidth = getStore().sidebarWidth;
+    sidebarDragRef.current = {
+      startX: e.clientX,
+      startWidth: initialWidth,
+      currentWidth: initialWidth,
+    };
+    // The sidebar sits at the inline start; in RTL that is the right edge.
+    const grow = localeDirection(getLocale()) === "rtl" ? -1 : 1;
 
-      const onMouseMove = (ev: MouseEvent) => {
-        if (!sidebarDragRef.current) return;
-        const delta = (ev.clientX - sidebarDragRef.current.startX) * grow;
-        const newWidth = Math.max(100, Math.min(600, sidebarDragRef.current.startWidth + delta));
-        getStore().setSidebarWidth(newWidth);
-      };
+    const onMouseMove = (ev: MouseEvent) => {
+      if (!sidebarDragRef.current) return;
+      const delta = (ev.clientX - sidebarDragRef.current.startX) * grow;
+      const newWidth = Math.max(100, Math.min(600, sidebarDragRef.current.startWidth + delta));
+      sidebarDragRef.current.currentWidth = newWidth;
+      appShellRef.current?.style.setProperty("--sidebar-width", `${newWidth}px`);
+    };
 
-      const onMouseUp = () => {
-        document.removeEventListener("mousemove", onMouseMove);
-        document.removeEventListener("mouseup", onMouseUp);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-        sidebarDragRef.current = null;
-      };
+    const onMouseUp = () => {
+      document.removeEventListener("mousemove", onMouseMove);
+      document.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      const finalWidth = sidebarDragRef.current?.currentWidth;
+      sidebarDragRef.current = null;
+      if (finalWidth !== undefined) {
+        getStore().setSidebarWidth(finalWidth);
+      }
+      appShellRef.current?.style.removeProperty("--sidebar-width");
+    };
 
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      document.addEventListener("mousemove", onMouseMove);
-      document.addEventListener("mouseup", onMouseUp);
-    },
-    [sidebarWidth],
-  );
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    document.addEventListener("mousemove", onMouseMove);
+    document.addEventListener("mouseup", onMouseUp);
+  }, []);
 
-  const handleReportSidebarDragStart = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      reportSidebarDragRef.current = {
-        startX: e.clientX,
-        startWidth: reportSidebarWidth,
-      };
-      // The report sits at the inline end; in RTL that is the left edge.
-      const grow = localeDirection(getLocale()) === "rtl" ? -1 : 1;
+  const handleReportSidebarDragStart = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    const initialWidth = getStore().reportSidebarWidth;
+    reportSidebarDragRef.current = {
+      startX: e.clientX,
+      startWidth: initialWidth,
+      currentWidth: initialWidth,
+    };
+    // The report sits at the inline end; in RTL that is the left edge.
+    const grow = localeDirection(getLocale()) === "rtl" ? -1 : 1;
 
-      const onMouseMove = (ev: MouseEvent) => {
-        if (!reportSidebarDragRef.current) return;
-        const delta = (reportSidebarDragRef.current.startX - ev.clientX) * grow;
-        const newWidth = Math.max(
-          260,
-          Math.min(700, reportSidebarDragRef.current.startWidth + delta),
-        );
-        getStore().setReportSidebarWidth(newWidth);
-      };
+    const onMouseMove = (ev: MouseEvent) => {
+      if (!reportSidebarDragRef.current) return;
+      const delta = (reportSidebarDragRef.current.startX - ev.clientX) * grow;
+      const newWidth = Math.max(
+        260,
+        Math.min(700, reportSidebarDragRef.current.startWidth + delta),
+      );
+      reportSidebarDragRef.current.currentWidth = newWidth;
+      appShellRef.current?.style.setProperty("--report-sidebar-width", `${newWidth}px`);
+    };
 
-      const onMouseUp = () => {
-        document.removeEventListener("mousemove", onMouseMove);
-        document.removeEventListener("mouseup", onMouseUp);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-        reportSidebarDragRef.current = null;
-      };
+    const onMouseUp = () => {
+      document.removeEventListener("mousemove", onMouseMove);
+      document.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      const finalWidth = reportSidebarDragRef.current?.currentWidth;
+      reportSidebarDragRef.current = null;
+      if (finalWidth !== undefined) {
+        getStore().setReportSidebarWidth(finalWidth);
+      }
+      appShellRef.current?.style.removeProperty("--report-sidebar-width");
+    };
 
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      document.addEventListener("mousemove", onMouseMove);
-      document.addEventListener("mouseup", onMouseUp);
-    },
-    [reportSidebarWidth],
-  );
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    document.addEventListener("mousemove", onMouseMove);
+    document.addEventListener("mouseup", onMouseUp);
+  }, []);
 
   useEffect(() => {
     localStorage.setItem("sidebar-width", String(sidebarWidth));
@@ -1505,9 +1541,9 @@ export default function App() {
         }
       }
       getStore().setPlayIntentActive(true);
-      streamPlayer.playArchive(result, options);
+      playArchiveStream(result, options);
     },
-    [setArchiveSession, streamPlayer.playArchive],
+    [setArchiveSession, playArchiveStream],
   );
 
   // Guide playback also selects the channel so the sidebar player shows it.
@@ -1662,13 +1698,7 @@ export default function App() {
       }
       const sourceKey = (playlist: typeof playlistAtStart) =>
         playlist ? (playlist.source_identity ?? playlist.file_path) : null;
-      getStore().setSampleCaptureActive(true);
-      let clip: SampleClip;
-      try {
-        clip = await captureSampleClip(result, sourceKey(playlistAtStart) ?? "");
-      } finally {
-        getStore().setSampleCaptureActive(false);
-      }
+      const clip = await runSampleCaptureScoped(result, sourceKey(playlistAtStart) ?? "");
       const state = getStore();
       // Indices restart per playlist, so a capture that outlives its playlist
       // must not land on an unrelated channel. Compare the source, not the
@@ -1843,11 +1873,11 @@ export default function App() {
   // Auto-stop player when selected channel changes or is deselected
   useEffect(() => {
     if (playbackChannelIndex === null) return;
-    if (!liveSelectedChannel || liveSelectedChannel.index !== playbackChannelIndex) {
+    if (selectedChannelIndex === null || selectedChannelIndex !== playbackChannelIndex) {
       getStore().setPlayIntentActive(false);
       stopStream();
     }
-  }, [liveSelectedChannel, playbackChannelIndex, stopStream]);
+  }, [selectedChannelIndex, playbackChannelIndex, stopStream]);
 
   const headerPortalRef = useRef<HTMLDivElement>(null);
   const [toolbarHeight, setToolbarHeight] = useState(0);
@@ -1880,13 +1910,19 @@ export default function App() {
 
   const tableChromeStyle = isMac
     ? {
-        marginInlineStart: liveSelectedChannel && !sidebarHidden ? `${sidebarWidth}px` : undefined,
-        marginInlineEnd: playlist && showReportPanel ? `${reportSidebarWidth}px` : undefined,
+        marginInlineStart:
+          selectedChannelIndex !== null && !sidebarHidden
+            ? `var(--sidebar-width, ${sidebarWidth}px)`
+            : undefined,
+        marginInlineEnd:
+          playlist && showReportPanel
+            ? `var(--report-sidebar-width, ${reportSidebarWidth}px)`
+            : undefined,
       }
     : undefined;
 
   return (
-    <div className="flex flex-col h-screen bg-surface">
+    <div ref={appShellRef} className="flex flex-col h-screen bg-surface">
       <ScanRuntimeEffects refreshHistory={refreshHistory} />
       <div
         ref={toolbarMeasureRef}
@@ -1940,7 +1976,7 @@ export default function App() {
 
         <div className="flex flex-col flex-1 min-h-0">
           <div className="flex flex-1 min-h-0 bg-content">
-            {liveSelectedChannel && !sidebarHidden && (
+            {selectedChannelIndex !== null && !sidebarHidden && (
               <SelectedChannelSidebar
                 sidebarWidth={sidebarWidth}
                 onResizeStart={handleSidebarDragStart}
@@ -2100,10 +2136,6 @@ export default function App() {
         <Suspense fallback={null}>
           <HistoryPanel
             playlistName={playlist.file_name}
-            entries={historyEntries}
-            loading={historyLoading}
-            error={historyError}
-            clearing={historyClearing}
             onRefresh={() => {
               void refreshHistory();
             }}

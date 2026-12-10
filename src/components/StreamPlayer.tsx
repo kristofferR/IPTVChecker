@@ -16,6 +16,7 @@ import type { UseChromecastResult } from "../hooks/useChromecast";
 import { type ArchiveSession, MAX_PLAYBACK_RECOVERY_ATTEMPTS } from "../hooks/useStreamPlayer";
 import { formatCount, getFormatLocale, t, tRich } from "../i18n";
 import { isCastSessionActive } from "../lib/cast";
+import { formatNumber } from "../lib/format";
 import type { CastMediaRequest } from "../lib/types";
 import { CastMenu, type CastStartHandler } from "./CastMenu";
 
@@ -75,33 +76,34 @@ interface StreamPlayerProps {
   onPip?: () => void;
 }
 
-export function StreamPlayer({
-  playerState,
-  errorMessage,
-  isPaused,
-  isRecovering,
-  recoveryAttempt,
-  recoveryMessage,
-  volume,
-  muted,
-  containerRef,
-  castRequest,
-  compact = false,
-  chromecast,
-  archiveSession,
-  videoElement,
-  onSeekArchive,
-  onGoLive,
-  onTogglePause,
-  onStop,
-  onCastStart,
-  onSetVolume,
-  onToggleMute,
-  onOpenExternal,
-  onRetry,
-  onFullscreen,
-  onPip,
-}: StreamPlayerProps) {
+export function StreamPlayer(props: StreamPlayerProps) {
+  const {
+    playerState,
+    errorMessage,
+    isPaused,
+    isRecovering,
+    recoveryAttempt,
+    recoveryMessage,
+    volume,
+    muted,
+    containerRef,
+    castRequest,
+    chromecast,
+    archiveSession,
+    videoElement,
+    onSeekArchive,
+    onGoLive,
+    onTogglePause,
+    onStop,
+    onCastStart,
+    onSetVolume,
+    onToggleMute,
+    onOpenExternal,
+    onRetry,
+    onFullscreen,
+    onPip,
+  } = props;
+  const compact = props.compact ?? false;
   const [controlsVisible, setControlsVisible] = useState(true);
   const [castMenuPinned, setCastMenuPinned] = useState(false);
   const [archivePositionS, setArchivePositionS] = useState(0);
@@ -358,10 +360,10 @@ export function StreamPlayer({
               }}
               className="w-16 h-1 accent-white cursor-pointer"
               title={t("player.volume", {
-                percent: new Intl.NumberFormat(getFormatLocale(), {
+                percent: formatNumber(muted ? 0 : volume, {
                   style: "percent",
                   maximumFractionDigits: 0,
-                }).format(muted ? 0 : volume),
+                }),
               })}
             />
             {showCastUi && castRequest && chromecast && (

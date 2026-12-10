@@ -55,6 +55,17 @@ const ALL_LEVELS: LogLevel[] = [LogLevel.Debug, LogLevel.Info, LogLevel.Warn, Lo
 
 const DEFAULT_ENABLED = new Set([LogLevel.Debug, LogLevel.Info, LogLevel.Warn, LogLevel.Error]);
 
+const lowerMessageCache = new WeakMap<AppLogEntry, string>();
+
+function getLowercaseMessage(entry: AppLogEntry): string {
+  let cached = lowerMessageCache.get(entry);
+  if (cached === undefined) {
+    cached = entry.message.toLowerCase();
+    lowerMessageCache.set(entry, cached);
+  }
+  return cached;
+}
+
 let nextHistoryRequestId = 0;
 
 function createHistoryRequestId(): string {
@@ -142,7 +153,7 @@ export function LogWindowContent() {
   const filteredEntries = useMemo(() => {
     return entries.filter((entry) => {
       if (!levelFilter.has(entry.level)) return false;
-      if (searchLower && !entry.message.toLowerCase().includes(searchLower)) return false;
+      if (searchLower && !getLowercaseMessage(entry).includes(searchLower)) return false;
       return true;
     });
   }, [entries, levelFilter, searchLower]);
@@ -286,9 +297,8 @@ export function LogWindowContent() {
       await exportAppLog(`${text}\n`);
     } catch (error) {
       setExportError(t("log.exportFailed", { error: String(error) }));
-    } finally {
-      setExporting(false);
     }
+    setExporting(false);
   };
 
   const getItemKey = useCallback(

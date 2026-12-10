@@ -3,6 +3,7 @@ import { Check, ChevronRight, Radar, Search, TextSearch, X } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatCount, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
+import { withFinally } from "../lib/asyncCleanup";
 import {
   type DispatcharrChannelView,
   type DispatcharrView,
@@ -313,32 +314,32 @@ export function DispatcharrFindPanel() {
       );
     } catch {
       // Cancelled, or the panel moved on; results so far stay.
-    } finally {
-      if (requestRef.current === requestId) {
-        requestRef.current = null;
-        setProbing(false);
-      }
+    }
+    if (requestRef.current === requestId) {
+      requestRef.current = null;
+      setProbing(false);
     }
   };
 
   const link = async (target: DispatcharrChannelView) => {
     if (scanning || pickedCandidates.length === 0) return;
     setLinking(true);
-    try {
-      const results = pickedCandidates.flatMap((entry) => (entry.result ? [entry.result] : []));
-      const linked = await linkStreams(target, results, position);
-      if (!linked) return;
-      setPicked([]);
-      // Working through channels with no working stream: move on once this one works.
-      if (find.queue) {
-        const at = stuck.indexOf(target);
-        const next = [...stuck.slice(at + 1), ...stuck.slice(0, Math.max(0, at))][0];
-        // No channel left: the panel says so (no channel has id -1).
-        getStore().setDispatcharrFind({ channelId: next?.channelId ?? -1, queue: true });
-      }
-    } finally {
-      setLinking(false);
-    }
+    await withFinally(
+      async () => {
+        const results = pickedCandidates.flatMap((entry) => (entry.result ? [entry.result] : []));
+        const linked = await linkStreams(target, results, position);
+        if (!linked) return;
+        setPicked([]);
+        // Working through channels with no working stream: move on once this one works.
+        if (find.queue) {
+          const at = stuck.indexOf(target);
+          const next = [...stuck.slice(at + 1), ...stuck.slice(0, Math.max(0, at))][0];
+          // No channel left: the panel says so (no channel has id -1).
+          getStore().setDispatcharrFind({ channelId: next?.channelId ?? -1, queue: true });
+        }
+      },
+      () => setLinking(false),
+    );
   };
 
   return frame(

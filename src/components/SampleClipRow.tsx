@@ -1,6 +1,7 @@
 import { CircleDot, ExternalLink, FolderOpen, Play, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { formatCount, t, tRich } from "../i18n";
+import { withFinally } from "../lib/asyncCleanup";
 import { getSampleClipActions } from "../lib/sampleClip";
 import { getSampleClipPreviewUrl, openMediaArtifact, revealMediaArtifact } from "../lib/tauri";
 import type { ChannelResult } from "../lib/types";
@@ -99,13 +100,12 @@ export function SampleClipRow({ result, scanActive, durationSecs, onCapture }: S
   };
 
   const handleCapture = () =>
-    run(async () => {
+    run(() => {
       setCapturing(true);
-      try {
-        await onCapture(result);
-      } finally {
-        setCapturing(false);
-      }
+      return withFinally(
+        () => onCapture(result),
+        () => setCapturing(false),
+      );
     });
 
   const duration = formatCount(durationSecs);
