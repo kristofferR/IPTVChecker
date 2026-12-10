@@ -5,6 +5,7 @@ import { isScanActive } from "../../lib/scanState";
 import type { AppStore, UiSlice } from "../types";
 
 const initialPlatform = inferPlatformFromNavigator();
+let nextMenuExportRequestId = 0;
 
 export const createUiSlice: StateCreator<AppStore, [], [], UiSlice> = (set, get) => ({
   platform: initialPlatform,
@@ -104,9 +105,24 @@ export const createUiSlice: StateCreator<AppStore, [], [], UiSlice> = (set, get)
   },
   setMenuExportRequest: (menuExportRequest) => set({ menuExportRequest }),
   queueMenuExportRequest: (action) =>
-    set((state) => ({
-      menuExportRequest: { id: (state.menuExportRequest?.id ?? 0) + 1, action },
-    })),
+    set((state) => {
+      nextMenuExportRequestId = Math.max(
+        nextMenuExportRequestId + 1,
+        (state.menuExportRequest?.id ?? 0) + 1,
+      );
+      const sourceIdentity = state.playlist
+        ? (state.playlist.source_identity ?? state.playlist.file_path)
+        : null;
+      return {
+        menuExportRequest: {
+          id: nextMenuExportRequestId,
+          action,
+          sourceIdentity,
+        },
+      };
+    }),
+  consumeMenuExportRequest: (id) =>
+    set((state) => (state.menuExportRequest?.id === id ? { menuExportRequest: null } : state)),
   setUpdateNotice: (updateNotice) => set({ updateNotice }),
   setUpdatePhase: (updatePhase) => set({ updatePhase }),
   setAppVersion: (appVersion) => set({ appVersion }),

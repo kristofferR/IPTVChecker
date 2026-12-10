@@ -1,12 +1,13 @@
 import type { UseChromecastResult } from "../hooks/useChromecast";
 import type { UseStreamPlayerReturn } from "../hooks/useStreamPlayer";
+import { isCastSessionActive } from "./cast";
 import type {
   ArchivePlayOptions,
   ArchiveSession,
   PlayerState,
   StreamMetadata,
 } from "./playbackMeta";
-import type { CastMediaRequest, ChannelResult, ChromecastDevice } from "./types";
+import type { CastMediaRequest, CastSession, ChannelResult, ChromecastDevice } from "./types";
 
 export interface LazyStreamPlayerController {
   playerState: PlayerState;
@@ -35,15 +36,15 @@ export interface LazyStreamPlayerController {
 }
 
 export type LazyPlaybackCommand =
-  | { kind: "play"; result: ChannelResult }
-  | { kind: "retry"; result: ChannelResult }
-  | { kind: "playArchive"; result: ChannelResult; options: ArchivePlayOptions }
-  | { kind: "resumeArchive"; session: ArchiveSession }
-  | { kind: "seekArchive"; toEpochS: number }
-  | { kind: "goLive" }
+  | { kind: "play"; result: ChannelResult; sourceEpoch: number }
+  | { kind: "retry"; result: ChannelResult; sourceEpoch: number }
+  | { kind: "playArchive"; result: ChannelResult; options: ArchivePlayOptions; sourceEpoch: number }
+  | { kind: "resumeArchive"; session: ArchiveSession; sourceEpoch: number }
+  | { kind: "seekArchive"; toEpochS: number; sourceEpoch: number }
+  | { kind: "goLive"; sourceEpoch: number }
   | { kind: "stop"; options?: { preserveArchiveSession?: boolean } }
-  | { kind: "setArchiveSession"; session: ArchiveSession | null }
-  | { kind: "togglePause" }
+  | { kind: "setArchiveSession"; session: ArchiveSession | null; sourceEpoch: number }
+  | { kind: "togglePause"; sourceEpoch: number }
   | { kind: "setVolume"; value: number }
   | { kind: "toggleMute" };
 
@@ -54,11 +55,15 @@ const START_KINDS = new Set<LazyPlaybackCommand["kind"]>([
   "resumeArchive",
 ]);
 
+function commandSourceEpoch(command: LazyPlaybackCommand): number | null {
+  return "sourceEpoch" in command ? command.sourceEpoch : null;
+}
+
 /**
  * Buffers playback commands issued before the lazy `PlaybackRuntime` chunk
- * finishes mounting. Coalesces superseding start/stop actions so a rapid
- * play -> stop (or play A -> play B) before chunk load behaves identically
- * to an eagerly mounted player.
+ * finishes mounting. Coalesces superseding start/stop actions and tags
+ * source-bound commands with `sourceEpoch` so switching playlists before the
+ * runtime mounts never flushes stale commands onto the new playlist.
  */
 export class LazyPlaybackCommandQueue {
   private commands: LazyPlaybackCommand[] = [];
@@ -85,15 +90,27 @@ export class LazyPlaybackCommandQueue {
     this.commands.push(command);
   }
 
+  /** Drops source-bound commands from older playlists while keeping source-independent controls. */
+  invalidateSource(currentSourceEpoch: number): void {
+    this.commands = this.commands.filter((command) => {
+      const epoch = commandSourceEpoch(command);
+      return epoch === null || epoch === currentSourceEpoch;
+    });
+  }
+
   get length(): number {
     return this.commands.length;
   }
 
-  flush(target: UseStreamPlayerReturn): void {
+  flush(target: UseStreamPlayerReturn, currentSourceEpoch?: number): void {
     if (this.commands.length === 0) return;
     const pending = this.commands;
     this.commands = [];
     for (const command of pending) {
+      const epoch = commandSourceEpoch(command);
+      if (currentSourceEpoch !== undefined && epoch !== null && epoch !== currentSourceEpoch) {
+        continue;
+      }
       switch (command.kind) {
         case "play":
           target.play(command.result);
@@ -143,6 +160,7 @@ type PendingCastAction =
       kind: "cast";
       device: ChromecastDevice;
       request: CastMediaRequest;
+      sourceEpoch: number;
       resolve: () => void;
       reject: (err: unknown) => void;
     }
@@ -157,9 +175,9 @@ export class LazyCastActionQueue {
     });
   }
 
-  enqueueCast(device: ChromecastDevice, request: CastMediaRequest): Promise<void> {
+  enqueueCast(device: ChromecastDevice, request: CastMediaRequest, sourceEpoch = 0): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      this.actions.push({ kind: "cast", device, request, resolve, reject });
+      this.actions.push({ kind: "cast", device, request, sourceEpoch, resolve, reject });
     });
   }
 
@@ -169,7 +187,29 @@ export class LazyCastActionQueue {
     });
   }
 
-  flush(target: UseChromecastResult): void {
+  /** Rejects stale source-bound cast requests when the playlist changes while preserving refresh/stop. */
+  invalidateSource(currentSourceEpoch: number): void {
+    const remaining: PendingCastAction[] = [];
+    for (const action of this.actions) {
+      if (action.kind === "cast" && action.sourceEpoch !== currentSourceEpoch) {
+        action.reject(new Error("Playlist changed before cast started"));
+      } else {
+        remaining.push(action);
+      }
+    }
+    this.actions = remaining;
+  }
+
+  /** Fails every queued action cleanly if the lazy playback runtime fails to load. */
+  failAll(error: unknown): void {
+    const pending = this.actions;
+    this.actions = [];
+    for (const action of pending) {
+      action.reject(error);
+    }
+  }
+
+  flush(target: UseChromecastResult, currentSourceEpoch?: number): void {
     if (this.actions.length === 0) return;
     const pending = this.actions;
     this.actions = [];
@@ -179,6 +219,10 @@ export class LazyCastActionQueue {
           target.refreshDevices().then(action.resolve, action.reject);
           break;
         case "cast":
+          if (currentSourceEpoch !== undefined && action.sourceEpoch !== currentSourceEpoch) {
+            action.reject(new Error("Playlist changed before cast started"));
+            break;
+          }
           target.cast(action.device, action.request).then(action.resolve, action.reject);
           break;
         case "stop":
@@ -187,4 +231,27 @@ export class LazyCastActionQueue {
       }
     }
   }
+}
+
+/**
+ * After a webview reload, an in-process Chromecast session may already be active
+ * before the lazy `PlaybackRuntime` mounts. When native cast status has not been
+ * synced yet, probe `getCastStatus()` directly and stop any active cast session
+ * before starting a competing local or external stream.
+ */
+export async function ensureNativeCastStoppedIfUnknown(options: {
+  castStatusKnown: boolean;
+  getCastStatus: () => Promise<CastSession | null>;
+  stopCast: () => Promise<void>;
+}): Promise<boolean> {
+  if (options.castStatusKnown) return false;
+  let session: CastSession | null = null;
+  try {
+    session = await options.getCastStatus();
+  } catch {
+    return false;
+  }
+  if (!isCastSessionActive(session)) return false;
+  await options.stopCast();
+  return true;
 }

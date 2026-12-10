@@ -9,6 +9,8 @@ export interface UseChromecastResult {
   discovering: boolean;
   session: CastSession | null;
   error: string | null;
+  /** True once the initial native `getCastStatus()` probe has completed. */
+  statusSynced?: boolean;
   refreshDevices: () => Promise<void>;
   cast: (device: ChromecastDevice, request: CastMediaRequest) => Promise<void>;
   stop: () => Promise<void>;
@@ -19,6 +21,7 @@ export function useChromecast(): UseChromecastResult {
   const [discovering, setDiscovering] = useState(false);
   const [session, setSession] = useState<CastSession | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [statusSynced, setStatusSynced] = useState(false);
   const cancelledRef = useRef(false);
 
   const refreshDevices = useCallback(async () => {
@@ -83,6 +86,8 @@ export function useChromecast(): UseChromecastResult {
         if (mounted && !cancelledRef.current) setSession(initial);
       } catch {
         // ignore — no active session is the norm
+      } finally {
+        if (mounted && !cancelledRef.current) setStatusSynced(true);
       }
       try {
         const off = await listen<CastSession>("cast://status", (event) => {
@@ -125,7 +130,7 @@ export function useChromecast(): UseChromecastResult {
   // Memoize so consumers keyed on this object (ThumbnailPanel, CastMenu)
   // don't see a new identity on every render of the owning component.
   return useMemo(
-    () => ({ devices, discovering, session, error, refreshDevices, cast, stop }),
-    [devices, discovering, session, error, refreshDevices, cast, stop],
+    () => ({ devices, discovering, session, error, statusSynced, refreshDevices, cast, stop }),
+    [devices, discovering, session, error, statusSynced, refreshDevices, cast, stop],
   );
 }

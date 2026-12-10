@@ -14,6 +14,7 @@ import {
 } from "react";
 import { setLiquidGlassEffect } from "tauri-plugin-liquid-glass-api";
 import { AppBanners } from "./components/AppBanners";
+import { LazyFeature } from "./components/FeatureErrorBoundary";
 import { FilterBar } from "./components/FilterBar";
 import { ProgressBar } from "./components/ProgressBar";
 import { StartScreen } from "./components/StartScreen";
@@ -39,6 +40,7 @@ import {
   loadDispatcharrModule,
 } from "./lib/dispatcharrMeta";
 import { formatNumber } from "./lib/format";
+import { createRetryableLazy } from "./lib/lazyWithRetry";
 import {
   captureSampleClip,
   checkFfmpegAvailable,
@@ -59,22 +61,26 @@ import type {
 import { selectResultByIndex, useAppStore } from "./store";
 import type { OpenSourceDialogState } from "./store/types";
 
-const loadChannelTable = () => import("./components/ChannelTable");
-const ChannelTable = lazy(() => loadChannelTable().then((m) => ({ default: m.ChannelTable })));
-const ArchiveVerifyBar = lazy(() =>
+const channelTableLazy = createRetryableLazy(() =>
+  import("./components/ChannelTable").then((m) => ({ default: m.ChannelTable })),
+);
+const archiveVerifyBarLazy = createRetryableLazy(() =>
   import("./components/ArchiveVerifyBar").then((m) => ({ default: m.ArchiveVerifyBar })),
 );
-const GuideView = lazy(() =>
+const guideViewLazy = createRetryableLazy(() =>
   import("./components/GuideView").then((m) => ({ default: m.GuideView })),
 );
-const PlaylistReportPanel = lazy(() =>
+const playlistReportPanelLazy = createRetryableLazy(() =>
   import("./components/PlaylistReportPanel").then((m) => ({ default: m.PlaylistReportPanel })),
 );
-const DispatcharrFindPanel = lazy(() =>
+const dispatcharrFindPanelLazy = createRetryableLazy(() =>
   import("./components/DispatcharrFindPanel").then((m) => ({ default: m.DispatcharrFindPanel })),
 );
-const SelectedChannelSidebar = lazy(() => import("./components/SelectedChannelSidebar"));
-const PlaybackRuntime = lazy(() => import("./components/PlaybackRuntime"));
+const selectedChannelSidebarLazy = createRetryableLazy(
+  () => import("./components/SelectedChannelSidebar"),
+);
+const playbackRuntimeLazy = createRetryableLazy(() => import("./components/PlaybackRuntime"));
+const EMPTY_COMPONENT_PROPS: Record<string, never> = {};
 const KeyboardShortcutsDialog = lazy(() => import("./components/KeyboardShortcutsDialog"));
 const LanguagePromptDialog = lazy(() => import("./components/LanguagePromptDialog"));
 const HistoryPanel = lazy(() => import("./components/HistoryPanel"));
@@ -102,9 +108,14 @@ async function loadWebviewWindow() {
   return WebviewWindow;
 }
 
-async function runVerifyAllArchives(): Promise<void> {
-  const { verifyAllArchives } = await import("./lib/archiveVerifyRun");
-  await verifyAllArchives();
+async function runVerifyAllArchives(expectedGeneration: number): Promise<void> {
+  try {
+    const { verifyAllArchives } = await import("./lib/archiveVerifyRun");
+    if (getStore().archiveProbeGeneration !== expectedGeneration) return;
+    await verifyAllArchives(undefined, expectedGeneration);
+  } catch (error) {
+    logger.warn("[App] Failed to load archive verification module:", error);
+  }
 }
 
 async function runCancelArchiveProbes(): Promise<void> {
@@ -485,7 +496,8 @@ export default function App() {
     if (!verifyCatchupScanStartedRef.current) return;
     if (scanState === "complete") {
       if ((playIntentActive || castActive) && isSingleConnectionPlaylist(playlist)) return;
-      void runVerifyAllArchives();
+      const expectedGeneration = getStore().archiveProbeGeneration;
+      void runVerifyAllArchives(expectedGeneration);
     } else if (scanState === "idle" || scanState === "cancelled") {
       getStore().setVerifyCatchupAfterScan(false);
     }
@@ -524,7 +536,9 @@ export default function App() {
     currentWidth: number;
   } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const pendingSearchFocusRef = useRef(false);
   const pendingArchivePlaybackRef = useRef<ArchivePlayOptions | null>(null);
+  const playlistSourceIdentity = playlist ? (playlist.source_identity ?? playlist.file_path) : null;
 
   const handlePlaybackFailedRef = useRef<((result: ChannelResult) => void) | undefined>(undefined);
   const handlePlaybackRuntimeFailed = useCallback(
@@ -543,9 +557,21 @@ export default function App() {
     activated: playbackActivated,
     activate: activatePlayback,
     syncRuntime: syncPlaybackRuntime,
+    drainQueuedCommands,
+    failPendingCommands,
+    ensureNativeCastStoppedBeforeAction,
     streamPlayer,
     baseChromecast,
-  } = useLazyPlayback();
+  } = useLazyPlayback(playlistSourceIdentity);
+  const handlePlaybackRuntimeLoadError = useCallback(
+    (error: Error) => {
+      playbackRuntimeLazy.reset();
+      failPendingCommands(error);
+      getStore().setPlayIntentActive(false);
+      getStore().setPlaybackError(errorToString(error));
+    },
+    [failPendingCommands],
+  );
   const {
     activeChannelIndex: playbackChannelIndex,
     play: playStream,
@@ -566,7 +592,7 @@ export default function App() {
   // opening a playlist starts, so opening a playlist has zero extra latency.
   useEffect(() => {
     const prefetchWorkspace = () => {
-      void loadChannelTable();
+      void channelTableLazy.preload();
       preloadToolbar();
       preloadStatsPanel();
     };
@@ -1356,6 +1382,8 @@ export default function App() {
           const currentChromecast = chromecastRef.current;
           if (isCastSessionActive(currentChromecast.session)) {
             await currentChromecast.stop();
+          } else {
+            await ensureNativeCastStoppedBeforeAction();
           }
         }
 
@@ -1370,7 +1398,7 @@ export default function App() {
         getStore().setPlaybackError(errorToString(err));
       }
     },
-    [handleStopPlayer],
+    [ensureNativeCastStoppedBeforeAction, handleStopPlayer],
   );
 
   const handlePlayInApp = useCallback(
@@ -1720,9 +1748,14 @@ export default function App() {
         void shortcutHandlersRef.current.handleOpen();
       }
       if (hasPrimaryModifier && !e.shiftKey && lowerKey === "f") {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        if (searchInputRef.current) {
+          e.preventDefault();
+          searchInputRef.current.focus();
+          searchInputRef.current.select();
+        } else if (getStore().playlist !== null) {
+          e.preventDefault();
+          pendingSearchFocusRef.current = true;
+        }
       }
       if (hasPrimaryModifier && !e.shiftKey && (e.key === "," || e.code === "Comma")) {
         e.preventDefault();
@@ -1815,17 +1848,20 @@ export default function App() {
   const tableProfilerEnabled =
     uiPerfEnabled() && (playlist?.channels.length ?? 0) <= TABLE_PROFILER_ROW_LIMIT;
   const channelTableElement = (
-    <Suspense fallback={<div className="flex-1 min-h-0" />}>
-      <ChannelTable
-        onSelectChannel={handleSelectChannel}
-        onOpenChannel={handlePlayInApp}
-        onOpenExternal={handleOpenExternal}
-        onScanSelected={handleScanSelected}
-        isCasting={isCasting}
-        headerPortalRef={isMac ? headerPortalRef : undefined}
-        toolbarHeight={toolbarHeight}
-      />
-    </Suspense>
+    <LazyFeature
+      loader={channelTableLazy}
+      featureName="ChannelTable"
+      suspenseFallback={<div className="flex-1 min-h-0" />}
+      componentProps={{
+        onSelectChannel: handleSelectChannel,
+        onOpenChannel: handlePlayInApp,
+        onOpenExternal: handleOpenExternal,
+        onScanSelected: handleScanSelected,
+        isCasting,
+        headerPortalRef: isMac ? headerPortalRef : undefined,
+        toolbarHeight,
+      }}
+    />
   );
   const toolbarMeasureRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -1858,13 +1894,18 @@ export default function App() {
     <div ref={appShellRef} className="flex flex-col h-screen bg-surface">
       <ScanRuntimeEffects refreshHistory={refreshHistory} />
       {playbackActivated && (
-        <Suspense fallback={null}>
-          <PlaybackRuntime
-            onPlaybackFailed={handlePlaybackRuntimeFailed}
-            onPlaybackFinished={handlePlaybackRuntimeFinished}
-            onSync={syncPlaybackRuntime}
-          />
-        </Suspense>
+        <LazyFeature
+          loader={playbackRuntimeLazy}
+          featureName="PlaybackRuntime"
+          silent
+          onError={handlePlaybackRuntimeLoadError}
+          componentProps={{
+            onPlaybackFailed: handlePlaybackRuntimeFailed,
+            onPlaybackFinished: handlePlaybackRuntimeFinished,
+            onSync: syncPlaybackRuntime,
+            onDrain: drainQueuedCommands,
+          }}
+        />
       )}
       <div
         ref={toolbarMeasureRef}
@@ -1891,6 +1932,7 @@ export default function App() {
             onOpenSettings={handleOpenSettings}
             onToggleReport={handleToggleReport}
             searchInputRef={searchInputRef}
+            pendingSearchFocusRef={pendingSearchFocusRef}
           />
           {isMac && playlist && (
             <div className="flex flex-col" style={tableChromeStyle}>
@@ -1919,40 +1961,44 @@ export default function App() {
         <div className="flex flex-col flex-1 min-h-0">
           <div className="flex flex-1 min-h-0 bg-content">
             {selectedChannelIndex !== null && !sidebarHidden && (
-              <Suspense
-                fallback={
+              <LazyFeature
+                loader={selectedChannelSidebarLazy}
+                featureName="SelectedChannelSidebar"
+                suspenseFallback={
                   <div
                     className="relative border-e border-border-app bg-panel-muted shrink-0"
                     style={{ width: `var(--sidebar-width, ${sidebarWidth}px)` }}
                   />
                 }
-              >
-                <SelectedChannelSidebar
-                  sidebarWidth={sidebarWidth}
-                  onResizeStart={handleSidebarDragStart}
-                  streamPlayer={streamPlayer}
-                  chromecast={chromecast}
-                  onPlayChannel={handlePlayInApp}
-                  onPlayArchive={handleGuidePlayArchive}
-                  onScanChannel={handleScanSelected}
-                  onCaptureSample={handleCaptureSample}
-                  onStopPlayer={handleStopPlayer}
-                  onCastStart={handleCastStart}
-                  onOpenExternal={handleOpenExternal}
-                />
-              </Suspense>
+                componentProps={{
+                  sidebarWidth,
+                  onResizeStart: handleSidebarDragStart,
+                  streamPlayer,
+                  chromecast,
+                  onPlayChannel: handlePlayInApp,
+                  onPlayArchive: handleGuidePlayArchive,
+                  onScanChannel: handleScanSelected,
+                  onCaptureSample: handleCaptureSample,
+                  onStopPlayer: handleStopPlayer,
+                  onCastStart: handleCastStart,
+                  onOpenExternal: handleOpenExternal,
+                }}
+              />
             )}
             <div className="flex flex-col flex-1 min-w-0">
               {!isMac && <FilterBar onApply={handleApplySourceFilter} />}
               {playlist ? (
                 viewMode === "guide" ? (
-                  <Suspense fallback={<div className="flex-1 min-h-0" />}>
-                    <GuideView
-                      onPlayArchive={handleGuidePlayArchive}
-                      onPlayLive={handlePlayInApp}
-                      headerPortalRef={isMac ? headerPortalRef : undefined}
-                    />
-                  </Suspense>
+                  <LazyFeature
+                    loader={guideViewLazy}
+                    featureName="GuideView"
+                    suspenseFallback={<div className="flex-1 min-h-0" />}
+                    componentProps={{
+                      onPlayArchive: handleGuidePlayArchive,
+                      onPlayLive: handlePlayInApp,
+                      headerPortalRef: isMac ? headerPortalRef : undefined,
+                    }}
+                  />
                 ) : tableProfilerEnabled ? (
                   <Profiler id="ChannelTable" onRender={handleTableProfilerRender}>
                     {channelTableElement}
@@ -1981,29 +2027,35 @@ export default function App() {
             </div>
 
             {playlist && dispatcharrFind ? (
-              <Suspense fallback={null}>
-                <DispatcharrFindPanel />
-              </Suspense>
+              <LazyFeature
+                loader={dispatcharrFindPanelLazy}
+                featureName="DispatcharrFindPanel"
+                componentProps={EMPTY_COMPONENT_PROPS}
+              />
             ) : (
               playlist &&
               showReportPanel && (
-                <Suspense fallback={null}>
-                  <PlaylistReportPanel
-                    placement="right"
-                    widthPx={reportSidebarWidth}
-                    onResizeStart={handleReportSidebarDragStart}
-                    onClose={handleCloseReport}
-                  />
-                </Suspense>
+                <LazyFeature
+                  loader={playlistReportPanelLazy}
+                  featureName="PlaylistReportPanel"
+                  componentProps={{
+                    placement: "right",
+                    widthPx: reportSidebarWidth,
+                    onResizeStart: handleReportSidebarDragStart,
+                    onClose: handleCloseReport,
+                  }}
+                />
               )
             )}
           </div>
 
           <StatsPanel />
           {archiveVerifyRunActive && (
-            <Suspense fallback={null}>
-              <ArchiveVerifyBar />
-            </Suspense>
+            <LazyFeature
+              loader={archiveVerifyBarLazy}
+              featureName="ArchiveVerifyBar"
+              componentProps={EMPTY_COMPONENT_PROPS}
+            />
           )}
           <ProgressBar />
         </div>

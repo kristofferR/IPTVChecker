@@ -1,13 +1,15 @@
-import { lazy, memo, Suspense } from "react";
+import { memo } from "react";
 import { t } from "../i18n";
+import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { useAppStore } from "../store";
+import { LazyFeature } from "./FeatureErrorBoundary";
 import { SFListNumber } from "./SFSymbols";
 
-const loadStatsPanelContent = () => import("./StatsPanelContent");
-const StatsPanelContent = lazy(loadStatsPanelContent);
+const statsPanelContentLazy = createRetryableLazy(() => import("./StatsPanelContent"));
+const EMPTY_PROPS: Record<string, never> = {};
 
 export function preloadStatsPanel(): void {
-  void loadStatsPanelContent();
+  void statsPanelContentLazy.preload();
 }
 
 function EmptyStatsBar() {
@@ -35,8 +37,12 @@ export const StatsPanel = memo(function StatsPanel() {
     return <EmptyStatsBar />;
   }
   return (
-    <Suspense fallback={<EmptyStatsBar />}>
-      <StatsPanelContent />
-    </Suspense>
+    <LazyFeature
+      loader={statsPanelContentLazy}
+      componentProps={EMPTY_PROPS}
+      featureName="StatsPanel"
+      suspenseFallback={<EmptyStatsBar />}
+      errorFallback={<EmptyStatsBar />}
+    />
   );
 });

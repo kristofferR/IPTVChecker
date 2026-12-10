@@ -66,8 +66,13 @@ export function isArchiveVerificationBlockingPlayback(): boolean {
 /** Verify every catch-up channel in the loaded playlist. */
 export function verifyAllArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
+  expectedGeneration?: number,
 ): Promise<void> {
-  return verifyArchives(useAppStore.getState().resultChunks, mode);
+  const state = useAppStore.getState();
+  if (expectedGeneration !== undefined && state.archiveProbeGeneration !== expectedGeneration) {
+    return Promise.resolve();
+  }
+  return verifyArchives(state.resultChunks, mode, expectedGeneration);
 }
 
 /**
@@ -77,10 +82,14 @@ export function verifyAllArchives(
 export async function verifyArchives(
   candidates: ResultList,
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
+  expectedGeneration?: number,
 ): Promise<void> {
   const initialState = useAppStore.getState();
   const playlist = initialState.playlist;
   const generation = initialState.archiveProbeGeneration;
+  if (expectedGeneration !== undefined && generation !== expectedGeneration) {
+    return;
+  }
   const singleConnection = isSingleConnectionPlaylist(playlist);
   if (
     bulkRunActive ||

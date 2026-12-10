@@ -75,6 +75,8 @@ async function measureReactFloor(): Promise<{ rawBytes: number; gzipBytes: numbe
   return { rawBytes, gzipBytes };
 }
 
+const LOCALE_CHUNK_RE = /^(ar|de|es|fa|fr|id|it|pl|pt-BR|ru|tr|uk|vi|zh-CN)-[^.]+\.js$/;
+
 async function main() {
   const skipBuild = process.argv.includes("--skip-build");
   const asJson = process.argv.includes("--json");
@@ -140,6 +142,7 @@ async function main() {
   );
   const settingsChunk = entryDynamicRefs.find((file) => /^SettingsWindow-[^.]+\.js$/.test(file));
   const logChunk = entryDynamicRefs.find((file) => /^LogWindow-[^.]+\.js$/.test(file));
+  const suggestionsChunk = entryDynamicRefs.find((file) => /^suggestions-[^.]+\.js$/.test(file));
 
   const mainRoots = [entryChunkFile];
   if (errorBoundaryChunk) mainRoots.push(errorBoundaryChunk);
@@ -151,12 +154,49 @@ async function main() {
     .filter((c) => !coldStartSet.has(c.file))
     .sort((a, b) => b.rawBytes - a.rawBytes);
 
-  const totalColdRaw = coldStartChunks.reduce((sum, c) => sum + c.rawBytes, 0);
-  const totalColdGzip = coldStartChunks.reduce((sum, c) => sum + c.gzipBytes, 0);
+  const totalColdEnRaw = coldStartChunks.reduce((sum, c) => sum + c.rawBytes, 0);
+  const totalColdEnGzip = coldStartChunks.reduce((sum, c) => sum + c.gzipBytes, 0);
 
+  // Measure locale-specific blocking totals (English baseline + each locale catalog chunk).
+  const localeChunks = new Map<string, ChunkInfo>();
+  for (const chunk of chunks.values()) {
+    const match = chunk.file.match(LOCALE_CHUNK_RE);
+    if (match?.[1]) {
+      localeChunks.set(match[1], chunk);
+    }
+  }
+  const localeTotals: Record<
+    string,
+    {
+      rawBytes: number;
+      gzipBytes: number;
+      localeChunkRawBytes: number;
+      localeChunkGzipBytes: number;
+    }
+  > = {
+    en: {
+      rawBytes: totalColdEnRaw,
+      gzipBytes: totalColdEnGzip,
+      localeChunkRawBytes: 0,
+      localeChunkGzipBytes: 0,
+    },
+  };
+  for (const [code, localeChunk] of [...localeChunks.entries()].sort((a, b) =>
+    a[0].localeCompare(b[0]),
+  )) {
+    const graph = collectGraph([...mainRoots, localeChunk.file], chunks);
+    localeTotals[code] = {
+      rawBytes: graph.reduce((sum, c) => sum + c.rawBytes, 0),
+      gzipBytes: graph.reduce((sum, c) => sum + c.gzipBytes, 0),
+      localeChunkRawBytes: localeChunk.rawBytes,
+      localeChunkGzipBytes: localeChunk.gzipBytes,
+    };
+  }
+
+  const suggestionsInfo = suggestionsChunk ? (chunks.get(suggestionsChunk) ?? null) : null;
   const reactFloor = await measureReactFloor();
-  const nonReactRaw = Math.max(0, totalColdRaw - reactFloor.rawBytes);
-  const nonReactGzip = Math.max(0, totalColdGzip - reactFloor.gzipBytes);
+  const nonReactEstimateRaw = Math.max(0, totalColdEnRaw - reactFloor.rawBytes);
+  const nonReactEstimateGzip = Math.max(0, totalColdEnGzip - reactFloor.gzipBytes);
 
   const settingsGraph = settingsChunk ? collectGraph([entryChunkFile, settingsChunk], chunks) : [];
   const logGraph = logChunk ? collectGraph([entryChunkFile, logChunk], chunks) : [];
@@ -172,21 +212,32 @@ async function main() {
             gzipBytes: gzipSync(cssBytes, { level: 9 }).length,
           }
         : null,
-    coldStart: {
+    cold_start_en_js: {
       roots: mainRoots,
       chunkCount: coldStartChunks.length,
-      totalRawBytes: totalColdRaw,
-      totalGzipBytes: totalColdGzip,
-      reactFloorRawBytes: reactFloor.rawBytes,
-      reactFloorGzipBytes: reactFloor.gzipBytes,
-      nonReactRawBytes: nonReactRaw,
-      nonReactGzipBytes: nonReactGzip,
+      totalRawBytes: totalColdEnRaw,
+      totalGzipBytes: totalColdEnGzip,
+      reactRuntimeBaselineRawBytes: reactFloor.rawBytes,
+      reactRuntimeBaselineGzipBytes: reactFloor.gzipBytes,
+      non_react_js_estimate: {
+        rawBytes: nonReactEstimateRaw,
+        gzipBytes: nonReactEstimateGzip,
+        note: "Estimated by subtracting standalone Bun-bundled React+ReactDOM production size from cold_start_en_js total.",
+      },
       chunks: coldStartChunks.map((c) => ({
         file: c.file,
         rawBytes: c.rawBytes,
         gzipBytes: c.gzipBytes,
       })),
     },
+    cold_start_by_locale_js: localeTotals,
+    first_run_suggestion_chunk: suggestionsInfo
+      ? {
+          file: suggestionsInfo.file,
+          rawBytes: suggestionsInfo.rawBytes,
+          gzipBytes: suggestionsInfo.gzipBytes,
+        }
+      : null,
     secondaryWindows: {
       settingsRawBytes: settingsGraph.reduce((s, c) => s + c.rawBytes, 0),
       settingsGzipBytes: settingsGraph.reduce((s, c) => s + c.gzipBytes, 0),
@@ -204,29 +255,49 @@ async function main() {
 
   console.log("=== Startup Bundle Benchmark ===");
   if (!skipBuild) {
-    console.log(`Build time:          ${(buildMs / 1000).toFixed(2)}s`);
-    console.log(`Transformed modules: ${transformedModules ?? "unknown"}`);
+    console.log(`Build time:                  ${(buildMs / 1000).toFixed(2)}s`);
+    console.log(`Transformed modules:         ${transformedModules ?? "unknown"}`);
   }
   console.log(
-    `Cold-start JS total: ${formatKB(totalColdRaw)} raw | ${formatKB(totalColdGzip)} gzip (${coldStartChunks.length} chunks)`,
+    `cold_start_en_js total:      ${formatKB(totalColdEnRaw)} raw | ${formatKB(totalColdEnGzip)} gzip (${coldStartChunks.length} chunks)`,
   );
   console.log(
-    `React runtime floor: ${formatKB(reactFloor.rawBytes)} raw | ${formatKB(reactFloor.gzipBytes)} gzip`,
+    `React runtime baseline (Bun): ${formatKB(reactFloor.rawBytes)} raw | ${formatKB(reactFloor.gzipBytes)} gzip`,
   );
-  console.log(`Non-React cold JS:   ${formatKB(nonReactRaw)} raw | ${formatKB(nonReactGzip)} gzip`);
+  console.log(
+    `non_react_js_estimate (en):  ${formatKB(nonReactEstimateRaw)} raw | ${formatKB(nonReactEstimateGzip)} gzip`,
+  );
+  if (suggestionsInfo) {
+    console.log(
+      `First-run suggestion chunk:  ${formatKB(suggestionsInfo.rawBytes)} raw | ${formatKB(suggestionsInfo.gzipBytes)} gzip (${suggestionsInfo.file})`,
+    );
+  }
   if (summary.css) {
     console.log(
-      `Initial CSS:         ${formatKB(summary.css.rawBytes)} raw | ${formatKB(summary.css.gzipBytes)} gzip (${summary.css.file})`,
+      `Initial CSS:                 ${formatKB(summary.css.rawBytes)} raw | ${formatKB(summary.css.gzipBytes)} gzip (${summary.css.file})`,
     );
   }
   console.log(
-    `SettingsWindow JS:   ${formatKB(summary.secondaryWindows.settingsRawBytes)} raw | ${formatKB(summary.secondaryWindows.settingsGzipBytes)} gzip`,
+    `SettingsWindow JS (en):      ${formatKB(summary.secondaryWindows.settingsRawBytes)} raw | ${formatKB(summary.secondaryWindows.settingsGzipBytes)} gzip`,
   );
   console.log(
-    `LogWindow JS:        ${formatKB(summary.secondaryWindows.logRawBytes)} raw | ${formatKB(summary.secondaryWindows.logGzipBytes)} gzip`,
+    `LogWindow JS (en):           ${formatKB(summary.secondaryWindows.logRawBytes)} raw | ${formatKB(summary.secondaryWindows.logGzipBytes)} gzip`,
   );
 
-  console.log("\nCold-start chunks (main window):");
+  console.log("\nCold-start blocking JS by launch locale (from Vite output):");
+  for (const code of ["en", "zh-CN", "de", "es", "fr", "ar", "ru"]) {
+    const entry = localeTotals[code];
+    if (!entry) continue;
+    const extra =
+      entry.localeChunkRawBytes > 0
+        ? ` (+${formatKB(entry.localeChunkRawBytes)} / +${formatKB(entry.localeChunkGzipBytes)} locale)`
+        : " (English baseline)";
+    console.log(
+      `  ${code.padEnd(7)} ${formatKB(entry.rawBytes).padStart(10)} raw | ${formatKB(entry.gzipBytes).padStart(10)} gzip${extra}`,
+    );
+  }
+
+  console.log("\nCold-start chunks (main window, en):");
   for (const chunk of coldStartChunks) {
     console.log(
       `  ${chunk.file.padEnd(42)} ${formatKB(chunk.rawBytes).padStart(10)} raw | ${formatKB(chunk.gzipBytes).padStart(10)} gzip`,

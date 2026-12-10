@@ -1,10 +1,11 @@
 import { CircleAlert, Download, ExternalLink, Info, X } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { dismissUpdateNotice } from "../hooks/useUpdateCheck";
 import { formatCount, t } from "../i18n";
 import type { ArchiveDownload } from "../lib/archiveDownload";
 import { dispatcharrServerOfProxyPlaylist, hasDispatcharrSource } from "../lib/dispatcharrMeta";
 import { formatBytes, formatNumber } from "../lib/format";
+import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { isScanActive } from "../lib/scanState";
 import { validateSourceFilterPattern } from "../lib/sourceFilter";
 import type { XtreamAccountInfo } from "../lib/types";
@@ -16,11 +17,14 @@ import {
 } from "../lib/updateState";
 import { countRefusedChannels, formatAccountDate, isUnusableAccount } from "../lib/xtreamAccount";
 import { useAppStore } from "../store";
+import { LazyFeature } from "./FeatureErrorBoundary";
 
 // Non-reactive store access for writes inside callbacks/effects.
 const getStore = () => useAppStore.getState();
 
-const DispatcharrProviderDownBanners = lazy(() => import("./DispatcharrProviderDownBanners"));
+const dispatcharrProviderDownBannersLazy = createRetryableLazy(
+  () => import("./DispatcharrProviderDownBanners"),
+);
 
 async function requestCancelArchiveDownload(id: string): Promise<void> {
   const { cancelArchiveDownload } = await import("../lib/archiveDownload");
@@ -364,9 +368,12 @@ export function AppBanners({ onInstallUpdate, onScanRows, onReloadSource }: AppB
       <XtreamAccountBanner />
       <DispatcharrConvertBanner />
       {hasDispatcharr && (
-        <Suspense fallback={null}>
-          <DispatcharrProviderDownBanners onRescan={onScanRows} onReload={onReloadSource} />
-        </Suspense>
+        <LazyFeature
+          loader={dispatcharrProviderDownBannersLazy}
+          featureName="DispatcharrProviderDownBanners"
+          silent
+          componentProps={{ onRescan: onScanRows, onReload: onReloadSource }}
+        />
       )}
 
       {menuInfo && (
