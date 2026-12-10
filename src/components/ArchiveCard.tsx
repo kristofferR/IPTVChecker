@@ -50,6 +50,7 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
   const playIntentActive = useAppStore((state) => state.playIntentActive);
   const castActive = useAppStore((state) => state.castActive);
   const externalPlaybackActive = useAppStore((state) => state.externalPlaybackActive);
+  const externalLaunchPending = useAppStore((state) => state.externalLaunchPendingCount > 0);
   const captureHoldsConnection = useAppStore(
     (state) => state.sampleCaptureActive && isSingleConnectionPlaylist(state.playlist),
   );
@@ -59,7 +60,12 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
     isArchiveProbesSuspended,
   );
   const running = entry?.running ?? false;
-  const playbackBlocksProbe = playIntentActive || castActive || isCasting || captureHoldsConnection;
+  const playbackBlocksProbe =
+    playIntentActive ||
+    castActive ||
+    isCasting ||
+    captureHoldsConnection ||
+    (externalLaunchPending && isSingleConnectionPlaylist(playlist));
   const disabled =
     probesSuspended ||
     archiveGuideTestRunning ||
@@ -79,7 +85,8 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
       state.playIntentActive ||
       state.castActive ||
       isCasting ||
-      (state.sampleCaptureActive && isSingleConnectionPlaylist(state.playlist))
+      ((state.sampleCaptureActive || state.externalLaunchPendingCount > 0) &&
+        isSingleConnectionPlaylist(state.playlist))
     ) {
       return;
     }
@@ -109,7 +116,8 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
           !latest.archiveGuideTestRunning &&
           !latest.playIntentActive &&
           !latest.castActive &&
-          !latest.externalPlaybackActive
+          !latest.externalPlaybackActive &&
+          latest.externalLaunchPendingCount === 0
         );
       },
     );

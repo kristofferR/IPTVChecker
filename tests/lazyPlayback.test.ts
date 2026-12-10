@@ -1482,6 +1482,55 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
     });
   });
 
+  test("S14: useChromecast registers cast://status listener before initial getCastStatus() so mid-probe events are kept", async () => {
+    await withMinimalDom(async (container) => {
+      const initialProbe = makeDeferred<CastSession | null>();
+      let emitStatus: ((event: { payload: CastSession }) => void) | null = null;
+      let observed!: UseChromecastResult;
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(ChromecastProbe, {
+            deps: {
+              getCastStatus: () => initialProbe.promise,
+              listen: (async (
+                _eventName: string,
+                cb: (event: { payload: CastSession }) => void,
+              ) => {
+                emitStatus = cb;
+                return () => {};
+              }) as unknown as UseChromecastDeps["listen"],
+            },
+            onResult: (r) => {
+              observed = r;
+            },
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // Listener must already be registered while getCastStatus() is still pending.
+      expect(emitStatus).not.toBeNull();
+      await act(async () => {
+        emitStatus!({ payload: activeCast });
+      });
+      expect(observed.session).toEqual(activeCast);
+      expect(observed.statusSynced).toBe(true);
+
+      // Delayed initial null resolves afterwards and must NOT overwrite the live event.
+      await act(async () => {
+        initialProbe.resolve(null);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(observed.session).toEqual(activeCast);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
   test("(f) active cast where stopCast rejects aborts playback, keeps readiness active, and reports error", async () => {
     await withMinimalDom(async (container) => {
       const getCastStatus = mock(async () => activeCast);

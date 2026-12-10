@@ -1421,7 +1421,10 @@ export const ChannelTable = memo(function ChannelTable({
       initialState.archiveGuideTestRunning ||
       initialState.runningArchiveProbeCount > 0 ||
       (isSingleConnectionPlaylist(initialState.playlist) &&
-        (initialState.playIntentActive || isCastingRef.current || initialState.sampleCaptureActive))
+        (initialState.playIntentActive ||
+          isCastingRef.current ||
+          initialState.sampleCaptureActive ||
+          initialState.externalLaunchPendingCount > 0))
     ) {
       setContextMenuState(null);
       return;
@@ -1451,7 +1454,7 @@ export const ChannelTable = memo(function ChannelTable({
         !state.archiveGuideTestRunning &&
         !(
           isSingleConnectionPlaylist(state.playlist) &&
-          (state.playIntentActive || isCastingRef.current)
+          (state.playIntentActive || isCastingRef.current || state.externalLaunchPendingCount > 0)
         ) &&
         !state.externalPlaybackActive
       );
