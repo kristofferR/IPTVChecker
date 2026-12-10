@@ -1012,17 +1012,17 @@ export default function App() {
     return () => window.removeEventListener("contextmenu", handler);
   }, []);
 
-  /** Playback holds a connection a limited Dispatcharr account allows; a
-   *  scan would take another. Says so and returns true in that case. */
+  /** Playback holds a connection a single-connection or limited Dispatcharr
+   *  account allows; a scan would take another. Says so and returns true. */
   const playbackHoldsProvider = useCallback(() => {
     const state = getStore();
-    if (!state.playlist?.dispatcharr_limited_accounts) return false;
-    // Never offer "confirm closed" while an external player launch IPC is still
-    // in flight; block immediately until the launch settles.
-    if (hasPendingExternalLaunch()) {
+    // Never allow a scan (or offer "confirm closed") while an external player
+    // launch IPC is still in flight on any single-connection playlist.
+    if (hasPendingExternalLaunch() && isSingleConnectionPlaylist(state.playlist)) {
       state.setScanInputError(t("app.scan.stopPlaybackFirst"));
       return true;
     }
+    if (!state.playlist?.dispatcharr_limited_accounts) return false;
     // The app cannot see an external player close; ask, as catch-up does.
     if (
       state.externalPlaybackActive &&
