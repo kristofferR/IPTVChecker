@@ -394,7 +394,10 @@ fn write_run_file(
     // Borrow unmodified results directly and only clone/sanitize rows that
     // actually carry a catchup-source credential template.
     let persisted = results.iter().map(|result| {
-        let needs_extinf = contains_catchup_source_ci(&result.extinf_line);
+        // Non-ASCII lines may contain Unicode case-folding equivalents such as
+        // `catchup-ſource` (`\u{017f}`), which the regex matches case-insensitively.
+        let needs_extinf =
+            !result.extinf_line.is_ascii() || contains_catchup_source_ci(&result.extinf_line);
         if result.catchup_source.is_none() && !needs_extinf {
             return MaybeSanitized::Borrowed(result);
         }
@@ -1565,11 +1568,15 @@ http://streams.example.com/c.m3u8
 
         let prev_lost = sample_result("http://example.com/live/3.ts", ChannelStatus::Alive);
 
-        let prev_results = vec![prev_clean, prev_catchup, prev_lost];
+        let mut prev_unicode_catchup =
+            sample_result("http://example.com/live/4.ts", ChannelStatus::Alive);
+        prev_unicode_catchup.extinf_line = "#EXTINF:-1 catchup-\u{017f}ource=\"https://archive:unicode-secret@example.com/timeshift?token=uni\",UnicodeArchive".to_string();
+
+        let prev_results = vec![prev_clean, prev_catchup, prev_lost, prev_unicode_catchup];
         write_run_file(&root, "run-prev", &prev_results).expect("write_run_file should succeed");
 
         let loaded = load_run_file(&root, "run-prev").expect("load_run_file should succeed");
-        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.len(), 4);
         assert_eq!(
             loaded[0].extinf_line,
             "#EXTINF:-1 group-title=\"News\",Clean"
@@ -1582,12 +1589,15 @@ http://streams.example.com/c.m3u8
                 .contains("secret")
         );
         assert!(!loaded[1].extinf_line.contains("secret"));
+        assert!(!loaded[3].extinf_line.contains("unicode-secret"));
+        assert!(!loaded[3].extinf_line.contains("token=uni"));
         assert!(!v2_runs_dir(&root).join("run-prev.json.tmp").exists());
 
         let newer_results = vec![
             sample_result("http://example.com/live/1.ts", ChannelStatus::Alive),
             sample_result("http://example.com/live/2.ts", ChannelStatus::Dead),
             sample_result("http://example.com/live/4.ts", ChannelStatus::Alive),
+            sample_result("http://example.com/live/5.ts", ChannelStatus::Alive),
         ];
 
         let projected =

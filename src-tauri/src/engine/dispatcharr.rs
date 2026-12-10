@@ -18,7 +18,7 @@ use crate::engine::remote_cache::{
 use crate::engine::xtream::normalize_xtream_server;
 use crate::error::AppError;
 use crate::models::channel::ChannelResult;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -352,18 +352,22 @@ impl DispatcharrM3uAccount {
     /// reports no active profiles.
     pub(crate) fn connection_limit(&self) -> u32 {
         let mut has_active = false;
-        let mut total = 0u32;
         for profile in &self.profiles {
-            if !profile.is_active {
-                continue;
+            if profile.is_active {
+                has_active = true;
+                if profile.max_streams == 0 {
+                    return 0;
+                }
             }
-            has_active = true;
-            if profile.max_streams == 0 {
-                return 0;
-            }
-            total += profile.max_streams;
         }
-        if has_active { total } else { self.max_streams }
+        if !has_active {
+            return self.max_streams;
+        }
+        self.profiles
+            .iter()
+            .filter(|profile| profile.is_active)
+            .map(|profile| profile.max_streams)
+            .sum()
     }
 
     /// The panel's timezone from the default profile's Xtream login, as
@@ -948,13 +952,12 @@ impl DispatcharrClient {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let chunk_requests: Vec<(usize, usize, Value)> = ids
+        let chunk_requests: Vec<(usize, Value)> = ids
             .chunks(STREAMS_BY_IDS_CHUNK)
-            .enumerate()
-            .map(|(chunk_idx, chunk)| (chunk_idx, chunk.len(), json!({ "ids": chunk })))
+            .map(|chunk| (chunk.len(), json!({ "ids": chunk })))
             .collect();
-        let chunk_results = stream::iter(chunk_requests)
-            .map(|(chunk_idx, chunk_len, body)| async move {
+        let chunk_results: Vec<Vec<DispatcharrStream>> = stream::iter(chunk_requests)
+            .map(|(chunk_len, body)| async move {
                 let mut chunk_streams = Vec::with_capacity(chunk_len);
                 // Current servers answer with a bare list; follow pages in case
                 // a server paginates, repeating the request body for each page.
@@ -988,20 +991,14 @@ impl DispatcharrClient {
                         }
                     }
                 }
-                Ok::<(usize, Vec<DispatcharrStream>), AppError>((chunk_idx, chunk_streams))
+                Ok::<Vec<DispatcharrStream>, AppError>(chunk_streams)
             })
-            .buffer_unordered(CHANNEL_STREAMS_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-
-        let mut ordered = Vec::with_capacity(chunk_results.len());
-        for result in chunk_results {
-            ordered.push(result?);
-        }
-        ordered.sort_unstable_by_key(|(idx, _)| *idx);
+            .buffered(CHANNEL_STREAMS_CONCURRENCY)
+            .try_collect()
+            .await?;
 
         let mut streams = Vec::with_capacity(ids.len());
-        for (_, chunk_streams) in ordered {
+        for chunk_streams in chunk_results {
             streams.extend(chunk_streams);
         }
         Ok(streams)
@@ -1438,9 +1435,33 @@ pub(crate) fn dispatcharr_ids_from_extinf(extinf_line: &str) -> Option<Dispatcha
     })
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let end = haystack.len() - nlen + 1;
+    let mut i = 0;
+    while i < end {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The Dispatcharr server a row came from (empty when it carries none).
 pub(crate) fn dispatcharr_server(extinf_line: &str) -> String {
-    if !extinf_line.contains(ATTR_SERVER) {
+    if !contains_ascii_ci(extinf_line.as_bytes(), ATTR_SERVER.as_bytes()) {
         return String::new();
     }
     parse_extinf_attributes(extinf_line)
@@ -1453,7 +1474,7 @@ pub(crate) fn dispatcharr_server(extinf_line: &str) -> String {
 pub fn account_label(extinf_line: &str) -> String {
     // Fast-reject non-Dispatcharr rows without parsing EXTINF attributes.
     // `ATTR_ACCOUNT` (`x-dispatcharr-account`) is also a prefix of `ATTR_ACCOUNT_ID`.
-    if !extinf_line.contains(ATTR_ACCOUNT) {
+    if !contains_ascii_ci(extinf_line.as_bytes(), ATTR_ACCOUNT.as_bytes()) {
         return "Provider".to_string();
     }
     let mut account = None;
@@ -2779,6 +2800,41 @@ mod tests {
             account_label("#EXTINF:-1 x-dispatcharr-account-id=\"7\",Ch"),
             "Account 7"
         );
+        assert_eq!(
+            account_label("#EXTINF:-1 X-DISPATCHARR-ACCOUNT=\"Upper TV\",Ch"),
+            "Upper TV"
+        );
+        assert_eq!(
+            dispatcharr_server("#EXTINF:-1 X-DISPATCHARR-SERVER=\"srv.example\",Ch"),
+            "srv.example"
+        );
+
+        let unlimited_after_large = DispatcharrM3uAccount {
+            id: 1,
+            name: "Acc".into(),
+            max_streams: 5,
+            profiles: vec![
+                DispatcharrM3uProfile {
+                    id: 1,
+                    max_streams: u32::MAX,
+                    is_active: true,
+                    ..Default::default()
+                },
+                DispatcharrM3uProfile {
+                    id: 2,
+                    max_streams: 1,
+                    is_active: true,
+                    ..Default::default()
+                },
+                DispatcharrM3uProfile {
+                    id: 3,
+                    max_streams: 0,
+                    is_active: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(unlimited_after_large.connection_limit(), 0);
     }
 
     #[tokio::test]

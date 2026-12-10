@@ -761,7 +761,6 @@ struct ExtinfFields<'a> {
     tvg_rec: Option<Option<u32>>,
     timeshift: Option<Option<u32>>,
     catchup_source: Option<Cow<'a, str>>,
-    saw_dispatcharr_stream_id: bool,
     saw_dispatcharr_max_streams: bool,
 }
 
@@ -824,11 +823,6 @@ fn record_extinf_attr<'a>(fields: &mut ExtinfFields<'a>, key: &'a str, value: Co
         14 => {
             if fields.catchup_source.is_none() && key.eq_ignore_ascii_case("catchup-source") {
                 fields.catchup_source = Some(value);
-            }
-        }
-        23 => {
-            if key == crate::engine::dispatcharr::ATTR_STREAM_ID {
-                fields.saw_dispatcharr_stream_id = true;
             }
         }
         25 if key == crate::engine::dispatcharr::ATTR_MAX_STREAMS => {
@@ -1163,9 +1157,7 @@ fn parse_playlist_reader<R: BufRead>(
             let tvg_name = fields.tvg_name.take().map(Cow::into_owned);
             let tvg_logo = fields.tvg_logo.take().map(Cow::into_owned);
             let tvg_chno = fields.tvg_chno.take().map(Cow::into_owned);
-            let is_dispatcharr_row = fields.saw_dispatcharr_stream_id
-                || (name_str.len() >= crate::engine::dispatcharr::ATTR_STREAM_ID.len()
-                    && name_str.contains(crate::engine::dispatcharr::ATTR_STREAM_ID));
+            let is_dispatcharr_row = crate::engine::dispatcharr::is_dispatcharr_row(line);
             let saw_dispatcharr_max_streams = fields.saw_dispatcharr_max_streams;
             let (catchup, catchup_days, catchup_source) = fields.catchup_metadata();
 
@@ -2281,5 +2273,18 @@ http://example.com/series/one.mkv
         let disabled = parse_m3u(inputs[6], "disabled.m3u8", &None, &None).expect("disabled parse");
         assert_eq!(disabled.channels[0].catchup, None);
         assert_eq!(disabled.channels[0].catchup_days, None);
+
+        // Empty Dispatcharr stream-ID marker still agrees with `is_dispatcharr_row` (Live).
+        let empty_dispatcharr = parse_m3u(
+            b"#EXTINF:-1 x-dispatcharr-stream-id=\"\",VOD Looking\nhttp://example.com/movie/1.mp4\n",
+            "disp.m3u8",
+            &None,
+            &None,
+        )
+        .expect("dispatcharr marker parse");
+        assert_eq!(
+            empty_dispatcharr.channels[0].content_type,
+            ContentType::Live
+        );
     }
 }

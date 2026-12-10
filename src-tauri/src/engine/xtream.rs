@@ -483,7 +483,7 @@ where
         }
 
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-            Ok(Some(XtreamId::Str(v.to_string())))
+            Ok(serde_json::Number::from_f64(v).map(|n| XtreamId::Str(n.to_string())))
         }
 
         fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -575,37 +575,123 @@ where
     deserializer.deserialize_any(OptI64Visitor)
 }
 
+struct LossyOptStr(Option<String>);
+
+impl<'de> Deserialize<'de> for LossyOptStr {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        de_opt_str_lossy(deserializer).map(Self)
+    }
+}
+
+struct LossyOptId(Option<XtreamId>);
+
+impl<'de> Deserialize<'de> for LossyOptId {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        de_opt_id(deserializer).map(Self)
+    }
+}
+
+struct LossyOptI64(Option<i64>);
+
+impl<'de> Deserialize<'de> for LossyOptI64 {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        de_opt_i64(deserializer).map(Self)
+    }
+}
+
 /// Typed Xtream stream catalog entry (`get_live_streams` / `get_vod_streams`).
 /// Skips unused fields during deserialization instead of building untyped JSON
-/// maps for every stream.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+/// maps for every stream, and preserves last-value-wins on duplicate keys.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct XtreamStreamEntry {
-    #[serde(deserialize_with = "de_opt_str_lossy")]
     pub name: Option<String>,
-    #[serde(deserialize_with = "de_opt_id")]
     pub stream_id: Option<XtreamId>,
-    #[serde(deserialize_with = "de_opt_str_lossy")]
     pub epg_channel_id: Option<String>,
-    #[serde(deserialize_with = "de_opt_str_lossy")]
     pub stream_icon: Option<String>,
-    #[serde(deserialize_with = "de_opt_id")]
     pub category_id: Option<XtreamId>,
-    #[serde(deserialize_with = "de_opt_str_lossy")]
     pub container_extension: Option<String>,
-    #[serde(deserialize_with = "de_opt_i64")]
     pub tv_archive: Option<i64>,
-    #[serde(deserialize_with = "de_opt_i64")]
     pub tv_archive_duration: Option<i64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+impl<'de> Deserialize<'de> for XtreamStreamEntry {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = XtreamStreamEntry;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an Xtream stream JSON object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entry = XtreamStreamEntry::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "name" => entry.name = map.next_value::<LossyOptStr>()?.0,
+                        "stream_id" => entry.stream_id = map.next_value::<LossyOptId>()?.0,
+                        "epg_channel_id" => {
+                            entry.epg_channel_id = map.next_value::<LossyOptStr>()?.0;
+                        }
+                        "stream_icon" => entry.stream_icon = map.next_value::<LossyOptStr>()?.0,
+                        "category_id" => entry.category_id = map.next_value::<LossyOptId>()?.0,
+                        "container_extension" => {
+                            entry.container_extension = map.next_value::<LossyOptStr>()?.0;
+                        }
+                        "tv_archive" => entry.tv_archive = map.next_value::<LossyOptI64>()?.0,
+                        "tv_archive_duration" => {
+                            entry.tv_archive_duration = map.next_value::<LossyOptI64>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(entry)
+            }
+        }
+
+        deserializer.deserialize_map(EntryVisitor)
+    }
+}
+
+#[derive(Debug, Default)]
 struct XtreamCategoryEntry {
-    #[serde(deserialize_with = "de_opt_str_lossy")]
     category_id: Option<String>,
-    #[serde(deserialize_with = "de_opt_str_lossy")]
     category_name: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for XtreamCategoryEntry {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CategoryVisitor;
+
+        impl<'de> Visitor<'de> for CategoryVisitor {
+            type Value = XtreamCategoryEntry;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an Xtream category JSON object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entry = XtreamCategoryEntry::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "category_id" => entry.category_id = map.next_value::<LossyOptStr>()?.0,
+                        "category_name" => {
+                            entry.category_name = map.next_value::<LossyOptStr>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(entry)
+            }
+        }
+
+        deserializer.deserialize_map(CategoryVisitor)
+    }
 }
 
 /// Deserializes a JSON array of object entries while silently skipping any
@@ -1030,7 +1116,8 @@ fn append_xtream_archive_attrs(
     };
 
     if catchup_days.is_some()
-        && contains_ascii_ci(&extinf_line.as_bytes()[..comma], b"catchup-days")
+        && (!extinf_line[..comma].is_ascii()
+            || contains_ascii_ci(&extinf_line.as_bytes()[..comma], b"catchup-days"))
     {
         static CATCHUP_DAYS_ATTR: OnceLock<Regex> = OnceLock::new();
         let pattern = CATCHUP_DAYS_ATTR.get_or_init(|| {
@@ -1872,14 +1959,27 @@ mod tests {
             [1, 2, 3],
             {"stream_id": " 202 ", "name": 999, "tv_archive": "1", "tv_archive_duration": "3", "category_id": null},
             {"stream_id": true, "name": null, "tv_archive": false, "tv_archive_duration": []},
-            {"stream_id": "303", "tv_archive": 1, "tv_archive_duration": 0}
+            {"stream_id": "303", "tv_archive": 1, "tv_archive_duration": 0},
+            {"stream_id": 123.0, "tv_archive": 1, "tv_archive_duration": 5},
+            {"stream_id": 404, "stream_id": 405, "tv_archive": 0, "tv_archive": 1, "tv_archive_duration": 2, "tv_archive_duration": 9}
         ]"#;
         let flags = super::parse_xtream_archive_flags_json(payload)
             .expect("tolerant typed deserialization should succeed");
-        assert_eq!(flags.len(), 3);
+        assert_eq!(flags.len(), 5);
         assert_eq!(flags.get("101"), Some(&Some(7)));
         assert_eq!(flags.get("202"), Some(&Some(3)));
         assert_eq!(flags.get("303"), Some(&None));
+        assert_eq!(flags.get("123.0"), Some(&Some(5)));
+        assert_eq!(flags.get("404"), None);
+        assert_eq!(flags.get("405"), Some(&Some(9)));
+
+        // Non-ASCII Unicode case-folding attribute `catchup-dayſ` is still stripped by the regex.
+        let mut extinf = "#EXTINF:-1 catchup-day\u{017f}=\"3\",Unicode Days".to_string();
+        super::append_xtream_archive_attrs(&mut extinf, true, Some(7));
+        assert_eq!(
+            extinf,
+            "#EXTINF:-1 catchup=\"xc\" catchup-days=\"7\",Unicode Days"
+        );
     }
 
     #[test]

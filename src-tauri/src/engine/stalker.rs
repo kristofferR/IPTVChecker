@@ -639,11 +639,7 @@ pub(crate) fn build_stalker_preview(
     channel_search: &Option<String>,
 ) -> Result<PlaylistPreview, AppError> {
     let pattern = ChannelSearchPattern::compile(channel_search)?;
-    let selected_group = group_filter
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_lowercase);
-    let selected_is_ascii = selected_group.as_deref().is_some_and(str::is_ascii);
+    let selected_group = group_filter.as_deref().map(str::trim);
     let playlist_name = portal
         .host_str()
         .map(|host| format!("Stalker {}", host))
@@ -690,18 +686,8 @@ pub(crate) fn build_stalker_preview(
             groups.insert(group.clone());
         }
 
-        let include_group = selected_group.as_deref().is_none_or(|selected| {
-            let trimmed = group.trim();
-            if selected_is_ascii {
-                if trimmed.eq_ignore_ascii_case(selected) {
-                    return true;
-                }
-                if trimmed.is_ascii() {
-                    return false;
-                }
-            }
-            trimmed.to_lowercase() == selected
-        });
+        let include_group =
+            selected_group.is_none_or(|selected| group.trim().eq_ignore_ascii_case(selected));
         let include_search = if include_group {
             if let Some(ref regex) = pattern {
                 regex.is_match(&raw_name)?
