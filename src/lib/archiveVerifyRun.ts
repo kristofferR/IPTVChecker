@@ -213,7 +213,10 @@ export async function verifyArchives(
       bulkCancelRequested ||
       state.archiveProbeGeneration !== generation ||
       isScanActive(state.scanState) ||
-      ((state.playIntentActive || state.castActive || state.externalPlaybackActive) &&
+      ((state.playIntentActive ||
+        state.castActive ||
+        state.externalPlaybackActive ||
+        state.externalLaunchPendingCount > 0) &&
         singleConnection)
     );
   };

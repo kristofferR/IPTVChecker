@@ -302,6 +302,8 @@ export interface PlayerSlice {
   playIntentActive: boolean;
   castActive: boolean;
   externalPlaybackActive: boolean;
+  /** Number of `openChannelInPlayer` IPC launches currently in flight. */
+  externalLaunchPendingCount: number;
   pendingPlaybackChannel: ChannelResult | null;
   /** A manual sample capture holds an upstream connection. */
   sampleCaptureActive: boolean;
@@ -309,6 +311,8 @@ export interface PlayerSlice {
   setPlayIntentActive: (active: boolean) => void;
   setCastActive: (active: boolean) => void;
   setExternalPlaybackActive: (active: boolean) => void;
+  beginExternalLaunch: () => void;
+  endExternalLaunch: () => void;
   setPendingPlaybackChannel: (channel: ChannelResult | null) => void;
   setSampleCaptureActive: (active: boolean) => void;
 }

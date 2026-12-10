@@ -647,6 +647,7 @@ export function GuideView({
         (state.playIntentActive ||
           state.castActive ||
           state.externalPlaybackActive ||
+          state.externalLaunchPendingCount > 0 ||
           state.sampleCaptureActive ||
           isArchiveDownloadRunning(state.archiveDownloads)))
     );
@@ -680,6 +681,9 @@ export function GuideView({
   const runTest = async (target: GuideSelection | null = selection) => {
     if (!target) return;
     const state = useAppStore.getState();
+    if (state.externalLaunchPendingCount > 0 && isSingleConnectionPlaylist(state.playlist)) {
+      return;
+    }
     if (
       state.externalPlaybackActive &&
       isSingleConnectionPlaylist(state.playlist) &&

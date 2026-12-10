@@ -124,7 +124,10 @@ export function DispatcharrFindPanel() {
   const playing = useAppStore(
     (s) =>
       isSingleConnectionPlaylist(s.playlist) &&
-      (s.playIntentActive || s.castActive || s.externalPlaybackActive),
+      (s.playIntentActive ||
+        s.castActive ||
+        s.externalPlaybackActive ||
+        s.externalLaunchPendingCount > 0),
   );
   const view = useMemo(() => getDispatcharrView(resultChunks, orders), [resultChunks, orders]);
   const channel = find ? view?.byChannelId.get(find.channelId) : undefined;

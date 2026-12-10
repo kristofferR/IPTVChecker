@@ -1677,6 +1677,7 @@ export default function App() {
         playIntentActive,
         castActive,
         externalPlaybackActive,
+        externalLaunchPendingCount,
         sampleCaptureActive,
       } = getStore();
       // One capture at a time: the shared flag gates scans and playback.
@@ -1688,6 +1689,9 @@ export default function App() {
       if (isSingleConnectionPlaylist(playlistAtStart)) {
         if (castActive) {
           throw new Error(t("app.sample.stopCasting"));
+        }
+        if (externalLaunchPendingCount > 0) {
+          throw new Error(t("app.scan.stopPlaybackFirst"));
         }
         // The app cannot see an external player exit, so ask instead of
         // refusing forever, matching the catch-up flows.

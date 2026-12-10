@@ -10,16 +10,17 @@ import { isScanActive } from "./scanState";
 import { openChannelInPlayer } from "./tauri";
 import type { ChannelResult } from "./types";
 
-let pendingExternalLaunchCount = 0;
-
 /**
  * True while one or more `openChannelInPlayer` IPC calls are currently in
- * flight. Kept separate from confirmed `externalPlaybackActive` so a scan's
- * "confirm closed" prompt cannot clear a pending reservation and overlapping
- * failed launches never leave `externalPlaybackActive` stuck `true`.
+ * flight. Kept separate from confirmed `externalPlaybackActive` in the store
+ * so every single-connection guard blocks immediately without showing a
+ * "confirm closed" prompt and overlapping failed launches never leave
+ * `externalPlaybackActive` stuck `true`.
  */
-export function hasPendingExternalLaunch(): boolean {
-  return pendingExternalLaunchCount > 0;
+export function hasPendingExternalLaunch(
+  readStore: () => AppStore = () => useAppStore.getState(),
+): boolean {
+  return readStore().externalLaunchPendingCount > 0;
 }
 
 function sourceIdentityOf(
@@ -130,10 +131,10 @@ export async function openExternalWithGuards(options: {
     }
   }
 
-  // Reserve a pending external launch synchronously BEFORE IPC so a
-  // connection-limited scan or archive verify cannot bypass or clear it via a
+  // Reserve a pending external launch synchronously BEFORE IPC so no
+  // connection-limited scan, probe, or capture can bypass or clear it via a
   // "confirm closed" prompt while `openChannelInPlayer` is still in flight.
-  pendingExternalLaunchCount += 1;
+  freshState.beginExternalLaunch();
 
   try {
     await launchExternal({
@@ -151,6 +152,6 @@ export async function openExternalWithGuards(options: {
     readStore().setPlaybackError(errorToString(err));
     return false;
   } finally {
-    pendingExternalLaunchCount = Math.max(0, pendingExternalLaunchCount - 1);
+    readStore().endExternalLaunch();
   }
 }

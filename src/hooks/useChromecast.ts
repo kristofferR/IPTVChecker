@@ -107,20 +107,11 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
     cancelledRef.current = false;
     let unlisten: UnlistenFn | null = null;
     let mounted = true;
-    const initialVersion = statusVersionRef.current;
 
     (async () => {
-      try {
-        const initial = await getCastStatusFn();
-        if (mounted && !cancelledRef.current && statusVersionRef.current === initialVersion) {
-          statusVersionRef.current += 1;
-          setSession(initial);
-          setStatusSynced(true);
-        }
-      } catch {
-        // Keep statusSynced false when the initial probe rejects so callers
-        // fail closed and retry instead of assuming no native cast is active.
-      }
+      // Register the live event listener BEFORE querying initial status so a
+      // cast event arriving while `getCastStatus()` is in flight is never
+      // missed and advances `statusVersionRef` to suppress any stale `null`.
       try {
         const off = await listenFn<CastSession>("cast://status", (event) => {
           if (!mounted || cancelledRef.current) return;
@@ -151,6 +142,19 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
         unlisten = off;
       } catch (err) {
         if (mounted && !cancelledRef.current) setError(String(err));
+      }
+      if (!mounted || cancelledRef.current) return;
+      const probeVersion = statusVersionRef.current;
+      try {
+        const initial = await getCastStatusFn();
+        if (mounted && !cancelledRef.current && statusVersionRef.current === probeVersion) {
+          statusVersionRef.current += 1;
+          setSession(initial);
+          setStatusSynced(true);
+        }
+      } catch {
+        // Keep statusSynced false when the initial probe rejects so callers
+        // fail closed and retry instead of assuming no native cast is active.
       }
     })();
 
