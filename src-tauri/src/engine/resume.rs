@@ -144,7 +144,7 @@ fn redact_provider_path_credentials(path: &str) -> Option<String> {
 }
 
 pub(crate) fn sanitize_extinf_for_persistence(extinf_line: &str) -> String {
-    if !contains_ascii_ignore_case(extinf_line, "catchup-source") {
+    if extinf_line.is_ascii() && !contains_ascii_ignore_case(extinf_line, "catchup-source") {
         return extinf_line.to_string();
     }
     CATCHUP_SOURCE_RE
@@ -173,7 +173,7 @@ pub(crate) fn sanitize_extinf_for_persistence(extinf_line: &str) -> String {
 }
 
 fn sanitize_extinf_in_place(extinf_line: &mut String) {
-    if contains_ascii_ignore_case(extinf_line, "catchup-source") {
+    if !extinf_line.is_ascii() || contains_ascii_ignore_case(extinf_line, "catchup-source") {
         *extinf_line = sanitize_extinf_for_persistence(extinf_line);
     }
 }

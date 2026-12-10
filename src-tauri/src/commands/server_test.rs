@@ -56,6 +56,9 @@ fn build_shared_server_test_client(
 ) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(
+            crate::engine::stream_proxy::PublicOnlyDnsResolver,
+        ))
         .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
         .danger_accept_invalid_certs(accept_invalid_certs)
         .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT)
@@ -99,7 +102,7 @@ where
         }
 
         fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-            Ok(Some(v.to_string()))
+            Ok(serde_json::Number::from_f64(v).map(|n| n.to_string()))
         }
 
         fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
@@ -212,16 +215,120 @@ where
     deserializer.deserialize_any(HasIconVisitor)
 }
 
-#[derive(serde::Deserialize)]
+struct StreamIdField(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for StreamIdField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_stream_id(deserializer).map(Self)
+    }
+}
+
+struct HasIconField(bool);
+
+impl<'de> serde::Deserialize<'de> for HasIconField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_has_non_empty_icon(deserializer).map(Self)
+    }
+}
+
+#[derive(Default)]
 struct XtreamLiveStreamSummary {
-    #[serde(default, deserialize_with = "deserialize_stream_id")]
     stream_id: Option<String>,
-    #[serde(
-        default,
-        rename = "stream_icon",
-        deserialize_with = "deserialize_has_non_empty_icon"
-    )]
     has_icon: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for XtreamLiveStreamSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            StreamId,
+            StreamIcon,
+            #[serde(other)]
+            Ignore,
+        }
+
+        struct RowVisitor;
+        impl<'de> serde::de::Visitor<'de> for RowVisitor {
+            type Value = XtreamLiveStreamSummary;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an Xtream live stream JSON entry")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut row = XtreamLiveStreamSummary::default();
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::StreamId => {
+                            row.stream_id = map.next_value::<StreamIdField>()?.0;
+                        }
+                        Field::StreamIcon => {
+                            row.has_icon = map.next_value::<HasIconField>()?.0;
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(row)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(XtreamLiveStreamSummary::default())
+            }
+        }
+
+        deserializer.deserialize_any(RowVisitor)
+    }
 }
 
 fn parse_xtream_stream_ids(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), AppError> {
@@ -501,93 +608,63 @@ async fn probe_server_channels(
         // Probe the already validated final hop so ffmpeg cannot independently
         // follow the original URL into a private redirect target.
         let probe_url = resolved_url.as_deref();
-        let want_screenshot = screenshots_taken < SERVER_TEST_MAX_SCREENSHOTS;
-        let (codec, resolution, fps, screenshot) = if let Some(probe_url) = probe_url {
-            if want_screenshot {
-                let file_name = format!("{}-{}", server_host, stream_id);
-                match ffmpeg::run_combined_diagnostics(
-                    app,
-                    probe_url,
-                    None,
-                    PLAYLIST_DOWNLOAD_USER_AGENT,
-                    &screenshot_dir_str,
-                    &file_name,
-                    crate::models::settings::ScreenshotFormat::Webp,
-                    true,
-                    None,
-                    false,
-                    SERVER_TEST_FFPROBE_TIMEOUT.as_secs_f64(),
-                    &cancel,
-                )
-                .await
-                {
-                    Ok(diag) => {
-                        let (codec, resolution, fps) = if let Some(video) = diag.video_info {
-                            (Some(video.codec), Some(video.resolution), video.fps)
-                        } else {
-                            (None, None, None)
-                        };
-                        let screenshot_path = if let Some(path) = diag.screenshot_path {
-                            Some(path)
-                        } else if ffmpeg::should_retry_screenshot_as_png(
-                            diag.screenshot_error_reason.as_deref(),
-                        ) {
-                            ffmpeg::capture_screenshot(
-                                app,
-                                probe_url,
-                                None,
-                                &screenshot_dir_str,
-                                &file_name,
-                                PLAYLIST_DOWNLOAD_USER_AGENT,
-                                crate::models::settings::ScreenshotFormat::Png,
-                                &cancel,
-                            )
-                            .await
-                            .ok()
-                        } else {
-                            None
-                        };
-                        let screenshot = match screenshot_path {
-                            Some(path) => {
-                                screenshots_taken += 1;
-                                read_file_as_base64_data_uri(std::path::Path::new(&path)).await
-                            }
-                            None => None,
-                        };
-                        (codec, resolution, fps, screenshot)
-                    }
-                    Err(e) => {
-                        log::debug!(
-                            "Combined probe failed for {} on {}: {}",
-                            stream_id,
-                            server_host,
-                            e
-                        );
-                        (None, None, None, None)
+        let (codec, resolution, fps) = if let Some(probe_url) = probe_url {
+            match ffmpeg::collect_probe_snapshot_with_timeout(
+                app,
+                probe_url,
+                None,
+                &cancel,
+                Some(SERVER_TEST_FFPROBE_TIMEOUT),
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    if let Some(video) = snapshot.video_info {
+                        (Some(video.codec), Some(video.resolution), video.fps)
+                    } else {
+                        (None, None, None)
                     }
                 }
-            } else {
-                match ffmpeg::collect_probe_snapshot_with_timeout(
-                    app,
-                    probe_url,
-                    None,
-                    &cancel,
-                    Some(SERVER_TEST_FFPROBE_TIMEOUT),
-                )
-                .await
-                {
-                    Ok(snapshot) => {
-                        if let Some(video) = snapshot.video_info {
-                            (Some(video.codec), Some(video.resolution), video.fps, None)
-                        } else {
-                            (None, None, None, None)
-                        }
-                    }
-                    Err(_) => (None, None, None, None),
+                Err(_) => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+
+        // Capture screenshot (limited to avoid excessive time) with full 15s
+        // screenshot timeout and WebP->PNG fallback.
+        let screenshot = if let Some(probe_url) =
+            probe_url.filter(|_| screenshots_taken < SERVER_TEST_MAX_SCREENSHOTS)
+        {
+            let file_name = format!("{}-{}", server_host, stream_id);
+            match ffmpeg::capture_screenshot(
+                app,
+                probe_url,
+                None,
+                &screenshot_dir_str,
+                &file_name,
+                PLAYLIST_DOWNLOAD_USER_AGENT,
+                crate::models::settings::ScreenshotFormat::Webp,
+                &cancel,
+            )
+            .await
+            {
+                Ok(path) => {
+                    screenshots_taken += 1;
+                    read_file_as_base64_data_uri(std::path::Path::new(&path)).await
+                }
+                Err(e) => {
+                    log::debug!(
+                        "Screenshot failed for {} on {}: {}",
+                        stream_id,
+                        server_host,
+                        e
+                    );
+                    None
                 }
             }
         } else {
-            (None, None, None, None)
+            None
         };
 
         probes.push(XtreamChannelProbe {
@@ -1014,16 +1091,28 @@ mod tests {
     #[test]
     fn parse_xtream_stream_ids_handles_numbers_strings_icons_and_extra_fields() {
         let json = br#"[
+            null,
+            123,
+            "non-object",
+            [],
             {"stream_id": 101, "stream_icon": "https://cdn.example.invalid/101.png", "extra": {"nested": [1, 2, 3]}},
+            {"stream_id": 42.0, "stream_icon": ""},
             {"stream_id": "202", "stream_icon": ""},
             {"stream_id": 303, "stream_icon": null},
+            {"stream_id": 1, "stream_id": 304, "stream_icon": "https://cdn.example.invalid/304.png"},
             {"stream_id": null, "stream_icon": "https://cdn.example.invalid/skip.png"},
             {"name": "missing id", "stream_icon": "https://cdn.example.invalid/skip2.png"},
             {"stream_id": "404", "stream_icon": "https://cdn.example.invalid/404.png"}
         ]"#;
         let (with_icon, without_icon) =
             super::parse_xtream_stream_ids(json).expect("valid xtream payload");
-        assert_eq!(with_icon, vec!["101".to_string(), "404".to_string()]);
-        assert_eq!(without_icon, vec!["202".to_string(), "303".to_string()]);
+        assert_eq!(
+            with_icon,
+            vec!["101".to_string(), "304".to_string(), "404".to_string()]
+        );
+        assert_eq!(
+            without_icon,
+            vec!["42.0".to_string(), "202".to_string(), "303".to_string()]
+        );
     }
 }

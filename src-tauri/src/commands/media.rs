@@ -228,19 +228,13 @@ fn clip_file_stem(name: &str) -> Option<&str> {
 /// Pre-scanned index of existing `.mp4`/`.ts` sample clips in a scan directory,
 /// allowing O(1) superseded-clip pruning per channel instead of re-reading the
 /// entire directory on every alive channel.
-pub(crate) struct ScanClipIndex {
-    entries: std::sync::Mutex<ScanClipIndexInner>,
-}
-
-struct ScanClipIndexInner {
-    by_key: std::collections::HashMap<String, Vec<PathBuf>>,
-    long_stems: Vec<(String, PathBuf)>,
+pub struct ScanClipIndex {
+    entries: std::sync::Mutex<std::collections::HashMap<String, Vec<PathBuf>>>,
 }
 
 impl ScanClipIndex {
-    pub(crate) fn scan_dir(dir: &Path) -> Self {
+    pub fn scan_dir(dir: &Path) -> Self {
         let mut by_key = std::collections::HashMap::<String, Vec<PathBuf>>::new();
-        let mut long_stems = Vec::<(String, PathBuf)>::new();
 
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -252,24 +246,20 @@ impl ScanClipIndex {
                     continue;
                 };
                 let path = entry.path();
-                Self::insert_into(&mut by_key, &mut long_stems, file_stem, path);
+                Self::insert_into(&mut by_key, file_stem, path);
             }
         }
 
         Self {
-            entries: std::sync::Mutex::new(ScanClipIndexInner { by_key, long_stems }),
+            entries: std::sync::Mutex::new(by_key),
         }
     }
 
     fn insert_into(
         by_key: &mut std::collections::HashMap<String, Vec<PathBuf>>,
-        long_stems: &mut Vec<(String, PathBuf)>,
         file_stem: &str,
         path: PathBuf,
     ) {
-        if file_stem.chars().count() >= 115 {
-            long_stems.push((file_stem.to_string(), path.clone()));
-        }
         by_key
             .entry(file_stem.to_string())
             .or_default()
@@ -287,18 +277,14 @@ impl ScanClipIndex {
         }
     }
 
-    /// Prune any earlier clips belonging to `stem` other than `keep`, and
-    /// record `keep` in the index. Returns the paths that should be deleted
-    /// from disk so callers can unlink them off the lock (e.g. via
-    /// `spawn_blocking`).
-    pub(crate) fn take_superseded_clips(&self, stem: &str, keep: &Path) -> Vec<PathBuf> {
-        let base = ffmpeg::output_base(stem);
-        let mut to_remove = Vec::new();
-        let Ok(mut inner) = self.entries.lock() else {
-            return to_remove;
-        };
-
-        if let Some(candidates) = inner.by_key.get_mut(&base) {
+    fn prune_bucket(
+        by_key: &mut std::collections::HashMap<String, Vec<PathBuf>>,
+        key: &str,
+        base: &str,
+        keep: &Path,
+        to_remove: &mut Vec<PathBuf>,
+    ) {
+        if let Some(candidates) = by_key.get_mut(key) {
             candidates.retain(|path| {
                 let Some(file_stem) = path
                     .file_name()
@@ -307,7 +293,7 @@ impl ScanClipIndex {
                 else {
                     return true;
                 };
-                if path != keep && ffmpeg::is_output_name_for_base(file_stem, &base) {
+                if path != keep && ffmpeg::is_output_name_for_base(file_stem, base) {
                     if !to_remove.contains(path) {
                         to_remove.push(path.clone());
                     }
@@ -317,18 +303,25 @@ impl ScanClipIndex {
                 }
             });
         }
+    }
 
-        if base.chars().count() >= 115 && !inner.long_stems.is_empty() {
-            inner.long_stems.retain(|(file_stem, path)| {
-                if path != keep && ffmpeg::is_output_name_for_base(file_stem, &base) {
-                    if !to_remove.contains(path) {
-                        to_remove.push(path.clone());
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
+    /// Prune any earlier clips belonging to `stem` other than `keep`, and
+    /// record `keep` in the index. Returns the paths that should be deleted
+    /// from disk so callers can unlink them off the lock (e.g. via
+    /// `spawn_blocking`).
+    pub fn take_superseded_clips(&self, stem: &str, keep: &Path) -> Vec<PathBuf> {
+        let base = ffmpeg::output_base(stem);
+        let mut to_remove = Vec::new();
+        let Ok(mut by_key) = self.entries.lock() else {
+            return to_remove;
+        };
+
+        Self::prune_bucket(&mut by_key, &base, &base, keep, &mut to_remove);
+        // Long bases shortened for `-N` suffixes can also trim newly exposed
+        // trailing punctuation, producing a much shorter prefix key. Check all
+        // distinct collision prefixes directly in O(1).
+        for prefix in ffmpeg::output_collision_prefixes(&base) {
+            Self::prune_bucket(&mut by_key, &prefix, &base, keep, &mut to_remove);
         }
 
         if let Some(keep_stem) = keep
@@ -336,13 +329,7 @@ impl ScanClipIndex {
             .and_then(|n| n.to_str())
             .and_then(clip_file_stem)
         {
-            let inner = &mut *inner;
-            Self::insert_into(
-                &mut inner.by_key,
-                &mut inner.long_stems,
-                keep_stem,
-                keep.to_path_buf(),
-            );
+            Self::insert_into(&mut by_key, keep_stem, keep.to_path_buf());
         }
 
         to_remove
@@ -720,6 +707,18 @@ mod tests {
 
         let pruned_long = index.take_superseded_clips(&long_stem, &dir.join(&long_keep));
         assert_eq!(pruned_long, vec![dir.join(&long_old)]);
+
+        // Truncating a long base for `-2` can expose a run of trailing dots that
+        // `trim_windows_unsafe_edges` strips down to a short candidate (< 115 chars).
+        let punct_stem = format!("8-abcdefghij{}xy", ".".repeat(106));
+        let punct_base = crate::engine::ffmpeg::output_base(&punct_stem);
+        let punct_short_collision = "8-abcdefghij-2.ts";
+        let punct_keep = format!("{punct_base}.mp4");
+        std::fs::write(dir.join(punct_short_collision), b"x").expect("fixture file");
+        std::fs::write(dir.join(&punct_keep), b"x").expect("fixture file");
+        let punct_index = super::ScanClipIndex::scan_dir(&dir);
+        let pruned_punct = punct_index.take_superseded_clips(&punct_stem, &dir.join(&punct_keep));
+        assert_eq!(pruned_punct, vec![dir.join(punct_short_collision)]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

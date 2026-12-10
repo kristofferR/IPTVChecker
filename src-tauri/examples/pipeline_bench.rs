@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use iptv_checker_lib::commands::media::remove_other_channel_clips;
+use iptv_checker_lib::commands::media::{ScanClipIndex, remove_other_channel_clips};
 use iptv_checker_lib::engine::cast_proxy::{
     bench_check_initial_read_burst, bench_probe_codecs, bench_serve_remux_file,
     bench_wait_for_manifest,
@@ -72,7 +72,10 @@ struct PlaylistScoreBenchResult {
 struct ClipPruneBenchResult {
     files_in_dir: usize,
     prune_calls: usize,
-    total_ms: f64,
+    dir_walk_total_ms: f64,
+    indexed_scan_ms: f64,
+    indexed_prune_total_ms: f64,
+    indexed_pruned_files: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -612,13 +615,56 @@ fn bench_clip_prune() -> ClipPruneBenchResult {
         let keep = dir.join(format!("{stem}.mp4"));
         remove_other_channel_clips(&dir, &stem, &keep);
     }
-    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let dir_walk_total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let _ = std::fs::remove_dir_all(&dir);
+
+    // Benchmark ScanClipIndex construction + indexed pruning with actual stale clips.
+    let idx_dir = unique_temp_dir("iptv-pipeline-clips-indexed");
+    for i in 0..webp_count {
+        std::fs::write(
+            idx_dir.join(format!("{i}-Synthetic-Channel-{i}.webp")),
+            b"w",
+        )
+        .expect("write webp");
+    }
+    for i in 0..mp4_count {
+        std::fs::write(idx_dir.join(format!("{i}-Synthetic-Channel-{i}.ts")), b"t")
+            .expect("write stale ts");
+        if i < prune_calls {
+            std::fs::write(
+                idx_dir.join(format!("{i}-Synthetic-Channel-{i}-2.mp4")),
+                b"m",
+            )
+            .expect("write keep mp4");
+        }
+    }
+
+    let scan_started = Instant::now();
+    let index = ScanClipIndex::scan_dir(&idx_dir);
+    let indexed_scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
+
+    let mut indexed_pruned_files = 0usize;
+    let prune_started = Instant::now();
+    for i in 0..prune_calls {
+        let stem = format!("{i}-Synthetic-Channel-{i}");
+        let keep = idx_dir.join(format!("{stem}-2.mp4"));
+        let stale = index.take_superseded_clips(&stem, &keep);
+        for path in stale {
+            if std::fs::remove_file(&path).is_ok() {
+                indexed_pruned_files += 1;
+            }
+        }
+    }
+    let indexed_prune_total_ms = prune_started.elapsed().as_secs_f64() * 1000.0;
+    let _ = std::fs::remove_dir_all(&idx_dir);
 
     ClipPruneBenchResult {
         files_in_dir: webp_count + mp4_count,
         prune_calls,
-        total_ms,
+        dir_walk_total_ms,
+        indexed_scan_ms,
+        indexed_prune_total_ms,
+        indexed_pruned_files,
     }
 }
 

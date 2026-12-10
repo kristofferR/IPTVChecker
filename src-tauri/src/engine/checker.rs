@@ -628,21 +628,22 @@ fn extract_next_url_from_parsed(base: &Url, playlist_body: &str) -> Option<Strin
             continue;
         }
 
+        let Ok(url) = base.join(line) else {
+            continue;
+        };
+
         if let Some(score) = pending_variant_score.take() {
             // Preserve max_by_key tie-breaking (later equal-score variant wins).
             if best_variant
                 .as_ref()
                 .is_none_or(|(_, best_score)| score >= *best_score)
-                && let Ok(url) = base.join(line)
             {
                 best_variant = Some((url.into(), score));
             }
             continue;
         }
 
-        if first_uri.is_none()
-            && let Ok(url) = base.join(line)
-        {
+        if first_uri.is_none() {
             if is_media_playlist && best_variant.is_none() {
                 return Some(url.into());
             }
@@ -2502,6 +2503,23 @@ segment.ts
         assert_eq!(
             next.as_deref(),
             Some("https://example.invalid/live/first_seg.ts")
+        );
+    }
+
+    #[test]
+    fn extract_next_url_preserves_pending_variant_score_across_malformed_uri() {
+        let playlist = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080
+http://[::1
+high.m3u8
+";
+        let next = extract_next_url("https://example.invalid/live/master.m3u8", playlist);
+        assert_eq!(
+            next.as_deref(),
+            Some("https://example.invalid/live/high.m3u8")
         );
     }
 

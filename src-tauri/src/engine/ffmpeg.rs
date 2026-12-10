@@ -685,14 +685,35 @@ pub(crate) fn output_base(stem: &str) -> String {
 }
 
 /// `base-N`, with `base` shortened so the result stays within the length cap.
-fn suffixed_output_base(base: &str, n: usize) -> String {
-    let suffix = format!("-{n}");
-    let max_base_len = MAX_SCREENSHOT_STEM_LEN.saturating_sub(suffix.chars().count());
+fn suffixed_output_prefix(base: &str, digits_len: usize) -> String {
+    let max_base_len = MAX_SCREENSHOT_STEM_LEN.saturating_sub(1 + digits_len);
     let mut truncated_base = trim_windows_unsafe_edges(&truncate_stem(base, max_base_len));
     if truncated_base.is_empty() {
         truncated_base = FALLBACK_SCREENSHOT_STEM.to_string();
     }
-    format!("{truncated_base}{suffix}")
+    truncated_base
+}
+
+fn suffixed_output_base(base: &str, n: usize) -> String {
+    let suffix = format!("-{n}");
+    let prefix = suffixed_output_prefix(base, suffix.len() - 1);
+    format!("{prefix}{suffix}")
+}
+
+/// Distinct prefix keys under which `base-N` (`2..=9999`) collision variants
+/// are indexed when `base` is long enough to be shortened for a suffix.
+pub(crate) fn output_collision_prefixes(base: &str) -> Vec<String> {
+    let base_chars = base.chars().count();
+    let mut prefixes = Vec::new();
+    for digits_len in 1..=4usize {
+        if base_chars + 1 + digits_len > MAX_SCREENSHOT_STEM_LEN {
+            let prefix = suffixed_output_prefix(base, digits_len);
+            if prefix != base && !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
+            }
+        }
+    }
+    prefixes
 }
 
 fn unique_screenshot_output_path(output_dir: &Path, stem: &str, ext: &str) -> PathBuf {
@@ -1876,7 +1897,7 @@ fn spawn_stderr_tail_reader(
 fn freeze_detect_filter(sample_secs: u64) -> String {
     // Most of the sample must be still; leaves a few seconds for startup.
     let min_frozen_secs = sample_secs.saturating_sub(3).max(2);
-    format!("scale=320:-2:flags=fast_bilinear,freezedetect=n=-50dB:d={min_frozen_secs}")
+    format!("scale=320:-2,freezedetect=n=-50dB:d={min_frozen_secs}")
 }
 
 /// True when freezedetect's last event is a freeze that had not ended when
@@ -2050,6 +2071,10 @@ pub struct CombinedDiagnostics {
     pub screenshot_error_reason: Option<String>,
     pub sample_clip: Option<SampleClip>,
     pub profiled_bitrate_kbps: Option<u64>,
+    /// True when an artifact output (screenshot or clip) caused ffmpeg to exit
+    /// non-zero before the bitrate sample completed, so callers can fall back
+    /// to standalone `profile_bitrate`.
+    pub bitrate_aborted_early: bool,
     /// The picture stayed still through the profiling sample.
     pub frozen_video: bool,
     pub diagnostics_output: String,
@@ -2410,8 +2435,23 @@ async fn run_combined_diagnostics_using_binary(
         Some("No decodable audio/video tracks reported by ffmpeg".to_string())
     };
 
-    // Parse bitrate from Statistics lines (if profiling)
-    let profiled_bitrate_kbps = if profile_bitrate {
+    // Parse bitrate from Statistics lines (if profiling). When an artifact
+    // output (screenshot or sample clip) aborts ffmpeg with a non-zero exit
+    // before the sample duration completes (e.g., audio-only stream failing
+    // screenshot init), ffmpeg still logs startup bytes read; discard those
+    // bogus partial stats and signal callers to fall back to standalone
+    // `profile_bitrate`.
+    let has_artifact_output = screenshot_path.is_some() || sample_clip_path.is_some();
+    let profiling_completed = !profile_bitrate
+        || profiling_completed_in_combined(
+            &stderr,
+            sample_secs,
+            timed_out,
+            exit_code,
+            has_artifact_output,
+        );
+    let bitrate_aborted_early = profile_bitrate && !profiling_completed;
+    let profiled_bitrate_kbps = if profile_bitrate && profiling_completed {
         // ffmpeg keeps reading input until the longest output finishes.
         let read_secs = sample_secs.max(sample_clip_secs.map_or(0, u64::from));
         let kbps = parse_bytes_read(&stderr, read_secs);
@@ -2444,7 +2484,7 @@ async fn run_combined_diagnostics_using_binary(
     } else {
         None
     };
-    let frozen_video = profile_bitrate && parse_frozen_video(&stderr);
+    let frozen_video = profile_bitrate && profiling_completed && parse_frozen_video(&stderr);
 
     // Validate screenshot
     let (validated_screenshot, screenshot_error_reason) = if let Some(ref path) = screenshot_path {
@@ -2537,10 +2577,60 @@ async fn run_combined_diagnostics_using_binary(
         screenshot_error_reason,
         sample_clip,
         profiled_bitrate_kbps,
+        bitrate_aborted_early,
         frozen_video,
         diagnostics_output,
         input_error_reason,
     })
+}
+
+/// Extract the largest non-negative `time=HH:MM:SS.xx` progress value from
+/// ffmpeg stderr.
+fn parse_ffmpeg_progress_secs(stderr: &str) -> Option<f64> {
+    let mut max_secs: Option<f64> = None;
+    for line in stderr.lines() {
+        let mut rest = line;
+        while let Some(pos) = rest.find("time=") {
+            rest = &rest[pos + 5..];
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if let Some(secs) = parse_hms_duration_secs(token)
+                && secs >= 0.0
+            {
+                max_secs = Some(max_secs.map_or(secs, |prev| prev.max(secs)));
+            }
+        }
+    }
+    max_secs
+}
+
+fn parse_hms_duration_secs(token: &str) -> Option<f64> {
+    if token.starts_with('-') {
+        return None;
+    }
+    let mut parts = token.split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let mins: f64 = parts.next()?.parse().ok()?;
+    let secs: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !hours.is_finite() || !mins.is_finite() || !secs.is_finite() {
+        return None;
+    }
+    Some(hours * 3600.0 + mins * 60.0 + secs)
+}
+
+/// Verify that combined diagnostics actually finished its profiling window
+/// instead of exiting early due to a screenshot or sample-clip output error.
+fn profiling_completed_in_combined(
+    stderr: &str,
+    sample_secs: u64,
+    timed_out: bool,
+    exit_code: Option<i32>,
+    has_artifact_output: bool,
+) -> bool {
+    if !has_artifact_output || timed_out || exit_code == Some(0) {
+        return true;
+    }
+    let min_expected = (sample_secs as f64 - 0.5).max(1.0);
+    parse_ffmpeg_progress_secs(stderr).is_some_and(|secs| secs >= min_expected)
 }
 
 /// Check if `word` appears in `haystack` as a standalone word (surrounded by
@@ -3516,5 +3606,47 @@ Exiting with exit code -1482175992
             ),
             "http://185.245.2.107/live/user/pass/483974.ts"
         );
+    }
+
+    #[test]
+    fn combined_profiling_rejects_early_artifact_abort_and_accepts_completed_samples() {
+        // Audio-only stream where screenshot output fails immediately while AVIO
+        // still reports startup bytes read.
+        let aborted_stderr = "\
+Input #0, mpegts, from 'http://example.invalid/radio.ts':
+  Stream #0:0: Audio: mp2, 48000 Hz, stereo, 128 kb/s
+[out#0/webp] Output file does not contain any stream
+Error opening output files: Invalid argument
+[AVIOContext] Statistics: 65536 bytes read, 0 seeks
+";
+        assert!(!super::profiling_completed_in_combined(
+            aborted_stderr,
+            10,
+            false,
+            Some(234),
+            true,
+        ));
+
+        // Live stream that completed the 10s sample window before non-zero teardown.
+        let completed_live_stderr = "\
+frame=  250 fps= 25 q=-0.0 size=N/A time=00:00:10.00 bitrate=N/A speed=1.0x
+[AVIOContext] Statistics: 5000000 bytes read, 0 seeks
+";
+        assert!(super::profiling_completed_in_combined(
+            completed_live_stderr,
+            10,
+            false,
+            Some(1),
+            true,
+        ));
+
+        // Finite stream finishing cleanly with exit code 0 is always accepted.
+        assert!(super::profiling_completed_in_combined(
+            "[AVIOContext] Statistics: 500000 bytes read, 0 seeks\n",
+            10,
+            false,
+            Some(0),
+            true,
+        ));
     }
 }

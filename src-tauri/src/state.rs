@@ -94,8 +94,8 @@ impl Drop for LocalPlaybackState {
 
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
-    pub proxy_client: Mutex<Option<(reqwest::Client, bool)>>,
-    pub streaming_client: std::sync::RwLock<Option<(reqwest::Client, bool)>>,
+    pub proxy_client: Mutex<HashMap<(bool, bool), reqwest::Client>>,
+    pub streaming_client: std::sync::RwLock<HashMap<(bool, bool), reqwest::Client>>,
     pub streaming_proxy_port: std::sync::atomic::AtomicU16,
     pub streaming_proxy_alive: std::sync::atomic::AtomicBool,
     pub streaming_proxy_start_lock: Mutex<()>,
@@ -143,8 +143,8 @@ impl AppState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             settings: Mutex::new(AppSettings::default()),
-            proxy_client: Mutex::new(None),
-            streaming_client: std::sync::RwLock::new(None),
+            proxy_client: Mutex::new(HashMap::new()),
+            streaming_client: std::sync::RwLock::new(HashMap::new()),
             streaming_proxy_port: std::sync::atomic::AtomicU16::new(0),
             streaming_proxy_alive: std::sync::atomic::AtomicBool::new(false),
             streaming_proxy_start_lock: Mutex::new(()),

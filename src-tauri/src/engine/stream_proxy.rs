@@ -1,6 +1,6 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION, RANGE, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderValue, LOCATION, RANGE, SET_COOKIE, USER_AGENT};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use tauri::Manager;
@@ -122,12 +122,25 @@ pub fn build_streaming_proxy_url(port: u16, original: &str) -> String {
     )
 }
 
-struct StreamingProxyAliveGuard(Arc<AppState>);
+struct StreamingProxyAliveGuard {
+    state: Arc<AppState>,
+    port: u16,
+}
 
 impl Drop for StreamingProxyAliveGuard {
     fn drop(&mut self) {
-        self.0.streaming_proxy_alive.store(false, Ordering::Release);
-        self.0.streaming_proxy_port.store(0, Ordering::Release);
+        // Only clear liveness when this listener still owns the published port,
+        // so a restarted listener's port can never be clobbered on old task drop.
+        if self
+            .state
+            .streaming_proxy_port
+            .compare_exchange(self.port, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.state
+                .streaming_proxy_alive
+                .store(false, Ordering::Release);
+        }
     }
 }
 
@@ -316,10 +329,94 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Reject non-HTTP URLs and, unless `allow_private`, URLs targeting
-/// localhost, private networks, or metadata endpoints. A host that doesn't
-/// resolve is refused too, as `Unresolved`, since its target can't be checked.
-async fn check_upstream_url(url: &str, allow_private: bool) -> Result<(), SafeFetchError> {
+const BLOCKED_DNS_ERROR_MARKER: &str = "blocked private or local network address";
+const UNRESOLVED_DNS_ERROR_MARKER: &str = "upstream host DNS lookup failed";
+
+#[derive(Debug)]
+struct BlockedPrivateAddressError;
+
+impl std::fmt::Display for BlockedPrivateAddressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(BLOCKED_DNS_ERROR_MARKER)
+    }
+}
+
+impl std::error::Error for BlockedPrivateAddressError {}
+
+#[derive(Debug)]
+struct UnresolvedHostError(String);
+
+impl std::fmt::Display for UnresolvedHostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{UNRESOLVED_DNS_ERROR_MARKER}: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnresolvedHostError {}
+
+/// Connect-time SSRF DNS resolver for public upstream fetches.
+///
+/// Validates every resolved IP right before hyper dials it, closing the
+/// check-then-connect DNS rebinding window while avoiding redundant DNS lookups.
+#[derive(Clone, Default)]
+pub(crate) struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if host.eq_ignore_ascii_case("localhost") {
+                return Err(Box::new(BlockedPrivateAddressError)
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| {
+                    Box::new(UnresolvedHostError(err.to_string()))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(
+                    Box::new(UnresolvedHostError("no addresses returned".to_string()))
+                        as Box<dyn std::error::Error + Send + Sync>,
+                );
+            }
+            if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+                return Err(Box::new(BlockedPrivateAddressError)
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn classify_reqwest_dns_error(err: reqwest::Error) -> SafeFetchError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(current) = source {
+        if current.is::<BlockedPrivateAddressError>() {
+            return SafeFetchError::Blocked;
+        }
+        if current.is::<UnresolvedHostError>() {
+            return SafeFetchError::Unresolved;
+        }
+        let msg = current.to_string();
+        if msg.contains(BLOCKED_DNS_ERROR_MARKER) {
+            return SafeFetchError::Blocked;
+        }
+        if msg.contains(UNRESOLVED_DNS_ERROR_MARKER) {
+            return SafeFetchError::Unresolved;
+        }
+        source = current.source();
+    }
+    SafeFetchError::Request(err)
+}
+
+/// Synchronously validate scheme, `localhost`, and private IP literals.
+/// Domain-name IP checks happen either at connect time (via
+/// [`PublicOnlyDnsResolver`]) or via [`check_upstream_url`].
+fn validate_url_scheme_and_literal(url: &str, allow_private: bool) -> Result<Url, SafeFetchError> {
     let parsed = Url::parse(url).map_err(|_| SafeFetchError::Blocked)?;
 
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -328,32 +425,43 @@ async fn check_upstream_url(url: &str, allow_private: bool) -> Result<(), SafeFe
 
     let host = parsed.host().ok_or(SafeFetchError::Blocked)?;
     if allow_private {
-        return Ok(());
+        return Ok(parsed);
     }
 
     let allowed = match host {
-        Host::Domain(domain) => {
-            if domain.eq_ignore_ascii_case("localhost") {
-                return Err(SafeFetchError::Blocked);
-            }
-
-            let port = parsed.port_or_known_default().unwrap_or(80);
-            let mut resolved_ips = tokio::net::lookup_host((domain, port))
-                .await
-                .map_err(|_| SafeFetchError::Unresolved)?;
-            let Some(first) = resolved_ips.next() else {
-                return Err(SafeFetchError::Unresolved);
-            };
-            !is_blocked_ip(first.ip()) && resolved_ips.all(|addr| !is_blocked_ip(addr.ip()))
-        }
+        Host::Domain(domain) => !domain.eq_ignore_ascii_case("localhost"),
         Host::Ipv4(ip) => !is_blocked_ip(std::net::IpAddr::V4(ip)),
         Host::Ipv6(ip) => !is_blocked_ip(std::net::IpAddr::V6(ip)),
     };
     if allowed {
-        Ok(())
+        Ok(parsed)
     } else {
         Err(SafeFetchError::Blocked)
     }
+}
+
+/// Reject non-HTTP URLs and, unless `allow_private`, URLs targeting
+/// localhost, private networks, or metadata endpoints. A host that doesn't
+/// resolve is refused too, as `Unresolved`, since its target can't be checked.
+async fn check_upstream_url(url: &str, allow_private: bool) -> Result<(), SafeFetchError> {
+    let parsed = validate_url_scheme_and_literal(url, allow_private)?;
+    if allow_private {
+        return Ok(());
+    }
+
+    if let Some(Host::Domain(domain)) = parsed.host() {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let mut resolved_ips = tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|_| SafeFetchError::Unresolved)?;
+        let Some(first) = resolved_ips.next() else {
+            return Err(SafeFetchError::Unresolved);
+        };
+        if is_blocked_ip(first.ip()) || !resolved_ips.all(|addr| !is_blocked_ip(addr.ip())) {
+            return Err(SafeFetchError::Blocked);
+        }
+    }
+    Ok(())
 }
 
 /// Validate the initial URL and resolve whether `allow_private` applies in one
@@ -395,6 +503,185 @@ async fn classify_initial_upstream_url(url: &str, trusted: bool) -> Result<bool,
     }
 }
 
+#[derive(Debug, Clone)]
+struct ScopedCookie {
+    name: String,
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+}
+
+/// Ephemeral cookie store strictly scoped to one downstream request and its
+/// redirect chain, preventing cross-request / cross-account cookie leaks while
+/// preserving redirect session tokens.
+#[derive(Default)]
+struct RequestCookies {
+    cookies: Vec<ScopedCookie>,
+}
+
+impl RequestCookies {
+    fn domain_matches(request_host: &str, cookie_domain: &str, host_only: bool) -> bool {
+        if host_only {
+            return request_host.eq_ignore_ascii_case(cookie_domain);
+        }
+        if request_host.eq_ignore_ascii_case(cookie_domain) {
+            return true;
+        }
+        // Only suffix-match DNS names, never IP literals.
+        if request_host.parse::<std::net::IpAddr>().is_ok() {
+            return false;
+        }
+        let req_len = request_host.len();
+        let dom_len = cookie_domain.len();
+        req_len > dom_len
+            && request_host.as_bytes()[req_len - dom_len - 1] == b'.'
+            && request_host[req_len - dom_len..].eq_ignore_ascii_case(cookie_domain)
+    }
+
+    fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+        if request_path == cookie_path {
+            return true;
+        }
+        if !request_path.starts_with(cookie_path) {
+            return false;
+        }
+        cookie_path.ends_with('/')
+            || request_path
+                .as_bytes()
+                .get(cookie_path.len())
+                .is_some_and(|&b| b == b'/')
+    }
+
+    fn default_path(url: &Url) -> String {
+        let path = url.path();
+        if !path.starts_with('/') {
+            return "/".to_string();
+        }
+        match path.rfind('/') {
+            Some(0) | None => "/".to_string(),
+            Some(idx) => path[..idx].to_string(),
+        }
+    }
+
+    fn ingest_response(&mut self, url: &Url, headers: &reqwest::header::HeaderMap) {
+        let Some(origin_host) = url.host_str() else {
+            return;
+        };
+        for raw in headers.get_all(SET_COOKIE) {
+            let Ok(header_str) = raw.to_str() else {
+                continue;
+            };
+            let mut parts = header_str.split(';');
+            let Some(name_value) = parts.next() else {
+                continue;
+            };
+            let Some((raw_name, raw_value)) = name_value.split_once('=') else {
+                continue;
+            };
+            let name = raw_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let value = raw_value.trim();
+
+            let mut domain = origin_host.to_ascii_lowercase();
+            let mut host_only = true;
+            let mut path = Self::default_path(url);
+            let mut secure = false;
+            let mut expired = false;
+            let mut invalid_domain = false;
+
+            for attr in parts {
+                let attr = attr.trim();
+                if attr.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = attr.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if k.eq_ignore_ascii_case("domain") {
+                        let candidate = v.trim_start_matches('.').to_ascii_lowercase();
+                        if candidate.is_empty()
+                            || !Self::domain_matches(origin_host, &candidate, false)
+                        {
+                            invalid_domain = true;
+                            break;
+                        }
+                        domain = candidate;
+                        host_only = false;
+                    } else if k.eq_ignore_ascii_case("path") {
+                        if v.starts_with('/') {
+                            path = v.to_string();
+                        }
+                    } else if k.eq_ignore_ascii_case("max-age")
+                        && let Ok(secs) = v.parse::<i64>()
+                        && secs <= 0
+                    {
+                        expired = true;
+                    }
+                } else if attr.eq_ignore_ascii_case("secure") {
+                    secure = true;
+                }
+            }
+
+            if invalid_domain {
+                continue;
+            }
+
+            self.cookies.retain(|c| {
+                !(c.name == name
+                    && c.domain == domain
+                    && c.host_only == host_only
+                    && c.path == path)
+            });
+            if !expired {
+                self.cookies.push(ScopedCookie {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                    domain,
+                    host_only,
+                    path,
+                    secure,
+                });
+            }
+        }
+    }
+
+    fn header_value_for(&self, url: &Url) -> Option<HeaderValue> {
+        if self.cookies.is_empty() {
+            return None;
+        }
+        let host = url.host_str()?;
+        let path = url.path();
+        let is_https = url.scheme() == "https";
+        let mut header = String::new();
+        for cookie in &self.cookies {
+            if cookie.secure && !is_https {
+                continue;
+            }
+            if !Self::domain_matches(host, &cookie.domain, cookie.host_only) {
+                continue;
+            }
+            if !Self::path_matches(path, &cookie.path) {
+                continue;
+            }
+            if !header.is_empty() {
+                header.push_str("; ");
+            }
+            header.push_str(&cookie.name);
+            header.push('=');
+            header.push_str(&cookie.value);
+        }
+        if header.is_empty() {
+            None
+        } else {
+            HeaderValue::from_str(&header).ok()
+        }
+    }
+}
+
 async fn is_safe_upstream_url(url: &str, allow_private: bool) -> bool {
     check_upstream_url(url, allow_private).await.is_ok()
 }
@@ -410,6 +697,7 @@ async fn allows_private_hosts(url: &str, trusted: bool) -> bool {
 /// Hard cap on manually-followed redirect hops per upstream fetch.
 const MAX_REDIRECT_HOPS: usize = 10;
 
+#[derive(Debug)]
 pub(crate) enum SafeFetchError {
     /// A hop targeted localhost/private networks/metadata endpoints.
     Blocked,
@@ -445,43 +733,69 @@ pub(crate) async fn fetch_with_hop_validation<F>(
 where
     F: Fn(&str) -> reqwest::RequestBuilder,
 {
-    fetch_with_hop_validation_inner(url, allow_private, false, build_request).await
+    fetch_with_hop_validation_inner(url, allow_private, false, false, build_request).await
 }
 
-/// Variant for callers that just validated hop 0 via
-/// [`classify_initial_upstream_url`]. Every redirect hop (`hop >= 1`) is still
-/// strictly re-validated by [`check_upstream_url`].
-async fn fetch_with_hop_validation_prechecked<F>(
+/// Variant for callers using a `reqwest::Client` equipped with
+/// [`PublicOnlyDnsResolver`] when `!allow_private`: scheme and IP literals are
+/// checked synchronously per hop while DNS is resolved and SSRF-validated once
+/// at connect time (closing DNS rebinding without duplicate DNS lookups).
+/// When `carry_redirect_cookies` is `true`, cookies set on 3xx responses are
+/// forwarded only within this single request's redirect chain.
+async fn fetch_with_hop_validation_guarded<F>(
     url: &str,
     allow_private: bool,
+    carry_redirect_cookies: bool,
     build_request: F,
 ) -> Result<reqwest::Response, SafeFetchError>
 where
     F: Fn(&str) -> reqwest::RequestBuilder,
 {
-    fetch_with_hop_validation_inner(url, allow_private, true, build_request).await
+    fetch_with_hop_validation_inner(
+        url,
+        allow_private,
+        !allow_private,
+        carry_redirect_cookies,
+        build_request,
+    )
+    .await
 }
 
 async fn fetch_with_hop_validation_inner<F>(
     url: &str,
     allow_private: bool,
-    initial_url_prechecked: bool,
+    dns_guarded_client: bool,
+    carry_redirect_cookies: bool,
     build_request: F,
 ) -> Result<reqwest::Response, SafeFetchError>
 where
     F: Fn(&str) -> reqwest::RequestBuilder,
 {
     let mut current = url.to_string();
-    for hop in 0..=MAX_REDIRECT_HOPS {
-        if hop > 0 || !initial_url_prechecked {
+    let mut cookies = RequestCookies::default();
+    for _ in 0..=MAX_REDIRECT_HOPS {
+        let parsed = if dns_guarded_client {
+            validate_url_scheme_and_literal(&current, allow_private)?
+        } else {
             check_upstream_url(&current, allow_private).await?;
+            Url::parse(&current).map_err(|_| SafeFetchError::Blocked)?
+        };
+        let mut req = build_request(&current);
+        if carry_redirect_cookies && let Some(cookie_hdr) = cookies.header_value_for(&parsed) {
+            req = req.header(COOKIE, cookie_hdr);
         }
-        let response = build_request(&current)
-            .send()
-            .await
-            .map_err(SafeFetchError::Request)?;
+        let response = req.send().await.map_err(|err| {
+            if dns_guarded_client {
+                classify_reqwest_dns_error(err)
+            } else {
+                SafeFetchError::Request(err)
+            }
+        })?;
         if !response.status().is_redirection() {
             return Ok(response);
+        }
+        if carry_redirect_cookies {
+            cookies.ingest_response(response.url(), response.headers());
         }
         let Some(next) = response
             .headers()
@@ -529,30 +843,54 @@ pub async fn handle_proxy_request(
         (settings.user_agent.clone(), settings.accept_invalid_certs)
     };
 
-    let client = get_or_create_proxy_client(state.inner(), accept_invalid_certs).await;
-
     let range = request.headers().get(RANGE).cloned();
-    let allow_private = match classify_initial_upstream_url(&original_url, trusted).await {
-        Ok(allow) => allow,
-        Err(SafeFetchError::Blocked) => {
+    let allow_private = if trusted {
+        match classify_initial_upstream_url(&original_url, true).await {
+            Ok(allow) => allow,
+            Err(SafeFetchError::Blocked) => {
+                log::warn!("Stream proxy: blocked request to private/local target");
+                return error_response(403, "Target URL not allowed");
+            }
+            Err(SafeFetchError::Unresolved) => {
+                log::warn!(
+                    "Stream proxy: upstream host did not resolve for {}",
+                    redact_url(&original_url)
+                );
+                return error_response(502, "Upstream host not found");
+            }
+            Err(SafeFetchError::TooManyRedirects | SafeFetchError::Request(_)) => {
+                return error_response(502, "Upstream request failed");
+            }
+        }
+    } else {
+        if validate_url_scheme_and_literal(&original_url, false).is_err() {
             log::warn!("Stream proxy: blocked request to private/local target");
             return error_response(403, "Target URL not allowed");
         }
-        Err(SafeFetchError::Unresolved) => {
-            log::warn!(
-                "Stream proxy: upstream host did not resolve for {}",
-                redact_url(&original_url)
+        false
+    };
+
+    let client = match get_or_create_proxy_client(
+        state.inner(),
+        accept_invalid_certs,
+        allow_private,
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(err) => {
+            log::error!(
+                "Stream proxy: failed to build HTTP client: {}",
+                err.into_message()
             );
-            return error_response(502, "Upstream host not found");
-        }
-        Err(SafeFetchError::TooManyRedirects | SafeFetchError::Request(_)) => {
-            return error_response(502, "Upstream request failed");
+            return error_response(502, "Upstream proxy unavailable");
         }
     };
+
     let user_agent_header = HeaderValue::from_str(&user_agent)
         .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
     let upstream_response =
-        match fetch_with_hop_validation_prechecked(&original_url, allow_private, |target| {
+        match fetch_with_hop_validation_guarded(&original_url, allow_private, false, |target| {
             let mut req_builder = client
                 .get(target)
                 .header(USER_AGENT, user_agent_header.clone())
@@ -716,61 +1054,76 @@ fn error_response(status: u16, message: &str) -> tauri::http::Response<Vec<u8>> 
 
 fn build_proxy_client(
     accept_invalid_certs: bool,
+    allow_private: bool,
+    with_cookie_store: bool,
     connect_timeout: std::time::Duration,
     read_timeout: std::time::Duration,
-) -> reqwest::Client {
-    reqwest::Client::builder()
+) -> Result<reqwest::Client, SafeFetchError> {
+    let mut builder = reqwest::Client::builder()
         .danger_accept_invalid_certs(accept_invalid_certs)
-        .cookie_store(true)
+        .cookie_store(with_cookie_store)
         // Redirects are followed manually in fetch_with_hop_validation so each
         // hop is re-checked against the private-network blocklist. Built-in
         // following would validate only the first URL.
         .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)
         .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .read_timeout(read_timeout);
+    if !allow_private {
+        builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
+    }
+    builder.build().map_err(SafeFetchError::Request)
 }
 
 async fn get_or_create_proxy_client(
     state: &AppState,
     accept_invalid_certs: bool,
-) -> reqwest::Client {
+    allow_private: bool,
+) -> Result<reqwest::Client, SafeFetchError> {
+    let key = (accept_invalid_certs, allow_private);
     let mut guard = state.proxy_client.lock().await;
-    if let Some((client, cached_accept_invalid)) = guard.as_ref()
-        && *cached_accept_invalid == accept_invalid_certs
-    {
-        return client.clone();
+    if let Some(client) = guard.get(&key) {
+        return Ok(client.clone());
     }
 
     let client = build_proxy_client(
         accept_invalid_certs,
+        allow_private,
+        true,
         PROXY_CONNECT_TIMEOUT,
         PROXY_BUFFERED_READ_TIMEOUT,
-    );
+    )?;
 
-    *guard = Some((client.clone(), accept_invalid_certs));
-    client
+    guard.insert(key, client.clone());
+    Ok(client)
 }
 
-fn get_or_create_streaming_client(state: &AppState, accept_invalid_certs: bool) -> reqwest::Client {
+/// Cached cookie-less streaming client for non-reconnecting `/stream` requests.
+/// Cookies are never shared across requests; redirect cookies are scoped
+/// locally in [`fetch_with_hop_validation_guarded`].
+fn get_or_create_streaming_client(
+    state: &AppState,
+    accept_invalid_certs: bool,
+    allow_private: bool,
+) -> Result<reqwest::Client, SafeFetchError> {
+    let key = (accept_invalid_certs, allow_private);
     if let Ok(guard) = state.streaming_client.read()
-        && let Some((client, cached_accept_invalid)) = guard.as_ref()
-        && *cached_accept_invalid == accept_invalid_certs
+        && let Some(client) = guard.get(&key)
     {
-        return client.clone();
+        return Ok(client.clone());
     }
 
     let client = build_proxy_client(
         accept_invalid_certs,
+        allow_private,
+        false,
         PROXY_CONNECT_TIMEOUT,
         PROXY_STARTUP_READ_TIMEOUT,
-    );
+    )?;
     if let Ok(mut guard) = state.streaming_client.write() {
-        *guard = Some((client.clone(), accept_invalid_certs));
+        guard.insert(key, client.clone());
     }
-    client
+    Ok(client)
 }
 
 fn format_chunk_header(mut len: usize, buf: &mut [u8; 20]) -> usize {
@@ -1521,9 +1874,13 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
     state_for_guard
         .streaming_proxy_alive
         .store(true, Ordering::Release);
+    let alive_guard = StreamingProxyAliveGuard {
+        state: state_for_guard,
+        port,
+    };
 
     tokio::spawn(async move {
-        let _alive_guard = StreamingProxyAliveGuard(state_for_guard);
+        let _alive_guard = alive_guard;
         loop {
             let (mut socket, _addr) = match listener.accept().await {
                 Ok(conn) => conn,
@@ -1570,24 +1927,33 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                     .map(|id| PlaybackTransport::new(Arc::clone(&host), id));
                 let url = request.url;
                 let reconnect = request.reconnect;
-                let allow_private = match classify_initial_upstream_url(&url, request.trusted).await
-                {
-                    Ok(allow) => allow,
-                    Err(SafeFetchError::Unresolved) => {
-                        log::warn!(
-                            "[StreamProxy] Upstream host did not resolve for {}",
-                            redact_url(&url)
-                        );
-                        let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 23\r\n\r\nUpstream host not found";
-                        let _ = socket.write_all(response.as_bytes()).await;
-                        return;
+                let allow_private = if request.trusted || request.remux {
+                    match classify_initial_upstream_url(&url, request.trusted).await {
+                        Ok(allow) => allow,
+                        Err(SafeFetchError::Unresolved) => {
+                            log::warn!(
+                                "[StreamProxy] Upstream host did not resolve for {}",
+                                redact_url(&url)
+                            );
+                            let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 23\r\n\r\nUpstream host not found";
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            return;
+                        }
+                        Err(_) => {
+                            log::warn!("[StreamProxy] Blocked request to private/local target");
+                            let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 22\r\n\r\nTarget URL not allowed";
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            return;
+                        }
                     }
-                    Err(_) => {
+                } else {
+                    if validate_url_scheme_and_literal(&url, false).is_err() {
                         log::warn!("[StreamProxy] Blocked request to private/local target");
                         let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 22\r\n\r\nTarget URL not allowed";
                         let _ = socket.write_all(response.as_bytes()).await;
                         return;
                     }
+                    false
                 };
 
                 if log::log_enabled!(log::Level::Info) {
@@ -1677,22 +2043,40 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                 }
 
                 // Non-reconnecting requests (such as ffprobe/ffmpeg probes)
-                // reuse a cached streaming client to avoid reloading TLS CA
-                // roots per request. Reconnecting playback sessions keep an
-                // isolated cookie jar across upstream reconnects.
-                let client = if reconnect {
+                // reuse a cached cookie-less streaming client (with connect-time
+                // PublicOnlyDnsResolver when !allow_private) and carry redirect
+                // cookies locally per request. Reconnecting playback sessions
+                // build an isolated per-session client with its own cookie jar.
+                let client_result = if reconnect {
                     build_proxy_client(
                         accept_invalid_certs,
+                        allow_private,
+                        true,
                         PROXY_CONNECT_TIMEOUT,
                         PROXY_STARTUP_READ_TIMEOUT,
                     )
                 } else {
-                    get_or_create_streaming_client(state, accept_invalid_certs)
+                    get_or_create_streaming_client(state, accept_invalid_certs, allow_private)
+                };
+                let client = match client_result {
+                    Ok(client) => client,
+                    Err(err) => {
+                        log::error!(
+                            "[StreamProxy] Failed to build upstream client for {}: {}",
+                            redact_url(&url),
+                            err.into_message()
+                        );
+                        let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 24\r\n\r\nUpstream proxy unavailable";
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        return;
+                    }
                 };
 
-                let response = match fetch_with_hop_validation_prechecked(
+                let carry_redirect_cookies = !reconnect;
+                let response = match fetch_with_hop_validation_guarded(
                     &url,
                     allow_private,
+                    carry_redirect_cookies,
                     |target| client.get(target).header(USER_AGENT, user_agent.clone()),
                 )
                 .await
@@ -1856,9 +2240,12 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                             telemetry.record("proxy_reconnect");
                             telemetry.flush();
                         }
-                        match fetch_with_hop_validation(&url, allow_private, |target| {
-                            client.get(target).header(USER_AGENT, user_agent.clone())
-                        })
+                        match fetch_with_hop_validation_guarded(
+                            &url,
+                            allow_private,
+                            false,
+                            |target| client.get(target).header(USER_AGENT, user_agent.clone()),
+                        )
                         .await
                         {
                             Ok(next_response) if next_response.status().is_success() => {
@@ -2513,7 +2900,8 @@ segment.ts
             },
         ];
         let (url, server_handle) = spawn_chunked_upstream(chunks, Duration::ZERO).await;
-        let client = build_proxy_client(false, Duration::from_secs(1), read_timeout);
+        let client = build_proxy_client(false, true, true, Duration::from_secs(1), read_timeout)
+            .expect("client should build");
         let response = client
             .get(&url)
             .send()
@@ -2547,7 +2935,14 @@ segment.ts
         }];
         let (url, server_handle) =
             spawn_delayed_chunked_upstream(initial_delay, chunks, Duration::from_millis(150)).await;
-        let client = build_proxy_client(false, Duration::from_secs(1), Duration::from_secs(1));
+        let client = build_proxy_client(
+            false,
+            true,
+            true,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .expect("client should build");
         let started = Instant::now();
         let response = client
             .get(&url)
@@ -2583,7 +2978,8 @@ segment.ts
             delay_after: Duration::ZERO,
         }];
         let (url, server_handle) = spawn_chunked_upstream(chunks, Duration::from_millis(250)).await;
-        let client = build_proxy_client(false, Duration::from_secs(1), read_timeout);
+        let client = build_proxy_client(false, true, true, Duration::from_secs(1), read_timeout)
+            .expect("client should build");
         let response = client
             .get(&url)
             .send()
@@ -2617,7 +3013,14 @@ segment.ts
             Duration::ZERO,
         )
         .await;
-        let client = build_proxy_client(false, Duration::from_secs(1), Duration::from_secs(1));
+        let client = build_proxy_client(
+            false,
+            true,
+            true,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .expect("client should build");
         let first_response = client.get(&first_url).send().await.unwrap();
         let second_response = client.get(&second_url).send().await.unwrap();
         let mut downstream = Vec::new();
@@ -2990,9 +3393,142 @@ segment.ts
         let url = format!("http://{addr}/start");
         // Simulate an already-validated initial URL with allow_private = false;
         // hop 1 redirects to loopback and MUST still be blocked.
-        let err = fetch_with_hop_validation_prechecked(&url, false, |target| client.get(target))
+        let err = fetch_with_hop_validation_guarded(&url, false, true, |target| client.get(target))
             .await
             .expect_err("redirect to private IP must be blocked on hop >= 1");
         assert!(matches!(err, SafeFetchError::Blocked));
+    }
+
+    #[tokio::test]
+    async fn streaming_client_isolates_cookies_across_requests_but_forwards_within_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_cookies = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen_s = Arc::clone(&seen_cookies);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen_s);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let cookie = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("cookie")
+                            .then(|| v.trim().to_string())
+                    });
+                    seen.lock().unwrap().push((path.clone(), cookie));
+
+                    if path == "/acct-a" {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: /acct-a-target\r\nSet-Cookie: sid=acctA; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let state = AppState::new();
+        let client = get_or_create_streaming_client(&state, false, true)
+            .expect("streaming client should build");
+
+        // Request 1 (Account A): 302 sets `sid=acctA` -> redirect target MUST receive it.
+        let r1 = fetch_with_hop_validation_guarded(
+            &format!("http://{addr}/acct-a"),
+            true,
+            true,
+            |target| client.get(target),
+        )
+        .await
+        .expect("acct-a request should succeed");
+        assert_eq!(r1.status().as_u16(), 200);
+
+        // Request 2 (Account B) on the SAME cached streaming client: MUST NOT receive `sid=acctA`.
+        let r2 = fetch_with_hop_validation_guarded(
+            &format!("http://{addr}/acct-b"),
+            true,
+            true,
+            |target| client.get(target),
+        )
+        .await
+        .expect("acct-b request should succeed");
+        assert_eq!(r2.status().as_u16(), 200);
+
+        server.abort();
+        let log = seen_cookies.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                ("/acct-a".to_string(), None),
+                ("/acct-a-target".to_string(), Some("sid=acctA".to_string())),
+                ("/acct-b".to_string(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn public_only_dns_resolver_blocks_localhost_at_connect_time() {
+        let client = build_proxy_client(
+            false,
+            false,
+            false,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .expect("guarded client should build");
+        let err = fetch_with_hop_validation_guarded(
+            "http://localhost:9/live.ts",
+            false,
+            true,
+            |target| client.get(target),
+        )
+        .await
+        .expect_err("localhost must be blocked");
+        assert!(matches!(err, SafeFetchError::Blocked));
+
+        // Direct resolver check against `localhost` also returns BlockedPrivateAddressError.
+        use reqwest::dns::Resolve;
+        let resolver = PublicOnlyDnsResolver;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        let resolve_err = resolver
+            .resolve(name)
+            .await
+            .err()
+            .expect("localhost should be rejected by PublicOnlyDnsResolver");
+        assert!(resolve_err.to_string().contains(BLOCKED_DNS_ERROR_MARKER));
+    }
+
+    #[test]
+    fn old_alive_guard_drop_does_not_clobber_replacement_port() {
+        let state = AppState::new();
+        state.streaming_proxy_port.store(41001, Ordering::Release);
+        state.streaming_proxy_alive.store(true, Ordering::Release);
+        let old_guard = StreamingProxyAliveGuard {
+            state: Arc::clone(&state),
+            port: 41001,
+        };
+
+        // Simulate restart publishing a replacement port before old task drops.
+        state.streaming_proxy_port.store(41002, Ordering::Release);
+        state.streaming_proxy_alive.store(true, Ordering::Release);
+        drop(old_guard);
+
+        assert_eq!(state.streaming_proxy_port.load(Ordering::Acquire), 41002);
+        assert!(state.streaming_proxy_alive.load(Ordering::Acquire));
     }
 }

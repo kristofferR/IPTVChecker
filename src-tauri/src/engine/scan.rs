@@ -598,6 +598,30 @@ async fn probe_over_one_connection(
                 crate::models::scan_log::cap_diagnostics_output(diag.diagnostics_output),
             );
 
+            // If an artifact output (e.g. screenshot on an audio-only stream)
+            // aborted combined profiling early, fall back to standalone bitrate
+            // profiling so we don't lose or corrupt bitrate/freeze metrics.
+            if profile_bitrate_flag
+                && diag.bitrate_aborted_early
+                && has_tracks
+                && !dispatcharr_single_pass
+                && !cancel.is_cancelled()
+                && let Ok(profile) = ffmpeg::profile_bitrate(
+                    host,
+                    target_url,
+                    Some(channel_url),
+                    user_agent,
+                    ffmpeg_bitrate_timeout_secs,
+                    cancel,
+                )
+                .await
+            {
+                if let Some(kbps) = profile.bitrate_kbps {
+                    shared.video_bitrate = Some(format!("{kbps} kbps"));
+                }
+                shared.frozen_video = profile.frozen_video && !shared.audio_only;
+            }
+
             let png_fallback_result = if diag.screenshot_path.is_none()
                 && want_screenshot
                 && !dispatcharr_single_pass
@@ -755,47 +779,47 @@ async fn probe_in_parallel(
 
     let run_bitrate = ffprobe_ok && profile_bitrate_flag && ffmpeg_ok;
     let use_combined_ffmpeg = ffmpeg_ok && (run_bitrate || sample_clip_secs.is_some());
+    let combined_diag_timeout = if run_bitrate {
+        ffmpeg_bitrate_timeout_secs
+    } else if want_screenshot {
+        ffprobe_timeout_secs.max(MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS)
+    } else {
+        ffprobe_timeout_secs
+    };
+    let run_combined_once = || async {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let clip_guard = match sample_clip_secs {
+            Some(_) => Some(clip_write_lock.lock().await),
+            None => None,
+        };
+        let effective_clip_secs = sample_clip_secs
+            .filter(|_| screenshots_dir.is_some_and(|dir| ctx.has_space_for_clip(dir)));
+        let result = ffmpeg::run_combined_diagnostics(
+            host,
+            target_url,
+            Some(channel_url),
+            user_agent,
+            screenshots_dir.map_or("", String::as_str),
+            screenshot_file_name,
+            screenshot_format,
+            want_screenshot,
+            effective_clip_secs,
+            run_bitrate,
+            combined_diag_timeout,
+            cancel,
+        )
+        .await;
+        drop(clip_guard);
+        result
+    };
 
-    let (first_probe, screenshot_result, combined_media) = if use_combined_ffmpeg {
+    let (first_probe, screenshot_result, mut combined_media) = if use_combined_ffmpeg {
         // Fold screenshot + sample clip + bitrate/freeze profiling into ONE
         // ffmpeg pass running alongside ffprobe, eliminating 1-2 extra
         // upstream connections and overlapping bitrate sampling with probing.
-        let diag_timeout = if run_bitrate {
-            ffmpeg_bitrate_timeout_secs
-        } else if want_screenshot {
-            ffprobe_timeout_secs.max(MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS)
-        } else {
-            ffprobe_timeout_secs
-        };
-        let combined_fut = async {
-            if cancel.is_cancelled() {
-                return Err(AppError::Cancelled);
-            }
-            let clip_guard = match sample_clip_secs {
-                Some(_) => Some(clip_write_lock.lock().await),
-                None => None,
-            };
-            let effective_clip_secs = sample_clip_secs
-                .filter(|_| screenshots_dir.is_some_and(|dir| ctx.has_space_for_clip(dir)));
-            let result = ffmpeg::run_combined_diagnostics(
-                host,
-                target_url,
-                Some(channel_url),
-                user_agent,
-                screenshots_dir.map_or("", String::as_str),
-                screenshot_file_name,
-                screenshot_format,
-                want_screenshot,
-                effective_clip_secs,
-                run_bitrate,
-                diag_timeout,
-                cancel,
-            )
-            .await;
-            drop(clip_guard);
-            result
-        };
-        let (first_probe, combined_res) = tokio::join!(probe_once(), combined_fut);
+        let (first_probe, combined_res) = tokio::join!(probe_once(), run_combined_once());
         (first_probe, Ok(None), Some(combined_res))
     } else {
         let screenshot_fut = async {
@@ -840,6 +864,9 @@ async fn probe_in_parallel(
     }
     shared.probe_error_reason = probe_failure;
 
+    let probe_found_tracks = probe_result.as_ref().is_some_and(|snapshot| {
+        snapshot.track_presence.has_audio || snapshot.track_presence.has_video
+    });
     if let Some(snapshot) = probe_result {
         shared.audio_only = snapshot.track_presence.has_audio && !snapshot.track_presence.has_video;
         if let Some(info) = snapshot.video_info
@@ -870,15 +897,68 @@ async fn probe_in_parallel(
         );
     }
 
+    // In mixed playlists where a provider still enforces a 1-connection limit,
+    // the concurrent combined ffmpeg pass can lose the connection race to
+    // ffprobe and fail to open the stream. Now that ffprobe has closed its
+    // connection, retry the combined pass once sequentially.
+    if let Some(ref combined_res) = combined_media {
+        let combined_open_failed = match combined_res {
+            Err(AppError::Cancelled) => false,
+            Err(_) => true,
+            Ok(diag) => diag.input_error_reason.is_some(),
+        };
+        if combined_open_failed && probe_found_tracks && !cancel.is_cancelled() {
+            log::debug!(
+                "Retrying combined ffmpeg diagnostics sequentially after ffprobe for {}",
+                stream_proxy::redact_url(target_url)
+            );
+            combined_media = Some(run_combined_once().await);
+        }
+    }
+
     if let Some(combined_result) = combined_media {
         match combined_result {
             Ok(diag) => {
                 if run_bitrate {
-                    shared.video_bitrate = Some(
-                        diag.profiled_bitrate_kbps
-                            .map_or_else(|| "N/A".to_string(), |kbps| format!("{kbps} kbps")),
-                    );
-                    shared.frozen_video = diag.frozen_video && !shared.audio_only;
+                    if diag.bitrate_aborted_early
+                        && (diag.track_presence.has_audio
+                            || diag.track_presence.has_video
+                            || probe_found_tracks)
+                        && !cancel.is_cancelled()
+                    {
+                        match ffmpeg::profile_bitrate(
+                            host,
+                            target_url,
+                            Some(channel_url),
+                            user_agent,
+                            ffmpeg_bitrate_timeout_secs,
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok(profile) => {
+                                shared.video_bitrate = Some(profile.bitrate_kbps.map_or_else(
+                                    || "N/A".to_string(),
+                                    |kbps| format!("{kbps} kbps"),
+                                ));
+                                shared.frozen_video = profile.frozen_video && !shared.audio_only;
+                            }
+                            Err(AppError::Cancelled) => {}
+                            Err(err) => {
+                                log::warn!(
+                                    "Standalone bitrate fallback failed for {}: {}",
+                                    stream_proxy::redact_url(target_url),
+                                    err
+                                );
+                            }
+                        }
+                    } else {
+                        shared.video_bitrate = Some(
+                            diag.profiled_bitrate_kbps
+                                .map_or_else(|| "N/A".to_string(), |kbps| format!("{kbps} kbps")),
+                        );
+                        shared.frozen_video = diag.frozen_video && !shared.audio_only;
+                    }
                 }
                 if format_bitrate_kbps.is_none() {
                     format_bitrate_kbps = diag.format_bitrate_kbps;
@@ -4915,5 +4995,159 @@ mod tests {
         assert_eq!(actual_log.channel_index, channel.index);
         assert_eq!(actual_log.channel_name, channel.name);
         assert_eq!(actual_log.channel_url, channel.url);
+    }
+
+    #[tokio::test]
+    async fn probe_in_parallel_retries_combined_ffmpeg_after_single_connection_rejection() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir =
+            std::env::temp_dir().join(format!("iptv-single-conn-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host =
+            crate::engine::host::HeadlessHost::new(dir.clone(), serde_json::Map::new(), |_, _| {});
+        let (ffmpeg_ok, ffprobe_ok) = ffmpeg::check_availability(&host).await;
+        if !ffmpeg_ok || !ffprobe_ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // Generate a tiny real MPEG-TS clip with bundled ffmpeg.
+        let ffmpeg_bin = ffmpeg::resolve_binary(&host, "ffmpeg");
+        let ts_out = std::process::Command::new(&ffmpeg_bin)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=160x120:rate=25",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "mpeg2video",
+                "-c:a",
+                "mp2",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ])
+            .output()
+            .expect("ffmpeg generates synthetic TS");
+        assert!(ts_out.status.success() && !ts_out.stdout.is_empty());
+        let ts_bytes = Arc::new(ts_out.stdout);
+
+        // Server that allows strictly ONE active connection at a time (holding
+        // the first connection open briefly so the concurrent ffmpeg pass gets
+        // HTTP 503, then succeeding on the sequential retry after ffprobe ends).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicBool::new(false));
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let active_s = Arc::clone(&active);
+        let rejected_s = Arc::clone(&rejected);
+        let ts_s = Arc::clone(&ts_bytes);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let active = Arc::clone(&active_s);
+                let rejected = Arc::clone(&rejected_s);
+                let ts = Arc::clone(&ts_s);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    if active.swap(true, Ordering::AcqRel) {
+                        rejected.fetch_add(1, Ordering::Relaxed);
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    // Hold slot briefly so the concurrent peer collides while active.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ts.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&ts).await;
+                    let _ = socket.shutdown().await;
+                    active.store(false, Ordering::Release);
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/live/single_slot.ts");
+        let cancel = CancellationToken::new();
+        let client = reqwest::Client::new();
+        let diagnostics_semaphore = Arc::new(Semaphore::new(2));
+        let clip_write_lock = tokio::sync::Mutex::new(());
+        let ctx = SharedCheckContext {
+            host: &host,
+            client: &client,
+            timeout: 5.0,
+            retries: 1,
+            retry_backoff: RetryBackoff::None,
+            extended_timeout: None,
+            user_agent: "IPTVCheckerTests/1.0",
+            cancel: &cancel,
+            proxy_list: &None,
+            test_geoblock: false,
+            ffmpeg_ok,
+            ffprobe_ok,
+            profile_bitrate_flag: true,
+            ffprobe_timeout_secs: 8.0,
+            ffmpeg_bitrate_timeout_secs: 18.0,
+            low_fps_threshold: 23.0,
+            min_video_bitrate_kbps: None,
+            screenshot_format: ScreenshotFormat::Webp,
+            low_space_threshold_gb: 0.0,
+            diagnostics_semaphore: &diagnostics_semaphore,
+            clip_write_lock: &clip_write_lock,
+            single_connection_mode: false,
+            prune_superseded_clips: false,
+        };
+        let shots_dir = dir.to_string_lossy().to_string();
+        let probe = ProbeTarget {
+            channel_url: &url,
+            target_url: &url,
+            dispatcharr_single_pass: false,
+            want_screenshot: true,
+            sample_clip_secs: None,
+            screenshots_dir: Some(&shots_dir),
+            screenshot_file_name: "single-slot-test",
+        };
+        let mut shared = make_shared_result();
+        let permit = diagnostics_semaphore.clone().acquire_owned().await.ok();
+        let _ = probe_in_parallel(&ctx, &probe, &mut shared, &diagnostics_semaphore, permit).await;
+
+        server.abort();
+        assert!(
+            rejected.load(Ordering::Relaxed) >= 1,
+            "expected concurrent probe/ffmpeg collision against single-connection server"
+        );
+        assert!(
+            shared.codec.is_some(),
+            "ffprobe metadata should be populated"
+        );
+        assert!(
+            shared.screenshot_path.is_some(),
+            "sequential retry should capture screenshot after 503 collision, got error: {:?}",
+            shared.screenshot_error_reason
+        );
+        assert!(
+            shared.video_bitrate.as_deref().is_some_and(|v| v != "N/A"),
+            "sequential retry should recover bitrate profile, got: {:?}",
+            shared.video_bitrate
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
