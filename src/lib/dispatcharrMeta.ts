@@ -287,3 +287,59 @@ export function loadDispatcharrModule(): Promise<DispatcharrModule> {
   }
   return dispatcharrModulePromise;
 }
+
+export type DispatcharrScanLinkResult<TState> =
+  | { kind: "ok"; linked: number[] | null; freshState: TState }
+  | { kind: "stale" }
+  | { kind: "load_failed"; error: unknown };
+
+/**
+ * Loads the full Dispatcharr module for a scan and revalidates the committed
+ * playlist and scan guards against fresh store state after the async import.
+ */
+export async function resolveDispatcharrLinkedForScan<
+  TState extends {
+    playlist: PlaylistPreview | null;
+    resultChunks: ResultChunks;
+    dispatcharrOrders: Record<number, number[]>;
+    scanState: string;
+    archiveVerifyRun: unknown;
+    archiveGuideTestRunning: boolean;
+    runningArchiveProbeCount: number;
+    sampleCaptureActive: boolean;
+  },
+>(options: {
+  initialSourceIdentity: string | null;
+  getState: () => TState;
+  isScanActive: (scanState: TState["scanState"]) => boolean;
+  loadModule?: () => Promise<Pick<DispatcharrModule, "dispatcharrLinkedIndices">>;
+}): Promise<DispatcharrScanLinkResult<TState>> {
+  const load = options.loadModule ?? loadDispatcharrModule;
+  let mod: Pick<DispatcharrModule, "dispatcharrLinkedIndices">;
+  try {
+    mod = await load();
+  } catch (error) {
+    return { kind: "load_failed", error };
+  }
+
+  const freshState = options.getState();
+  const freshIdentity = freshState.playlist
+    ? (freshState.playlist.source_identity ?? freshState.playlist.file_path)
+    : null;
+  if (
+    !freshState.playlist ||
+    freshIdentity !== options.initialSourceIdentity ||
+    options.isScanActive(freshState.scanState) ||
+    freshState.archiveVerifyRun != null ||
+    freshState.archiveGuideTestRunning ||
+    freshState.runningArchiveProbeCount > 0 ||
+    freshState.sampleCaptureActive
+  ) {
+    return { kind: "stale" };
+  }
+
+  const linked = hasDispatcharrSource(freshState.playlist, freshState.resultChunks)
+    ? mod.dispatcharrLinkedIndices(freshState.resultChunks, freshState.dispatcharrOrders)
+    : null;
+  return { kind: "ok", linked, freshState };
+}

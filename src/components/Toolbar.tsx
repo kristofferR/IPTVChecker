@@ -65,6 +65,7 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
   onOpenDispatcharr,
   onManageSavedPlaylists,
   onOpenSettings,
+  onRetryToolbar,
 }: Pick<
   ToolbarProps,
   | "onOpen"
@@ -74,7 +75,9 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
   | "onOpenDispatcharr"
   | "onManageSavedPlaylists"
   | "onOpenSettings"
->) {
+> & {
+  onRetryToolbar?: () => void;
+}) {
   const platform = useAppStore((s) => s.platform);
   const showHeaderButtonText = useAppStore((s) => s.settings.show_header_button_text);
   const openMenuRef = useRef<HTMLDivElement | null>(null);
@@ -356,6 +359,16 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
             <IconSettings className="w-[22px] h-[22px]" />
             {showButtonText && t("toolbar.settings")}
           </button>
+
+          {onRetryToolbar && (
+            <button
+              type="button"
+              onClick={onRetryToolbar}
+              className="px-2.5 py-1 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+            >
+              {t("app.errorBoundary.tryAgain")}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -386,7 +399,18 @@ export const Toolbar = memo(function Toolbar(props: ToolbarProps) {
       componentProps={props}
       featureName="ToolbarFull"
       suspenseFallback={fallback}
-      errorFallback={fallback}
+      errorFallback={(retry) => (
+        <StartScreenToolbar
+          onOpen={props.onOpen}
+          onOpenFolder={props.onOpenFolder}
+          onOpenUrl={props.onOpenUrl}
+          onOpenXtream={props.onOpenXtream}
+          onOpenDispatcharr={props.onOpenDispatcharr}
+          onManageSavedPlaylists={props.onManageSavedPlaylists}
+          onOpenSettings={props.onOpenSettings}
+          onRetryToolbar={retry}
+        />
+      )}
     />
   );
 });
