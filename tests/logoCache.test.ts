@@ -5,6 +5,7 @@ import {
   MAX_CONCURRENT_LOGO_LOADS,
   resetLogoCacheForTests,
   setLogoLoadTimeoutMsForTests,
+  setLogoRetryCooldownMsForTests,
   setLogoScrolling,
   subscribeToLogo,
 } from "../src/lib/logoCache";
@@ -199,30 +200,40 @@ describe("logoCache", () => {
     for (const unsub of unsubs) unsub();
   });
 
-  test("stalled fetches and hung decode() time out, release slots once, and unblock queued URLs", async () => {
+  test("stalled fetches revert to idle with retry cooldown and hung decode() after onload settles ready", async () => {
     setLogoLoadTimeoutMsForTests(25);
+    setLogoRetryCooldownMsForTests(40);
     holdDecode = true;
 
+    let slot0Notifies = 0;
     const unsubs: Array<() => void> = [];
     const total = MAX_CONCURRENT_LOGO_LOADS + 2;
     for (let i = 0; i < total; i += 1) {
-      unsubs.push(subscribeToLogo(`https://logos.example.invalid/stall-${i}.png`, () => {}));
+      unsubs.push(
+        subscribeToLogo(`https://logos.example.invalid/stall-${i}.png`, () => {
+          if (i === 0) slot0Notifies += 1;
+        }),
+      );
     }
 
     expect(totalStarted).toBe(MAX_CONCURRENT_LOGO_LOADS);
     expect(getLogoCacheStateForTests().activeLoadCount).toBe(MAX_CONCURRENT_LOGO_LOADS);
     expect(getLogoCacheStateForTests().queuedCount).toBe(2);
 
-    // Trigger onload on slot 0 so its decode() hangs; leave slots 1..5 stalled before onload.
+    // Trigger onload on slot 0 so only its decode() hangs; leave slots 1..5 stalled before onload.
     const stalledBatch = pendingLoads.splice(0, pendingLoads.length);
     stalledBatch[0].succeed();
 
     // Wait for timeout to fire and unblock the queued 2 URLs.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 45));
 
-    // All 6 stalled images aborted and transitioned to error; the 2 queued URLs started.
-    for (let i = 0; i < MAX_CONCURRENT_LOGO_LOADS; i += 1) {
-      expect(getLogoStatus(`https://logos.example.invalid/stall-${i}.png`)).toBe("error");
+    // Slot 0 already completed onload, so decode() timeout resolves it as "ready" and notifies once.
+    expect(getLogoStatus("https://logos.example.invalid/stall-0.png")).toBe("ready");
+    expect(slot0Notifies).toBe(1);
+
+    // Slots 1..5 timed out during fetch: aborted, reverted to "idle" (not terminal "error"), slots freed.
+    for (let i = 1; i < MAX_CONCURRENT_LOGO_LOADS; i += 1) {
+      expect(getLogoStatus(`https://logos.example.invalid/stall-${i}.png`)).toBe("idle");
       expect(stalledBatch[i].image.src).toBe("");
     }
     expect(totalStarted).toBe(total);
@@ -232,8 +243,8 @@ describe("logoCache", () => {
     stalledBatch[0].resolveDecode();
     stalledBatch[1].succeed();
     await Promise.resolve();
-    expect(getLogoStatus("https://logos.example.invalid/stall-0.png")).toBe("error");
-    expect(getLogoStatus("https://logos.example.invalid/stall-1.png")).toBe("error");
+    expect(slot0Notifies).toBe(1);
+    expect(getLogoStatus("https://logos.example.invalid/stall-1.png")).toBe("idle");
 
     // Finish the 2 unblocked queued loads normally.
     holdDecode = false;
@@ -250,6 +261,30 @@ describe("logoCache", () => {
     ).toBe("ready");
     expect(getLogoCacheStateForTests().activeLoadCount).toBe(0);
 
+    // Remounting slot 1 while still within retry cooldown must not start a new fetch yet.
+    unsubs[1]();
+    const duringCooldownUnsub = subscribeToLogo(
+      "https://logos.example.invalid/stall-1.png",
+      () => {},
+    );
+    expect(totalStarted).toBe(total);
+    duringCooldownUnsub();
+
+    // After cooldown expires, remounting slot 1 retries cleanly and transitions to "ready".
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    let retryNotifies = 0;
+    const afterCooldownUnsub = subscribeToLogo("https://logos.example.invalid/stall-1.png", () => {
+      retryNotifies += 1;
+    });
+    expect(totalStarted).toBe(total + 1);
+    expect(pendingLoads.length).toBe(1);
+    pendingLoads.pop()?.succeed();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getLogoStatus("https://logos.example.invalid/stall-1.png")).toBe("ready");
+    expect(retryNotifies).toBe(1);
+
+    afterCooldownUnsub();
     for (const unsub of unsubs) unsub();
   });
 

@@ -7,17 +7,20 @@ interface LogoCacheEntry {
   listeners: Set<() => void>;
   inFlight: boolean;
   queued: boolean;
+  retryAfter: number;
 }
 
 const LOGO_CACHE_LIMIT = 4096;
 export const MAX_CONCURRENT_LOGO_LOADS = 6;
 const DEFAULT_LOGO_LOAD_TIMEOUT_MS = 12_000;
+const DEFAULT_LOGO_RETRY_COOLDOWN_MS = 15_000;
 
 const logoCache = new Map<string, LogoCacheEntry>();
 const pendingQueue = new Set<string>();
 let activeLoadCount = 0;
 let scrollDeferCount = 0;
 let logoLoadTimeoutMs = DEFAULT_LOGO_LOAD_TIMEOUT_MS;
+let logoRetryCooldownMs = DEFAULT_LOGO_RETRY_COOLDOWN_MS;
 
 function notify(entry: LogoCacheEntry): void {
   for (const listener of entry.listeners) {
@@ -54,6 +57,7 @@ function getOrCreateLogoEntry(url: string): LogoCacheEntry {
     listeners: new Set(),
     inFlight: false,
     queued: false,
+    retryAfter: 0,
   };
   logoCache.set(url, next);
   evictLogoCacheEntries();
@@ -68,6 +72,7 @@ function startLogoLoad(url: string, entry: LogoCacheEntry): void {
   // Transition silently to "loading": ChannelLogo renders the identical fallback
   // for "idle" and "loading", so notifying here would cause a redundant render.
   entry.status = "loading";
+  entry.retryAfter = 0;
   entry.inFlight = true;
   activeLoadCount += 1;
 
@@ -76,9 +81,14 @@ function startLogoLoad(url: string, entry: LogoCacheEntry): void {
   image.referrerPolicy = "no-referrer";
 
   let settled = false;
+  let loadTriggered = false;
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
-  const settle = (nextStatus: "ready" | "error", abortImage = false) => {
+  const settle = (
+    nextStatus: "idle" | "ready" | "error",
+    abortImage = false,
+    shouldNotify = true,
+  ) => {
     if (settled) return;
     settled = true;
     if (timeoutId !== null) {
@@ -93,16 +103,25 @@ function startLogoLoad(url: string, entry: LogoCacheEntry): void {
     entry.status = nextStatus;
     entry.inFlight = false;
     activeLoadCount = Math.max(0, activeLoadCount - 1);
-    notify(entry);
+    if (shouldNotify) {
+      notify(entry);
+    }
     evictLogoCacheEntries();
     pumpLogoQueue();
   };
 
   timeoutId = setTimeout(() => {
-    settle("error", true);
+    if (loadTriggered) {
+      // Image already loaded; treat a hung decode() like a rejected decode().
+      settle("ready", false, true);
+      return;
+    }
+    // Transient network stall: revert to "idle" with a short cooldown so a
+    // later remount after provider recovery retries cleanly.
+    entry.retryAfter = Date.now() + logoRetryCooldownMs;
+    settle("idle", true, false);
   }, logoLoadTimeoutMs);
 
-  let loadTriggered = false;
   const onLoaded = async () => {
     if (loadTriggered || settled) return;
     loadTriggered = true;
@@ -115,14 +134,14 @@ function startLogoLoad(url: string, entry: LogoCacheEntry): void {
     } catch {
       // Browsers can reject decode() for already-decoded or SVG images.
     }
-    settle("ready");
+    settle("ready", false, true);
   };
 
   image.onload = () => {
     void onLoaded();
   };
   image.onerror = () => {
-    settle("error");
+    settle("error", false, true);
   };
   image.src = url;
   if (!settled && image.complete && image.naturalWidth > 0) {
@@ -165,7 +184,8 @@ function enqueueLogoEntry(url: string, entry: LogoCacheEntry): void {
     entry.status === "error" ||
     entry.inFlight ||
     entry.queued ||
-    entry.listeners.size === 0
+    entry.listeners.size === 0 ||
+    entry.retryAfter > Date.now()
   ) {
     return;
   }
@@ -229,6 +249,11 @@ export function setLogoLoadTimeoutMsForTests(ms: number): void {
   logoLoadTimeoutMs = ms;
 }
 
+/** Test-only retry cooldown configuration for deterministic recovery tests. */
+export function setLogoRetryCooldownMsForTests(ms: number): void {
+  logoRetryCooldownMs = ms;
+}
+
 /** Test-only reset for isolating unit tests and benchmarks. */
 export function resetLogoCacheForTests(): void {
   logoCache.clear();
@@ -236,6 +261,7 @@ export function resetLogoCacheForTests(): void {
   activeLoadCount = 0;
   scrollDeferCount = 0;
   logoLoadTimeoutMs = DEFAULT_LOGO_LOAD_TIMEOUT_MS;
+  logoRetryCooldownMs = DEFAULT_LOGO_RETRY_COOLDOWN_MS;
 }
 
 /** Test-only inspection helper. */
