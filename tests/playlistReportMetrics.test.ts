@@ -83,6 +83,25 @@ describe("quickselectMedianInPlace", () => {
       expect(actual).toBe(expected);
     }
   });
+
+  test("stays linear and exact on adversarial rise-then-fall latency arrays", () => {
+    const n = 40_000;
+    const riseThenFall = new Array<number>(n);
+    const half = n / 2;
+    for (let i = 0; i < half; i += 1) {
+      riseThenFall[i] = i;
+      riseThenFall[n - 1 - i] = i;
+    }
+
+    const expected = referenceMedian(riseThenFall);
+    const start = performance.now();
+    const actual = quickselectMedianInPlace(riseThenFall);
+    const elapsedMs = performance.now() - start;
+
+    expect(actual).toBe(expected);
+    // Introselect must stay well under quadratic runtime even on 40k rise-then-fall.
+    expect(elapsedMs).toBeLessThan(100);
+  });
 });
 
 describe("computePlaylistReportMetrics", () => {
@@ -136,5 +155,33 @@ describe("computePlaylistReportMetrics", () => {
     expect(withoutScore.liveScore).toBeNull();
     expect(withoutScore.latencyStats).toEqual(fromChunks.latencyStats);
     expect(withoutScore.quality).toEqual(fromChunks.quality);
+  });
+
+  test("preserves exact JS trim() semantics for Unicode whitespace in tvg_id and codec", () => {
+    const unicodeResults = [
+      makeResult(0, { tvg_id: "\uFEFF", codec: "\u00A0H264\u00A0" }),
+      makeResult(1, { tvg_id: "\u00A0\uFEFF", codec: "H264" }),
+      makeResult(2, { tvg_id: "\uFEFFvalid-epg", codec: "\uFEFFHEVC\uFEFF" }),
+    ];
+
+    const metrics = computePlaylistReportMetrics(unicodeResults, unicodeResults.length, true);
+    // "\u00A0H264\u00A0" must collapse into "H264" (count 2) and "\uFEFFHEVC\uFEFF" into "HEVC" (count 1).
+    expect(metrics.quality.codecEntries).toEqual([
+      ["H264", 2],
+      ["HEVC", 1],
+    ]);
+
+    // BOM-only and NBSP-only tvg_id must not count toward EPG coverage (only 1 of 3 covered).
+    // aliveRatio = 1 (0.6), diversity = 3/20 = 0.15 (0.03), epgCoverage = 1/3 (0.06667) -> content = 7.0
+    const expectedWithoutEpgOnBom = computePlaylistReportMetrics(
+      [
+        makeResult(0, { tvg_id: "", codec: "H264" }),
+        makeResult(1, { tvg_id: "", codec: "H264" }),
+        makeResult(2, { tvg_id: "valid-epg", codec: "HEVC" }),
+      ],
+      3,
+      true,
+    );
+    expect(metrics.liveScore).toEqual(expectedWithoutEpgOnBom.liveScore);
   });
 });

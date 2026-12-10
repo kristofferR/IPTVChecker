@@ -3,63 +3,75 @@ import {
   getLogoCacheStateForTests,
   getLogoStatus,
   MAX_CONCURRENT_LOGO_LOADS,
-  requestLogoLoad,
   resetLogoCacheForTests,
+  setLogoLoadTimeoutMsForTests,
   setLogoScrolling,
   subscribeToLogo,
 } from "../src/lib/logoCache";
 
 interface PendingLoad {
   url: string;
+  image: MockImage;
   succeed: () => void;
   fail: () => void;
+  resolveDecode: () => void;
+}
+
+let pendingLoads: PendingLoad[] = [];
+let maxConcurrent = 0;
+let activeCount = 0;
+let totalStarted = 0;
+let holdDecode = false;
+
+class MockImage {
+  decoding = "";
+  referrerPolicy = "";
+  complete = false;
+  naturalWidth = 0;
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  private _src = "";
+  private _resolveDecode: (() => void) | null = null;
+
+  set src(value: string) {
+    this._src = value;
+    if (!value) return;
+    totalStarted += 1;
+    activeCount += 1;
+    if (activeCount > maxConcurrent) maxConcurrent = activeCount;
+    pendingLoads.push({
+      url: value,
+      image: this,
+      succeed: () => {
+        this.complete = true;
+        this.naturalWidth = 64;
+        activeCount = Math.max(0, activeCount - 1);
+        this.onload?.();
+      },
+      fail: () => {
+        activeCount = Math.max(0, activeCount - 1);
+        this.onerror?.();
+      },
+      resolveDecode: () => {
+        this._resolveDecode?.();
+      },
+    });
+  }
+
+  get src() {
+    return this._src;
+  }
+
+  decode(): Promise<void> {
+    if (!holdDecode) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this._resolveDecode = resolve;
+    });
+  }
 }
 
 describe("logoCache", () => {
   const prevImage = globalThis.Image;
-  let pendingLoads: PendingLoad[] = [];
-  let maxConcurrent = 0;
-  let activeCount = 0;
-  let totalStarted = 0;
-
-  class MockImage {
-    decoding = "";
-    referrerPolicy = "";
-    complete = false;
-    naturalWidth = 0;
-    onload: (() => void) | null = null;
-    onerror: (() => void) | null = null;
-    private _src = "";
-
-    set src(value: string) {
-      this._src = value;
-      if (!value) return;
-      totalStarted += 1;
-      activeCount += 1;
-      if (activeCount > maxConcurrent) maxConcurrent = activeCount;
-      pendingLoads.push({
-        url: value,
-        succeed: () => {
-          this.complete = true;
-          this.naturalWidth = 64;
-          activeCount = Math.max(0, activeCount - 1);
-          this.onload?.();
-        },
-        fail: () => {
-          activeCount = Math.max(0, activeCount - 1);
-          this.onerror?.();
-        },
-      });
-    }
-
-    get src() {
-      return this._src;
-    }
-
-    decode(): Promise<void> {
-      return Promise.resolve();
-    }
-  }
 
   beforeEach(() => {
     resetLogoCacheForTests();
@@ -67,6 +79,7 @@ describe("logoCache", () => {
     maxConcurrent = 0;
     activeCount = 0;
     totalStarted = 0;
+    holdDecode = false;
     (globalThis as unknown as { Image: typeof MockImage }).Image = MockImage;
   });
 
@@ -79,6 +92,48 @@ describe("logoCache", () => {
     expect(getLogoStatus(null)).toBe("idle");
     expect(getLogoStatus("https://logos.example.invalid/pure.png")).toBe("idle");
     expect(getLogoCacheStateForTests().cacheSize).toBe(0);
+  });
+
+  test("cold mount via useSyncExternalStore subscribe contract loads, handles unmount, and remounts cleanly", async () => {
+    const url = "https://logos.example.invalid/cold.png";
+    // Simulate useSyncExternalStore mount order:
+    // 1. Render calls getSnapshot (pure read -> "idle")
+    expect(getLogoStatus(url)).toBe("idle");
+    expect(getLogoCacheStateForTests().cacheSize).toBe(0);
+
+    // 2. React subscribes via subscribeToLogo (no separate useEffect needed)
+    let notifications = 0;
+    const unsub1 = subscribeToLogo(url, () => {
+      notifications += 1;
+    });
+
+    // Cold URL immediately started loading silently (0 notifications on idle -> loading).
+    expect(totalStarted).toBe(1);
+    expect(getLogoStatus(url)).toBe("loading");
+    expect(notifications).toBe(0);
+
+    // Unmount while in-flight, then remount before load finishes.
+    unsub1();
+    let notifications2 = 0;
+    const unsub2 = subscribeToLogo(url, () => {
+      notifications2 += 1;
+    });
+    expect(totalStarted).toBe(1);
+
+    pendingLoads[0].succeed();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(getLogoStatus(url)).toBe("ready");
+    expect(notifications).toBe(0);
+    expect(notifications2).toBe(1);
+    unsub2();
+
+    // Remounting an already-ready URL does not re-fetch.
+    const unsub3 = subscribeToLogo(url, () => {});
+    expect(getLogoStatus(url)).toBe("ready");
+    expect(totalStarted).toBe(1);
+    unsub3();
   });
 
   test("does not notify listeners on idle -> loading, only on ready or error", async () => {
@@ -94,10 +149,6 @@ describe("logoCache", () => {
       errNotifies += 1;
     });
 
-    requestLogoLoad(urlOk);
-    requestLogoLoad(urlErr);
-
-    // Loading started without notifying listeners.
     expect(getLogoStatus(urlOk)).toBe("loading");
     expect(getLogoStatus(urlErr)).toBe("loading");
     expect(okNotifies).toBe(0);
@@ -122,7 +173,6 @@ describe("logoCache", () => {
     for (let i = 0; i < 40; i += 1) {
       const url = `https://logos.example.invalid/item-${i}.png`;
       unsubs.push(subscribeToLogo(url, () => {}));
-      requestLogoLoad(url);
     }
 
     expect(totalStarted).toBe(MAX_CONCURRENT_LOGO_LOADS);
@@ -135,7 +185,6 @@ describe("logoCache", () => {
     }
     expect(getLogoCacheStateForTests().queuedCount).toBe(5);
 
-    // Drain remaining loads.
     for (let pass = 0; pass < 20; pass += 1) {
       const batch = pendingLoads.splice(0, pendingLoads.length);
       if (batch.length === 0) break;
@@ -145,8 +194,61 @@ describe("logoCache", () => {
     }
 
     expect(maxConcurrent).toBeLessThanOrEqual(MAX_CONCURRENT_LOGO_LOADS);
-    // Only the initial 6 + final 5 mounted items ever started.
     expect(totalStarted).toBe(MAX_CONCURRENT_LOGO_LOADS + 5);
+
+    for (const unsub of unsubs) unsub();
+  });
+
+  test("stalled fetches and hung decode() time out, release slots once, and unblock queued URLs", async () => {
+    setLogoLoadTimeoutMsForTests(25);
+    holdDecode = true;
+
+    const unsubs: Array<() => void> = [];
+    const total = MAX_CONCURRENT_LOGO_LOADS + 2;
+    for (let i = 0; i < total; i += 1) {
+      unsubs.push(subscribeToLogo(`https://logos.example.invalid/stall-${i}.png`, () => {}));
+    }
+
+    expect(totalStarted).toBe(MAX_CONCURRENT_LOGO_LOADS);
+    expect(getLogoCacheStateForTests().activeLoadCount).toBe(MAX_CONCURRENT_LOGO_LOADS);
+    expect(getLogoCacheStateForTests().queuedCount).toBe(2);
+
+    // Trigger onload on slot 0 so its decode() hangs; leave slots 1..5 stalled before onload.
+    const stalledBatch = pendingLoads.splice(0, pendingLoads.length);
+    stalledBatch[0].succeed();
+
+    // Wait for timeout to fire and unblock the queued 2 URLs.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // All 6 stalled images aborted and transitioned to error; the 2 queued URLs started.
+    for (let i = 0; i < MAX_CONCURRENT_LOGO_LOADS; i += 1) {
+      expect(getLogoStatus(`https://logos.example.invalid/stall-${i}.png`)).toBe("error");
+      expect(stalledBatch[i].image.src).toBe("");
+    }
+    expect(totalStarted).toBe(total);
+    expect(pendingLoads.length).toBe(2);
+
+    // Late decode/onload resolutions on timed-out images must be ignored.
+    stalledBatch[0].resolveDecode();
+    stalledBatch[1].succeed();
+    await Promise.resolve();
+    expect(getLogoStatus("https://logos.example.invalid/stall-0.png")).toBe("error");
+    expect(getLogoStatus("https://logos.example.invalid/stall-1.png")).toBe("error");
+
+    // Finish the 2 unblocked queued loads normally.
+    holdDecode = false;
+    const unblockedBatch = pendingLoads.splice(0, pendingLoads.length);
+    for (const load of unblockedBatch) load.succeed();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(
+      getLogoStatus(`https://logos.example.invalid/stall-${MAX_CONCURRENT_LOGO_LOADS}.png`),
+    ).toBe("ready");
+    expect(
+      getLogoStatus(`https://logos.example.invalid/stall-${MAX_CONCURRENT_LOGO_LOADS + 1}.png`),
+    ).toBe("ready");
+    expect(getLogoCacheStateForTests().activeLoadCount).toBe(0);
 
     for (const unsub of unsubs) unsub();
   });
@@ -157,7 +259,6 @@ describe("logoCache", () => {
     for (let i = 0; i < 100; i += 1) {
       const url = `https://logos.example.invalid/scroll-${i}.png`;
       unsubs.push(subscribeToLogo(url, () => {}));
-      requestLogoLoad(url);
       if (i >= 10) {
         unsubs[i - 10]();
       }

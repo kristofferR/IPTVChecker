@@ -197,6 +197,7 @@ function selectionIndices(view: DispatcharrView | null, keys: Iterable<number>):
 const EMPTY_ARCHIVE_PROBES: ArchiveProbes = {};
 const EMPTY_ROW_VIEW: TableRowView = arrayRowView([]);
 const EMPTY_REVEAL_BAND = { start: 0, end: -1 };
+const LOGO_SCROLL_IDLE_MS = 200;
 
 function computeRevealBand(
   scrollTop: number,
@@ -208,7 +209,7 @@ function computeRevealBand(
     return EMPTY_REVEAL_BAND;
   }
   const start = Math.max(0, Math.floor((scrollTop - toolbarHeight) / rowHeight));
-  const end = Math.min(rowCount - 1, Math.floor((scrollTop - 1) / rowHeight));
+  const end = Math.min(rowCount - 1, Math.ceil(scrollTop / rowHeight) - 1);
   return end < start ? EMPTY_REVEAL_BAND : { start, end };
 }
 
@@ -588,11 +589,11 @@ export const ChannelTable = memo(function ChannelTable({
   contextMenuOpenRef.current = contextMenuState !== null;
 
   const estimatedRowHeight = channelRowHeightPixels(channelLogoSize);
-  // Keep getItemKey identity stable across scan flushes so TanStack Virtual
-  // never rebuilds its 50k measurement array on every rAF batch flush.
-  // All rows share uniform fixed height, and renderVirtualRows keys each DOM
-  // wrapper directly via getVirtualItemKey(virtualRow.index).
-  const getVirtualItemKey = useCallback((index: number) => {
+  // Rows share uniform fixed height per channelLogoSize, so TanStack Virtual
+  // uses default positional index keys (never rebuilding its 50k measurement
+  // array on scan flushes or same-count filter/sort swaps), while React DOM
+  // wrappers derive stable row keys from the current row data.
+  const getRowReactKey = useCallback((index: number) => {
     const meta = rowMetaRef.current?.[index];
     if (meta) {
       return meta.kind === "channel"
@@ -605,7 +606,6 @@ export const ChannelTable = memo(function ChannelTable({
   const virtualizer = useVirtualizer({
     count: filteredResults.length,
     getScrollElement: () => parentRef.current,
-    getItemKey: getVirtualItemKey,
     estimateSize: () => estimatedRowHeight,
     // Rows rendered beyond each viewport edge. 8 rows (~270px) easily covers
     // both fast trackpad flings and the macOS header-reveal band (~3 rows)
@@ -1640,8 +1640,21 @@ export const ChannelTable = memo(function ChannelTable({
   const scrollSyncRafRef = useRef<number | null>(null);
   const scrollOffsetRef = useRef({ scrollTop: 0, scrollLeft: 0 });
   const lastRevealBandRef = useRef(revealBand);
+  const logoScrollDeferActiveRef = useRef(false);
+  const logoScrollIdleTimerRef = useRef<number | null>(null);
   const portalTarget = headerPortalRef?.current;
   const hasMacHeaderReveal = isMac && Boolean(portalTarget) && toolbarHeight > 0;
+
+  const releaseLogoScrollDefer = useCallback(() => {
+    if (logoScrollIdleTimerRef.current !== null) {
+      window.clearTimeout(logoScrollIdleTimerRef.current);
+      logoScrollIdleTimerRef.current = null;
+    }
+    if (logoScrollDeferActiveRef.current) {
+      logoScrollDeferActiveRef.current = false;
+      setLogoScrolling(false);
+    }
+  }, []);
 
   const applyMacRevealTransforms = useCallback(
     (scrollTop: number, scrollLeft: number) => {
@@ -1657,6 +1670,18 @@ export const ChannelTable = memo(function ChannelTable({
   );
 
   const handleTableScroll = useCallback(() => {
+    // Activate logo scroll deferral synchronously on the scroll event BEFORE
+    // TanStack Virtual mounts new ChannelLogo rows, so the very first scrolling
+    // commit defers fetches cleanly.
+    if (!logoScrollDeferActiveRef.current) {
+      logoScrollDeferActiveRef.current = true;
+      setLogoScrolling(true);
+    }
+    if (logoScrollIdleTimerRef.current !== null) {
+      window.clearTimeout(logoScrollIdleTimerRef.current);
+    }
+    logoScrollIdleTimerRef.current = window.setTimeout(releaseLogoScrollDefer, LOGO_SCROLL_IDLE_MS);
+
     if (scrollSyncRafRef.current !== null) {
       return;
     }
@@ -1698,15 +1723,22 @@ export const ChannelTable = memo(function ChannelTable({
         setRevealBand(nextBand);
       }
     });
-  }, [applyMacRevealTransforms, estimatedRowHeight, hasMacHeaderReveal, toolbarHeight]);
+  }, [
+    applyMacRevealTransforms,
+    estimatedRowHeight,
+    hasMacHeaderReveal,
+    releaseLogoScrollDefer,
+    toolbarHeight,
+  ]);
 
   useEffect(
     () => () => {
       if (scrollSyncRafRef.current !== null) {
         window.cancelAnimationFrame(scrollSyncRafRef.current);
       }
+      releaseLogoScrollDefer();
     },
-    [],
+    [releaseLogoScrollDefer],
   );
 
   useLayoutEffect(() => {
@@ -1759,11 +1791,6 @@ export const ChannelTable = memo(function ChannelTable({
 
   const virtualItems = virtualizer.getVirtualItems();
   const isTableScrolling = virtualizer.isScrolling;
-  useEffect(() => {
-    if (!isTableScrolling) return;
-    setLogoScrolling(true);
-    return () => setLogoScrolling(false);
-  }, [isTableScrolling]);
 
   const revealVirtualItems =
     hasMacHeaderReveal && revealBand.end >= revealBand.start
@@ -1816,7 +1843,7 @@ export const ChannelTable = memo(function ChannelTable({
           return null;
         }
         const meta = rowMeta?.[virtualRow.index];
-        const itemKey = getVirtualItemKey(virtualRow.index);
+        const itemKey = getRowReactKey(virtualRow.index);
 
         return (
           <div
@@ -1874,7 +1901,7 @@ export const ChannelTable = memo(function ChannelTable({
       duplicateIndices,
       filteredResults,
       focusedRow,
-      getVirtualItemKey,
+      getRowReactKey,
       gridTemplateColumns,
       handleRowClick,
       handleRowContextMenu,
