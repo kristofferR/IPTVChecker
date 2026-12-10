@@ -1,7 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderMap, HeaderValue, LOCATION, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION, USER_AGENT};
 use url::Url;
 
 use crate::error::AppError;
@@ -17,12 +19,145 @@ const PLAYLIST_SEGMENT_THRESHOLD: u64 = 1024 * 128;
 const MAX_PLAYLIST_DEPTH: u32 = 4;
 /// Maximum depth for following HTTP redirects.
 const MAX_REDIRECT_DEPTH: u32 = 10;
+/// Maximum error/redirect response body drained to keep HTTP/1.1 connections pooled.
+const MAX_DRAIN_KEEPALIVE_BYTES: u64 = 8 * 1024;
+/// Upper bound on time spent draining a tiny non-200/3xx body for connection reuse.
+const DRAIN_KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(100);
+/// TTL for cached scan DNS lookups (short enough for CDN rotation, avoids per-channel getaddrinfo).
+const DNS_CACHE_TTL: Duration = Duration::from_secs(45);
+/// Hard cap on cached DNS host entries.
+const DNS_CACHE_MAX_ENTRIES: usize = 4_096;
 /// HTTP status codes indicating potential geoblocking.
 const GEOBLOCK_STATUSES: &[u16] = &[403, 451, 426];
 const SECONDARY_GEOBLOCK_STATUSES: &[u16] = &[423];
 /// HTTP status codes that are typically transient and should be retried.
 const RETRYABLE_HTTP_STATUSES: &[u16] = &[408, 425, 429, 500, 502, 503, 504];
 const FFPROBE_LIVENESS_SCHEMES: &[&str] = &["rtsp", "rtsps", "rtmp", "rtmps"];
+
+/// Short-TTL DNS cache for scan `reqwest::Client` instances.
+///
+/// Repeated channel checks against the same provider/CDN host otherwise run
+/// blocking `getaddrinfo` on every dropped direct-stream socket or
+/// `pool_max_idle_per_host(0)` connection. Failures are never cached.
+type DnsCacheMap = HashMap<String, (Instant, Vec<SocketAddr>)>;
+
+#[derive(Clone, Default)]
+pub(crate) struct CachingDnsResolver {
+    entries: Arc<RwLock<DnsCacheMap>>,
+}
+
+impl CachingDnsResolver {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl reqwest::dns::Resolve for CachingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let entries = Arc::clone(&self.entries);
+        Box::pin(async move {
+            if let Ok(guard) = entries.read()
+                && let Some((cached_at, addrs)) = guard.get(&host)
+                && cached_at.elapsed() < DNS_CACHE_TTL
+            {
+                let cloned = addrs.clone();
+                return Ok(Box::new(cloned.into_iter()) as reqwest::dns::Addrs);
+            }
+
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "failed to lookup address information: no addresses returned",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+
+            if let Ok(mut guard) = entries.write() {
+                if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                    let now = Instant::now();
+                    guard.retain(|_, (cached_at, _)| {
+                        now.saturating_duration_since(*cached_at) < DNS_CACHE_TTL
+                    });
+                    if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                        guard.clear();
+                    }
+                }
+                guard.insert(host, (Instant::now(), resolved.clone()));
+            }
+
+            Ok(Box::new(resolved.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn starts_with_ascii_ignore_case(haystack: &str, prefix: &str) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn ends_with_ascii_ignore_case(haystack: &str, suffix: &str) -> bool {
+    haystack.len() >= suffix.len()
+        && haystack.as_bytes()[haystack.len() - suffix.len()..]
+            .eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Zero-allocation loop detector for the common 0-hop direct stream case;
+/// promotes to a `HashSet` only when a redirect or playlist hop adds a second URL.
+enum VisitedUrls {
+    Empty,
+    One(String),
+    Many(HashSet<String>),
+}
+
+impl VisitedUrls {
+    fn new() -> Self {
+        Self::Empty
+    }
+
+    fn insert(&mut self, url_without_fragment: &str) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(url_without_fragment.to_string());
+                true
+            }
+            Self::One(existing) => {
+                if existing == url_without_fragment {
+                    return false;
+                }
+                let prev = std::mem::take(existing);
+                let mut set = HashSet::with_capacity(4);
+                set.insert(prev);
+                set.insert(url_without_fragment.to_string());
+                *self = Self::Many(set);
+                true
+            }
+            Self::Many(set) => {
+                if set.contains(url_without_fragment) {
+                    return false;
+                }
+                set.insert(url_without_fragment.to_string());
+                true
+            }
+        }
+    }
+}
 
 fn elapsed_millis(started_at: Instant) -> u64 {
     started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
@@ -86,14 +221,16 @@ const PLACEHOLDER_PATHS: &[&str] = &[
     "/video/null.ts",
 ];
 
-pub(crate) fn is_placeholder_url(url: &str) -> bool {
-    let path = match Url::parse(url) {
-        Ok(parsed) => parsed.path().to_ascii_lowercase(),
-        Err(_) => return false,
-    };
+fn is_placeholder_path(path: &str) -> bool {
     PLACEHOLDER_PATHS
         .iter()
-        .any(|pattern| path.ends_with(pattern))
+        .any(|pattern| ends_with_ascii_ignore_case(path, pattern))
+}
+
+pub(crate) fn is_placeholder_url(url: &str) -> bool {
+    Url::parse(url)
+        .map(|parsed| is_placeholder_path(parsed.path()))
+        .unwrap_or(false)
 }
 
 /// Internal result from a single verification attempt.
@@ -224,10 +361,12 @@ fn retry_delay_seconds(backoff: RetryBackoff, retry_index: u32) -> u64 {
 /// True when a URL's path points to an HLS or DASH manifest (`.m3u8` / `.mpd`).
 /// URL-only — used where no response content-type is available.
 pub fn is_manifest_url(url: &str) -> bool {
-    let path = Url::parse(url)
-        .map(|u| u.path().to_lowercase())
-        .unwrap_or_default();
-    path.ends_with(".m3u8") || path.ends_with(".mpd")
+    Url::parse(url)
+        .map(|u| {
+            let path = u.path();
+            ends_with_ascii_ignore_case(path, ".m3u8") || ends_with_ascii_ignore_case(path, ".mpd")
+        })
+        .unwrap_or(false)
 }
 
 /// True for the live-channel proxy URLs generated by Dispatcharr M3U exports.
@@ -260,48 +399,58 @@ pub fn is_dispatcharr_proxy_url(url: &str) -> bool {
         && !segments[3].is_empty()
 }
 
+fn is_playlist_content_type_parts(content_type: &str, path: &str) -> bool {
+    contains_ascii_ignore_case(content_type, "application/vnd.apple.mpegurl")
+        || contains_ascii_ignore_case(content_type, "application/x-mpegurl")
+        || ends_with_ascii_ignore_case(path, ".m3u8")
+}
+
+#[cfg(test)]
 fn is_playlist_content_type(content_type: &str, url: &str) -> bool {
-    let ct = content_type.to_lowercase();
-    let path = Url::parse(url)
-        .map(|u| u.path().to_lowercase())
-        .unwrap_or_default();
-    ct.contains("application/vnd.apple.mpegurl")
-        || ct.contains("application/x-mpegurl")
-        || path.ends_with(".m3u8")
+    let path = Url::parse(url).ok();
+    is_playlist_content_type_parts(content_type, path.as_ref().map_or("", Url::path))
 }
 
-fn is_direct_stream(content_type: &str, url: &str) -> bool {
-    let ct = content_type.to_lowercase();
-    let path = Url::parse(url)
-        .map(|u| u.path().to_lowercase())
-        .unwrap_or_default();
-    ct.starts_with("video/")
-        || ct.starts_with("audio/")
-        || ct.contains("application/octet-stream")
-        || ct.contains("application/mp4")
-        || path.ends_with(".ts")
-        || path.ends_with(".m2ts")
-        || path.ends_with(".m4s")
-        || path.ends_with(".mp4")
-        || path.ends_with(".aac")
+fn is_direct_stream_parts(content_type: &str, path: &str) -> bool {
+    starts_with_ascii_ignore_case(content_type, "video/")
+        || starts_with_ascii_ignore_case(content_type, "audio/")
+        || contains_ascii_ignore_case(content_type, "application/octet-stream")
+        || contains_ascii_ignore_case(content_type, "application/mp4")
+        || ends_with_ascii_ignore_case(path, ".ts")
+        || ends_with_ascii_ignore_case(path, ".m2ts")
+        || ends_with_ascii_ignore_case(path, ".m4s")
+        || ends_with_ascii_ignore_case(path, ".mp4")
+        || ends_with_ascii_ignore_case(path, ".aac")
 }
 
-fn is_dash_manifest_content_type(content_type: &str, url: &str) -> bool {
-    let ct = content_type.to_lowercase();
-    let path = Url::parse(url)
-        .map(|u| u.path().to_lowercase())
-        .unwrap_or_default();
-    ct.contains("application/dash+xml")
-        || ct.contains("application/xml+dash")
-        || path.ends_with(".mpd")
+fn is_dash_manifest_content_type_parts(content_type: &str, path: &str) -> bool {
+    contains_ascii_ignore_case(content_type, "application/dash+xml")
+        || contains_ascii_ignore_case(content_type, "application/xml+dash")
+        || ends_with_ascii_ignore_case(path, ".mpd")
+}
+
+fn has_hls_key_tag(playlist_body: &str) -> bool {
+    let bytes = playlist_body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let rest = &bytes[i..];
+            if (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"#ext-x-key"))
+                || (rest.len() >= 18 && rest[..18].eq_ignore_ascii_case(b"#ext-x-session-key"))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn detect_hls_drm_system(playlist_body: &str) -> Option<String> {
-    let lower = playlist_body.to_ascii_lowercase();
-    let has_hls_key_markers = lower.contains("#ext-x-key") || lower.contains("#ext-x-session-key");
-    if !has_hls_key_markers {
+    if !has_hls_key_tag(playlist_body) {
         return None;
     }
+    let lower = playlist_body.to_ascii_lowercase();
 
     if lower.contains("com.widevine.alpha")
         || lower.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
@@ -346,11 +495,28 @@ fn detect_hls_drm_system(playlist_body: &str) -> Option<String> {
     }
 }
 
+fn has_dash_content_protection(manifest_body: &str) -> bool {
+    let bytes = manifest_body.as_bytes();
+    let needle = b"<contentprotection";
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    let limit = bytes.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        if bytes[i] == b'<' && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn detect_dash_drm_system(manifest_body: &str) -> Option<String> {
-    let lower = manifest_body.to_ascii_lowercase();
-    if !lower.contains("<contentprotection") {
+    if !has_dash_content_protection(manifest_body) {
         return None;
     }
+    let lower = manifest_body.to_ascii_lowercase();
 
     if lower.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed")
         || lower.contains("com.widevine.alpha")
@@ -370,9 +536,8 @@ fn detect_dash_drm_system(manifest_body: &str) -> Option<String> {
     Some("DASH Encrypted".to_string())
 }
 
-/// Split an HLS attribute list on commas, skipping commas inside quoted values.
-fn split_hls_attributes(line: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
+/// Iterate comma-separated HLS attributes, skipping commas inside quoted values.
+fn for_each_hls_attribute<'a>(line: &'a str, mut on_attr: impl FnMut(&'a str)) {
     let bytes = line.as_bytes();
     let mut start = 0;
     let mut in_quote = false;
@@ -381,11 +546,18 @@ fn split_hls_attributes(line: &str) -> Vec<&str> {
         if b == b'"' {
             in_quote = !in_quote;
         } else if b == b',' && !in_quote {
-            parts.push(&line[start..i]);
+            on_attr(&line[start..i]);
             start = i + 1;
         }
     }
-    parts.push(&line[start..]);
+    on_attr(&line[start..]);
+}
+
+/// Split an HLS attribute list on commas, skipping commas inside quoted values.
+#[cfg(test)]
+fn split_hls_attributes(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for_each_hls_attribute(line, |part| parts.push(part));
     parts
 }
 
@@ -394,51 +566,47 @@ fn parse_variant_score(stream_inf_line: &str) -> (u64, u64, u64) {
     let mut average_bandwidth = 0u64;
     let mut bandwidth = 0u64;
 
-    for raw_attribute in split_hls_attributes(stream_inf_line) {
+    for_each_hls_attribute(stream_inf_line, |raw_attribute| {
         let Some((raw_key, raw_value)) = raw_attribute.split_once('=') else {
-            continue;
+            return;
         };
 
-        let key = raw_key.trim().to_ascii_uppercase();
+        let key = raw_key.trim();
         let value = raw_value.trim().trim_matches('"').trim_matches('\'');
 
-        match key.as_str() {
-            "RESOLUTION" => {
-                if let Some((raw_width, raw_height)) = value.split_once('x')
-                    && let (Ok(width), Ok(height)) = (
-                        raw_width.trim().parse::<u64>(),
-                        raw_height.trim().parse::<u64>(),
-                    )
-                {
-                    resolution_pixels = width.saturating_mul(height);
-                }
+        if key.eq_ignore_ascii_case("RESOLUTION") {
+            if let Some((raw_width, raw_height)) = value.split_once('x')
+                && let (Ok(width), Ok(height)) = (
+                    raw_width.trim().parse::<u64>(),
+                    raw_height.trim().parse::<u64>(),
+                )
+            {
+                resolution_pixels = width.saturating_mul(height);
             }
-            "AVERAGE-BANDWIDTH" => {
-                if let Ok(parsed) = value.parse::<u64>() {
-                    average_bandwidth = parsed;
-                }
+        } else if key.eq_ignore_ascii_case("AVERAGE-BANDWIDTH") {
+            if let Ok(parsed) = value.parse::<u64>() {
+                average_bandwidth = parsed;
             }
-            "BANDWIDTH" => {
-                if let Ok(parsed) = value.parse::<u64>() {
-                    bandwidth = parsed;
-                }
-            }
-            _ => {}
+        } else if key.eq_ignore_ascii_case("BANDWIDTH")
+            && let Ok(parsed) = value.parse::<u64>()
+        {
+            bandwidth = parsed;
         }
-    }
+    });
 
     (resolution_pixels, average_bandwidth, bandwidth)
 }
 
-/// Extract a playable URI from an HLS playlist body, resolving relative URLs.
+/// Extract a playable URI from an HLS playlist body using an already-parsed base URL.
 ///
 /// For master playlists, prefer the highest-quality variant by RESOLUTION, then
-/// AVERAGE-BANDWIDTH, then BANDWIDTH. For media playlists, use the first segment URI.
-fn extract_next_url(base_url: &str, playlist_body: &str) -> Option<String> {
-    let base = Url::parse(base_url).ok()?;
+/// AVERAGE-BANDWIDTH, then BANDWIDTH. For media playlists, exit immediately as
+/// soon as the first segment URI is extracted instead of resolving all segments.
+fn extract_next_url_from_parsed(base: &Url, playlist_body: &str) -> Option<String> {
     let mut first_uri: Option<String> = None;
-    let mut variant_candidates: Vec<(String, (u64, u64, u64))> = Vec::new();
+    let mut best_variant: Option<(String, (u64, u64, u64))> = None;
     let mut pending_variant_score: Option<(u64, u64, u64)> = None;
+    let mut is_media_playlist = false;
 
     for raw_line in playlist_body.lines() {
         let line = raw_line.trim();
@@ -452,51 +620,93 @@ fn extract_next_url(base_url: &str, playlist_body: &str) -> Option<String> {
         }
 
         if line.starts_with('#') {
+            if !is_media_playlist
+                && (line.starts_with("#EXTINF:") || line.starts_with("#EXT-X-TARGETDURATION:"))
+            {
+                is_media_playlist = true;
+            }
             continue;
         }
-
-        let resolved = match base.join(line) {
-            Ok(url) => url.to_string(),
-            Err(_) => continue,
-        };
 
         if let Some(score) = pending_variant_score.take() {
-            variant_candidates.push((resolved, score));
+            // Preserve max_by_key tie-breaking (later equal-score variant wins).
+            if best_variant
+                .as_ref()
+                .is_none_or(|(_, best_score)| score >= *best_score)
+                && let Ok(url) = base.join(line)
+            {
+                best_variant = Some((url.into(), score));
+            }
             continue;
         }
 
-        if first_uri.is_none() {
-            first_uri = Some(resolved);
+        if first_uri.is_none()
+            && let Ok(url) = base.join(line)
+        {
+            if is_media_playlist && best_variant.is_none() {
+                return Some(url.into());
+            }
+            first_uri = Some(url.into());
         }
     }
 
-    if let Some((best_url, _)) = variant_candidates
-        .into_iter()
-        .max_by_key(|(_, score)| *score)
-    {
+    if let Some((best_url, _)) = best_variant {
         return Some(best_url);
     }
 
     first_uri
 }
 
+/// Extract a playable URI from an HLS playlist body, resolving relative URLs.
+///
+/// For master playlists, prefer the highest-quality variant by RESOLUTION, then
+/// AVERAGE-BANDWIDTH, then BANDWIDTH. For media playlists, use the first segment URI.
+#[cfg(test)]
+fn extract_next_url(base_url: &str, playlist_body: &str) -> Option<String> {
+    let base = Url::parse(base_url).ok()?;
+    extract_next_url_from_parsed(&base, playlist_body)
+}
+
+/// Drain a tiny (`<= 8 KiB`) redirect or error response body so hyper can
+/// return the underlying TCP/TLS socket to the keep-alive pool instead of
+/// closing it. Consumes and drops `resp` so the connection is freed immediately.
+async fn drain_tiny_body_for_keepalive(mut resp: reqwest::Response) {
+    if let Some(len) = resp.content_length()
+        && (len == 0 || len > MAX_DRAIN_KEEPALIVE_BYTES)
+    {
+        return;
+    }
+
+    let _ = tokio::time::timeout(DRAIN_KEEPALIVE_TIMEOUT, async {
+        let mut drained = 0u64;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            drained = drained.saturating_add(chunk.len() as u64);
+            if drained > MAX_DRAIN_KEEPALIVE_BYTES {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 /// Read from a streaming response, checking if we receive enough data.
 async fn read_stream(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     min_bytes: u64,
     latency_ms: Option<u64>,
     request_started_at: Instant,
     metrics: &mut VerifyMetrics,
-) -> VerifyResult {
-    use futures::StreamExt;
-
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<VerifyResult, AppError> {
     let mut bytes_read: u64 = 0;
     let mut observed_latency_ms = latency_ms;
-    let mut stream = response.bytes_stream();
 
-    while let Some(chunk_result) = stream.next().await {
-        match chunk_result {
-            Ok(chunk) => {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
                 if chunk.is_empty() {
                     continue;
                 }
@@ -510,17 +720,18 @@ async fn read_stream(
                     metrics.ttfb_ms = observed_latency_ms;
                 }
                 if bytes_read >= min_bytes {
-                    return VerifyResult::Alive {
+                    return Ok(VerifyResult::Alive {
                         stream_url: None,
                         latency_ms: observed_latency_ms,
                         drm_system: None,
-                    };
+                    });
                 }
             }
+            Ok(None) => break,
             Err(err) => {
-                return VerifyResult::Retry {
+                return Ok(VerifyResult::Retry {
                     reason: Some(format!("Stream read interrupted: {err}")),
-                };
+                });
             }
         }
     }
@@ -533,19 +744,19 @@ async fn read_stream(
     };
 
     if bytes_read >= fallback {
-        VerifyResult::Alive {
+        Ok(VerifyResult::Alive {
             stream_url: None,
             latency_ms: observed_latency_ms.or(Some(elapsed_millis(request_started_at))),
             drm_system: None,
-        }
+        })
     } else {
-        VerifyResult::Dead {
+        Ok(VerifyResult::Dead {
             latency_ms: observed_latency_ms.or(Some(elapsed_millis(request_started_at))),
             reason: Some(format!(
                 "No data (insufficient stream data: {} bytes)",
                 bytes_read
             )),
-        }
+        })
     }
 }
 
@@ -557,46 +768,45 @@ async fn verify(
     deadline: Instant,
     playlist_depth: u32,
     redirect_depth: u32,
-    visited: &mut HashSet<String>,
-    headers: &HeaderMap,
+    visited: &mut VisitedUrls,
+    user_agent: &HeaderValue,
     root_latency_ms: Option<u64>,
     metrics: &mut VerifyMetrics,
-) -> VerifyResult {
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<VerifyResult, AppError> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     if playlist_depth > MAX_PLAYLIST_DEPTH {
-        return VerifyResult::Dead {
+        return Ok(VerifyResult::Dead {
             latency_ms: root_latency_ms,
             reason: Some("Playlist recursion limit exceeded".to_string()),
-        };
+        });
     }
     if redirect_depth > MAX_REDIRECT_DEPTH {
-        return VerifyResult::Dead {
+        return Ok(VerifyResult::Dead {
             latency_ms: root_latency_ms,
             reason: Some("Redirect loop".to_string()),
-        };
+        });
     }
 
     // Use the shorter of per-request timeout and remaining deadline budget.
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return VerifyResult::Dead {
+        return Ok(VerifyResult::Dead {
             latency_ms: root_latency_ms,
             reason: Some("Timeout".to_string()),
-        };
+        });
     }
     let effective_timeout = Duration::from_secs_f64(timeout_secs).min(remaining);
 
-    let normalized = target_url
-        .split('#')
-        .next()
-        .unwrap_or(target_url)
-        .to_string();
-    if visited.contains(&normalized) {
-        return VerifyResult::Dead {
+    let normalized = target_url.split('#').next().unwrap_or(target_url);
+    if !visited.insert(normalized) {
+        return Ok(VerifyResult::Dead {
             latency_ms: root_latency_ms,
             reason: Some("Redirect loop".to_string()),
-        };
+        });
     }
-    visited.insert(normalized);
     if metrics
         .redirect_chain
         .last()
@@ -608,7 +818,7 @@ async fn verify(
 
     let request = client
         .get(target_url)
-        .headers(headers.clone())
+        .header(USER_AGENT, user_agent.clone())
         .timeout(effective_timeout);
 
     let request_started_at = Instant::now();
@@ -616,14 +826,14 @@ async fn verify(
         Ok(r) => r,
         Err(e) => {
             if is_retryable_request_error(&e) {
-                return VerifyResult::Retry {
+                return Ok(VerifyResult::Retry {
                     reason: Some(summarize_reqwest_error(&e)),
-                };
+                });
             }
-            return VerifyResult::Dead {
+            return Ok(VerifyResult::Dead {
                 latency_ms: root_latency_ms,
                 reason: Some(summarize_reqwest_error(&e)),
-            };
+            });
         }
     };
     let request_latency_ms = elapsed_millis(request_started_at);
@@ -636,34 +846,43 @@ async fn verify(
     }
 
     if (300..=399).contains(&status_code) {
-        let location = match resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(value) => value,
-            None => {
-                return VerifyResult::Dead {
-                    latency_ms: effective_root_latency,
-                    reason: Some(format!("HTTP {} without Location header", status_code)),
-                };
+        let next_url = {
+            let location = match resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(value) => value,
+                None => {
+                    drain_tiny_body_for_keepalive(resp).await;
+                    return Ok(VerifyResult::Dead {
+                        latency_ms: effective_root_latency,
+                        reason: Some(format!("HTTP {} without Location header", status_code)),
+                    });
+                }
+            };
+
+            match resp.url().join(location) {
+                Ok(url) => String::from(url),
+                Err(_) => {
+                    drain_tiny_body_for_keepalive(resp).await;
+                    return Ok(VerifyResult::Dead {
+                        latency_ms: effective_root_latency,
+                        reason: Some(format!(
+                            "HTTP {} with invalid redirect location",
+                            status_code
+                        )),
+                    });
+                }
             }
         };
 
-        let next_url = match resp.url().join(location) {
-            Ok(url) => url.to_string(),
-            Err(_) => {
-                return VerifyResult::Dead {
-                    latency_ms: effective_root_latency,
-                    reason: Some(format!(
-                        "HTTP {} with invalid redirect location",
-                        status_code
-                    )),
-                };
-            }
-        };
+        // Drain any tiny redirect body and drop `resp` BEFORE recursing so the
+        // first socket returns to the keep-alive pool (or closes on single-conn
+        // servers) instead of staying open across the redirect hop.
+        drain_tiny_body_for_keepalive(resp).await;
 
         return Box::pin(verify(
             client,
@@ -673,30 +892,60 @@ async fn verify(
             playlist_depth,
             redirect_depth + 1,
             visited,
-            headers,
+            user_agent,
             effective_root_latency,
             metrics,
+            cancel,
         ))
         .await;
     }
 
     if status_code != 200 {
-        return classify_non_ok_status(status_code, effective_root_latency);
+        drain_tiny_body_for_keepalive(resp).await;
+        return Ok(classify_non_ok_status(status_code, effective_root_latency));
     }
 
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let (is_hls_manifest, is_dash_manifest, direct_min_bytes, unexpected_text_ct) = {
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let final_path = resp.url().path();
+        let is_hls = is_playlist_content_type_parts(content_type, final_path);
+        let is_dash = is_dash_manifest_content_type_parts(content_type, final_path);
+        if is_hls || is_dash {
+            (is_hls, is_dash, 0, None)
+        } else if is_direct_stream_parts(content_type, final_path) {
+            let threshold = if playlist_depth == 0 {
+                MIN_DATA_THRESHOLD
+            } else {
+                PLAYLIST_SEGMENT_THRESHOLD
+            };
+            (false, false, threshold, None)
+        } else if starts_with_ascii_ignore_case(content_type, "text/") {
+            (false, false, 0, Some(content_type.to_string()))
+        } else {
+            // Unrecognized content-type — attempt stream read
+            let threshold = if playlist_depth == 0 {
+                MIN_DATA_THRESHOLD
+            } else {
+                PLAYLIST_SEGMENT_THRESHOLD
+            };
+            (false, false, threshold, None)
+        }
+    };
 
-    let final_url = resp.url().to_string();
-
-    let is_hls_manifest = is_playlist_content_type(&content_type, &final_url);
-    let is_dash_manifest = is_dash_manifest_content_type(&content_type, &final_url);
+    if let Some(text_ct) = unexpected_text_ct {
+        drain_tiny_body_for_keepalive(resp).await;
+        return Ok(VerifyResult::Dead {
+            latency_ms: effective_root_latency,
+            reason: Some(format!("Unexpected text content type: {}", text_ct)),
+        });
+    }
 
     if is_hls_manifest || is_dash_manifest {
+        let final_parsed_url = resp.url().clone();
         // Real manifests are tiny; a body blowing past the cap is almost
         // certainly raw stream data behind a manifest-looking URL. Cap the
         // read so a fast (or hostile) server can't push tens of MB per
@@ -706,44 +955,46 @@ async fn verify(
             match crate::engine::proxy_common::read_capped(resp, MAX_MANIFEST_BYTES).await {
                 Ok(bytes) => bytes,
                 Err(crate::engine::proxy_common::ReadCappedError::TooLarge) => {
-                    return VerifyResult::Dead {
+                    return Ok(VerifyResult::Dead {
                         latency_ms: effective_root_latency,
                         reason: Some(format!(
                             "Manifest body exceeded {} MiB cap",
                             MAX_MANIFEST_BYTES / (1024 * 1024)
                         )),
-                    };
+                    });
                 }
                 Err(crate::engine::proxy_common::ReadCappedError::Read(_)) => {
-                    return VerifyResult::Retry {
+                    return Ok(VerifyResult::Retry {
                         reason: Some("Failed to read manifest body".to_string()),
-                    };
+                    });
                 }
             };
-        let manifest_text = String::from_utf8_lossy(&manifest_bytes).into_owned();
+        let manifest_text = String::from_utf8_lossy(&manifest_bytes);
         if manifest_text.is_empty() {
-            return VerifyResult::Retry {
+            return Ok(VerifyResult::Retry {
                 reason: Some("Empty manifest body".to_string()),
-            };
+            });
         }
 
         if is_hls_manifest {
             if let Some(drm_system) = detect_hls_drm_system(&manifest_text) {
-                return VerifyResult::Alive {
-                    stream_url: Some(final_url),
+                return Ok(VerifyResult::Alive {
+                    stream_url: Some(final_parsed_url.into()),
                     latency_ms: effective_root_latency,
                     drm_system: Some(drm_system),
-                };
+                });
             }
 
-            let next_url = match extract_next_url(&final_url, &manifest_text) {
+            let next_url = match extract_next_url_from_parsed(&final_parsed_url, &manifest_text) {
                 Some(u) => u,
                 None => {
-                    return VerifyResult::Retry {
+                    return Ok(VerifyResult::Retry {
                         reason: Some("No playable URI found in playlist".to_string()),
-                    };
+                    });
                 }
             };
+            drop(manifest_text);
+            drop(manifest_bytes);
             return Box::pin(verify(
                 client,
                 &next_url,
@@ -752,61 +1003,52 @@ async fn verify(
                 playlist_depth + 1,
                 redirect_depth,
                 visited,
-                headers,
+                user_agent,
                 effective_root_latency,
                 metrics,
+                cancel,
             ))
             .await;
         }
 
-        if is_placeholder_url(&final_url) {
-            return VerifyResult::Placeholder {
+        let is_placeholder = is_placeholder_path(final_parsed_url.path());
+        let drm_system = if is_placeholder {
+            None
+        } else {
+            detect_dash_drm_system(&manifest_text)
+        };
+        let final_url: String = final_parsed_url.into();
+        if is_placeholder {
+            return Ok(VerifyResult::Placeholder {
                 stream_url: Some(final_url),
                 latency_ms: effective_root_latency,
-            };
+            });
         }
-        return VerifyResult::Alive {
+        return Ok(VerifyResult::Alive {
             stream_url: Some(final_url),
             latency_ms: effective_root_latency,
-            drm_system: detect_dash_drm_system(&manifest_text),
-        };
+            drm_system,
+        });
     }
 
-    let min_bytes = if is_direct_stream(&content_type, &final_url) {
-        if playlist_depth == 0 {
-            MIN_DATA_THRESHOLD
-        } else {
-            PLAYLIST_SEGMENT_THRESHOLD
-        }
-    } else if content_type.to_lowercase().starts_with("text/") {
-        return VerifyResult::Dead {
-            latency_ms: effective_root_latency,
-            reason: Some(format!("Unexpected text content type: {}", content_type)),
-        };
-    } else {
-        // Unrecognized content-type — attempt stream read
-        if playlist_depth == 0 {
-            MIN_DATA_THRESHOLD
-        } else {
-            PLAYLIST_SEGMENT_THRESHOLD
-        }
-    };
-
+    let is_placeholder = is_placeholder_path(resp.url().path());
+    let final_url = resp.url().as_str().to_string();
     let result = read_stream(
         resp,
-        min_bytes,
+        direct_min_bytes,
         root_latency_ms,
         request_started_at,
         metrics,
+        cancel,
     )
-    .await;
-    match result {
+    .await?;
+    Ok(match result {
         VerifyResult::Alive {
             latency_ms,
             drm_system,
             ..
         } => {
-            if is_placeholder_url(&final_url) {
+            if is_placeholder {
                 VerifyResult::Placeholder {
                     stream_url: Some(final_url),
                     latency_ms,
@@ -820,7 +1062,7 @@ async fn verify(
             }
         }
         _ => result,
-    }
+    })
 }
 
 fn summarize_ffprobe_error(error: &AppError) -> String {
@@ -1072,7 +1314,11 @@ pub async fn check_channel_status_with_ffprobe_debug(
                     retries_used = retries_used.saturating_add(1);
                     let delay = retry_delay_seconds(retry_backoff, attempt);
                     if delay > 0 {
-                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                        }
                     }
                 }
             }
@@ -1169,23 +1415,19 @@ pub async fn check_channel_status_with_debug(
     let retries = retries.clamp(MIN_RETRIES, MAX_RETRIES);
     let attempts = total_attempts(retries);
 
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        USER_AGENT,
-        HeaderValue::from_str(user_agent)
-            .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)")),
-    );
+    let user_agent_header = HeaderValue::from_str(user_agent)
+        .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
 
     let attempt_check = |current_timeout: f64, attempt_offset: u32| {
         let client = client.clone();
-        let headers = headers.clone();
+        let user_agent_header = user_agent_header.clone();
         let url = url.to_string();
-        let redacted_url = crate::engine::stream_proxy::redact_url(&url);
         let cancel = cancel_token.clone();
         async move {
             let mut retries_used = 0u32;
             let mut last_error_reason: Option<String> = None;
             let mut attempt_logs = Vec::<ChannelAttemptDebugLog>::new();
+            let mut redacted_url: Option<String> = None;
 
             for attempt in 0..attempts {
                 if cancel.is_cancelled() {
@@ -1195,34 +1437,45 @@ pub async fn check_channel_status_with_debug(
                 let attempt_number = attempt_offset.saturating_add(attempt).saturating_add(1);
                 let attempt_started_at_epoch_ms = now_epoch_ms();
 
-                log::debug!(
-                    "Attempt {}/{} for {} (timeout: {}s, max_retries: {}, backoff: {:?})",
-                    attempt + 1,
-                    attempts,
-                    redacted_url,
-                    current_timeout,
-                    retries,
-                    retry_backoff
-                );
+                if log::log_enabled!(log::Level::Debug) {
+                    let redacted = redacted_url
+                        .get_or_insert_with(|| crate::engine::stream_proxy::redact_url(&url));
+                    log::debug!(
+                        "Attempt {}/{} for {} (timeout: {}s, max_retries: {}, backoff: {:?})",
+                        attempt + 1,
+                        attempts,
+                        redacted,
+                        current_timeout,
+                        retries,
+                        retry_backoff
+                    );
+                }
                 let mut metrics = VerifyMetrics::default();
-                let mut visited = HashSet::new();
+                let mut visited = VisitedUrls::new();
                 // Bound total verify time: redirects and playlist hops share
                 // a single deadline instead of each getting a fresh timeout.
                 // Allow up to 3x the per-request timeout for the entire chain.
                 let deadline = Instant::now() + Duration::from_secs_f64(current_timeout * 3.0);
-                let result = verify(
-                    &client,
-                    &url,
-                    current_timeout,
-                    deadline,
-                    0,
-                    0,
-                    &mut visited,
-                    &headers,
-                    None,
-                    &mut metrics,
-                )
-                .await;
+                // Register cancellation once for the whole verify chain rather
+                // than on every stream chunk (avoids cross-worker Notify lock
+                // contention during high-throughput streaming reads).
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                    res = verify(
+                        &client,
+                        &url,
+                        current_timeout,
+                        deadline,
+                        0,
+                        0,
+                        &mut visited,
+                        &user_agent_header,
+                        None,
+                        &mut metrics,
+                        &cancel,
+                    ) => res?,
+                };
                 let attempt_ended_at_epoch_ms = now_epoch_ms();
 
                 let (verdict, reason_for_log) = match &result {
@@ -1246,8 +1499,8 @@ pub async fn check_channel_status_with_debug(
                     timeout_secs: current_timeout,
                     started_at_epoch_ms: attempt_started_at_epoch_ms,
                     ended_at_epoch_ms: attempt_ended_at_epoch_ms,
-                    verdict: verdict.clone(),
-                    reason: reason_for_log.clone(),
+                    verdict,
+                    reason: reason_for_log,
                     http_status_codes: metrics.http_status_codes,
                     redirect_chain: metrics.redirect_chain,
                     bytes_transferred: metrics.bytes_transferred,
@@ -1323,12 +1576,21 @@ pub async fn check_channel_status_with_debug(
                         if let Some(reason) = reason {
                             last_error_reason = Some(reason);
                         }
-                        log::debug!("Retrying channel: {}", redacted_url);
+                        if log::log_enabled!(log::Level::Debug) {
+                            let redacted = redacted_url.get_or_insert_with(|| {
+                                crate::engine::stream_proxy::redact_url(&url)
+                            });
+                            log::debug!("Retrying channel: {}", redacted);
+                        }
                         if attempt < retries {
                             retries_used = retries_used.saturating_add(1);
                             let delay = retry_delay_seconds(retry_backoff, attempt);
                             if delay > 0 {
-                                tokio::time::sleep(Duration::from_secs(delay)).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                                }
                             }
                         }
                     }
@@ -2108,5 +2370,183 @@ segment.ts
         assert!(!is_manifest_url("https://example.com/live/video.mp4"));
         assert!(!is_manifest_url("https://example.com/live/channel-1"));
         assert!(!is_manifest_url("not a url"));
+    }
+
+    #[tokio::test]
+    async fn redirect_and_error_keepalive_reuses_single_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_s = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            let stream_body = vec![b's'; MIN_DATA_THRESHOLD as usize];
+            while let Ok((mut socket, _)) = listener.accept().await {
+                accepts_s.fetch_add(1, Ordering::Relaxed);
+                let body = stream_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        let end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            match socket.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let path = std::str::from_utf8(&buf[..end])
+                            .ok()
+                            .and_then(|s| s.lines().next())
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        buf.drain(..end);
+
+                        if path == "/redir" {
+                            // Split headers and body so unread body would break keep-alive
+                            // if the redirect response weren't drained before recursing.
+                            let redir_body = vec![b'r'; 256];
+                            let head = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                redir_body.len()
+                            );
+                            if socket.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            if socket.write_all(&redir_body).await.is_err() {
+                                return;
+                            }
+                        } else if path == "/notfound" {
+                            let err_body = vec![b'e'; 512];
+                            let head = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                err_body.len()
+                            );
+                            if socket.write_all(head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            if socket.write_all(&err_body).await.is_err() {
+                                return;
+                            }
+                        } else {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                body.len()
+                            );
+                            if socket.write_all(head.as_bytes()).await.is_err()
+                                || socket.write_all(&body).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = test_client();
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        // 1. 404 with delayed body -> drained, connection kept alive
+        let dead = check_channel_status_with_debug(
+            &client,
+            &format!("http://{addr}/notfound"),
+            2.0,
+            0,
+            RetryBackoff::None,
+            None,
+            "IPTVCheckerTests/1.0",
+            &cancel,
+        )
+        .await
+        .expect("404 check should succeed");
+        assert_eq!(dead.status, ChannelStatus::Dead);
+
+        // 2. 302 with delayed body -> drained + dropped BEFORE recursing to /target -> same TCP socket!
+        let alive = check_channel_status_with_debug(
+            &client,
+            &format!("http://{addr}/redir"),
+            2.0,
+            0,
+            RetryBackoff::None,
+            None,
+            "IPTVCheckerTests/1.0",
+            &cancel,
+        )
+        .await
+        .expect("redirect check should succeed");
+        assert_eq!(alive.status, ChannelStatus::Alive);
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "404 + 302 redirect + 200 target should reuse a single keep-alive TCP connection"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn extract_next_url_early_exits_on_large_media_playlist() {
+        let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n");
+        playlist.push_str("#EXTINF:4.0,\nfirst_seg.ts\n");
+        for i in 1..2_000 {
+            playlist.push_str(&format!("#EXTINF:4.0,\nseg_{i}.ts\n"));
+        }
+        let next = extract_next_url("https://example.invalid/live/index.m3u8", &playlist);
+        assert_eq!(
+            next.as_deref(),
+            Some("https://example.invalid/live/first_seg.ts")
+        );
+    }
+
+    #[tokio::test]
+    async fn check_channel_status_returns_cancelled_promptly_on_slow_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\n\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let err = check_channel_status_with_debug(
+            &test_client(),
+            &format!("http://{addr}/slow.ts"),
+            5.0,
+            0,
+            RetryBackoff::None,
+            None,
+            "IPTVCheckerTests/1.0",
+            &cancel,
+        )
+        .await
+        .expect_err("slow stream should return Cancelled");
+
+        assert!(matches!(err, AppError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation should abort promptly, took {:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }

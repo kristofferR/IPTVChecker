@@ -122,43 +122,38 @@ pub fn build_streaming_proxy_url(port: u16, original: &str) -> String {
     )
 }
 
-async fn streaming_proxy_port_is_alive(port: u16) -> bool {
-    if port == 0 {
-        return false;
-    }
+struct StreamingProxyAliveGuard(Arc<AppState>);
 
-    matches!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            tokio::net::TcpStream::connect(("127.0.0.1", port)),
-        )
-        .await,
-        Ok(Ok(_))
-    )
+impl Drop for StreamingProxyAliveGuard {
+    fn drop(&mut self) {
+        self.0.streaming_proxy_alive.store(false, Ordering::Release);
+        self.0.streaming_proxy_port.store(0, Ordering::Release);
+    }
+}
+
+fn streaming_proxy_port_if_alive(state: &AppState) -> Option<u16> {
+    if state.streaming_proxy_alive.load(Ordering::Acquire) {
+        let port = state.streaming_proxy_port.load(Ordering::Acquire);
+        if port > 0 {
+            return Some(port);
+        }
+    }
+    None
 }
 
 pub async fn ensure_streaming_proxy_port(host: &dyn EngineHost) -> u16 {
     let state = host.app_state();
-    let port = state.streaming_proxy_port.load(Ordering::Relaxed);
-    if streaming_proxy_port_is_alive(port).await {
+    if let Some(port) = streaming_proxy_port_if_alive(state) {
         return port;
-    }
-    if port > 0 {
-        log::warn!(
-            "[StreamProxy] Stored proxy port {} is unreachable, restarting listener",
-            port
-        );
     }
 
     let _guard = state.streaming_proxy_start_lock.lock().await;
-    let port = state.streaming_proxy_port.load(Ordering::Relaxed);
-    if streaming_proxy_port_is_alive(port).await {
+    if let Some(port) = streaming_proxy_port_if_alive(state) {
         return port;
     }
 
     match start_streaming_proxy(host.share()).await {
         Ok(port) => {
-            state.streaming_proxy_port.store(port, Ordering::Relaxed);
             log::info!(
                 "[StreamProxy] Lazily started localhost streaming proxy on port {}",
                 port
@@ -232,40 +227,45 @@ pub(crate) fn redact_url(url: &str) -> String {
             // /live/{username}/{password}/{stream-id}.ts and
             // /timeshift/{username}/{password}/{duration}/{start}/{stream-id}.ts.
             // Providers may also serve these paths below a prefix.
-            let segments = parsed
-                .path_segments()
-                .map(|segments| segments.map(str::to_string).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let credential_start = segments
-                .iter()
-                .enumerate()
-                .find_map(|(index, segment)| {
-                    let remaining = segments.len() - index;
-                    match segment.to_ascii_lowercase().as_str() {
-                        "live" | "movie" | "series" if remaining >= 4 => Some(index + 1),
-                        "timeshift" if remaining >= 6 => Some(index + 1),
-                        _ => None,
-                    }
-                })
-                .or_else(|| {
-                    (segments.len() == 3
-                        && segments[2].split('.').next().is_some_and(|id| {
-                            !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())
-                        }))
-                    .then_some(0)
-                });
-            if let Some(start) = credential_start {
-                let redacted_segments = segments
+            let credential_start = parsed.path_segments().and_then(|segments| {
+                let segments: Vec<&str> = segments.collect();
+                segments
                     .iter()
                     .enumerate()
-                    .map(|(index, segment)| {
-                        if index == start || index == start + 1 {
-                            "***"
-                        } else {
-                            segment.as_str()
-                        }
+                    .find_map(|(index, segment)| {
+                        let remaining = segments.len() - index;
+                        let is_vod_or_live = (segment.eq_ignore_ascii_case("live")
+                            || segment.eq_ignore_ascii_case("movie")
+                            || segment.eq_ignore_ascii_case("series"))
+                            && remaining >= 4;
+                        let is_timeshift =
+                            segment.eq_ignore_ascii_case("timeshift") && remaining >= 6;
+                        (is_vod_or_live || is_timeshift).then_some(index + 1)
                     })
-                    .collect::<Vec<_>>();
+                    .or_else(|| {
+                        (segments.len() == 3
+                            && segments[2].split('.').next().is_some_and(|id| {
+                                !id.is_empty() && id.chars().all(|c| c.is_ascii_digit())
+                            }))
+                        .then_some(0)
+                    })
+            });
+            if let Some(start) = credential_start {
+                let redacted_segments: Vec<String> = parsed
+                    .path_segments()
+                    .map(|segments| {
+                        segments
+                            .enumerate()
+                            .map(|(index, segment)| {
+                                if index == start || index == start + 1 {
+                                    "***".to_string()
+                                } else {
+                                    segment.to_string()
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if let Ok(mut path) = parsed.path_segments_mut() {
                     path.clear().extend(redacted_segments);
                 }
@@ -322,8 +322,7 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
 async fn check_upstream_url(url: &str, allow_private: bool) -> Result<(), SafeFetchError> {
     let parsed = Url::parse(url).map_err(|_| SafeFetchError::Blocked)?;
 
-    let scheme = parsed.scheme().to_lowercase();
-    if scheme != "http" && scheme != "https" {
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(SafeFetchError::Blocked);
     }
 
@@ -339,21 +338,58 @@ async fn check_upstream_url(url: &str, allow_private: bool) -> Result<(), SafeFe
             }
 
             let port = parsed.port_or_known_default().unwrap_or(80);
-            let resolved_ips = tokio::net::lookup_host((domain, port))
+            let mut resolved_ips = tokio::net::lookup_host((domain, port))
                 .await
-                .map_err(|_| SafeFetchError::Unresolved)?
-                .map(|addr| addr.ip())
-                .collect::<Vec<_>>();
-            if resolved_ips.is_empty() {
+                .map_err(|_| SafeFetchError::Unresolved)?;
+            let Some(first) = resolved_ips.next() else {
                 return Err(SafeFetchError::Unresolved);
-            }
-            resolved_ips.into_iter().all(|ip| !is_blocked_ip(ip))
+            };
+            !is_blocked_ip(first.ip()) && resolved_ips.all(|addr| !is_blocked_ip(addr.ip()))
         }
         Host::Ipv4(ip) => !is_blocked_ip(std::net::IpAddr::V4(ip)),
         Host::Ipv6(ip) => !is_blocked_ip(std::net::IpAddr::V6(ip)),
     };
     if allowed {
         Ok(())
+    } else {
+        Err(SafeFetchError::Blocked)
+    }
+}
+
+/// Validate the initial URL and resolve whether `allow_private` applies in one
+/// pass (at most one DNS lookup). Returns `Ok(allow_private)` when hop 0 is
+/// permitted, or `Err(SafeFetchError)` if blocked/unresolved.
+async fn classify_initial_upstream_url(url: &str, trusted: bool) -> Result<bool, SafeFetchError> {
+    let parsed = Url::parse(url).map_err(|_| SafeFetchError::Blocked)?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(SafeFetchError::Blocked);
+    }
+
+    let host = parsed.host().ok_or(SafeFetchError::Blocked)?;
+    let is_public = match host {
+        Host::Domain(domain) => {
+            if domain.eq_ignore_ascii_case("localhost") {
+                false
+            } else {
+                let port = parsed.port_or_known_default().unwrap_or(80);
+                let mut resolved_ips = tokio::net::lookup_host((domain, port))
+                    .await
+                    .map_err(|_| SafeFetchError::Unresolved)?;
+                let Some(first) = resolved_ips.next() else {
+                    return Err(SafeFetchError::Unresolved);
+                };
+                !is_blocked_ip(first.ip()) && resolved_ips.all(|addr| !is_blocked_ip(addr.ip()))
+            }
+        }
+        Host::Ipv4(ip) => !is_blocked_ip(std::net::IpAddr::V4(ip)),
+        Host::Ipv6(ip) => !is_blocked_ip(std::net::IpAddr::V6(ip)),
+    };
+
+    if is_public {
+        Ok(false)
+    } else if trusted {
+        Ok(true)
     } else {
         Err(SafeFetchError::Blocked)
     }
@@ -409,9 +445,37 @@ pub(crate) async fn fetch_with_hop_validation<F>(
 where
     F: Fn(&str) -> reqwest::RequestBuilder,
 {
+    fetch_with_hop_validation_inner(url, allow_private, false, build_request).await
+}
+
+/// Variant for callers that just validated hop 0 via
+/// [`classify_initial_upstream_url`]. Every redirect hop (`hop >= 1`) is still
+/// strictly re-validated by [`check_upstream_url`].
+async fn fetch_with_hop_validation_prechecked<F>(
+    url: &str,
+    allow_private: bool,
+    build_request: F,
+) -> Result<reqwest::Response, SafeFetchError>
+where
+    F: Fn(&str) -> reqwest::RequestBuilder,
+{
+    fetch_with_hop_validation_inner(url, allow_private, true, build_request).await
+}
+
+async fn fetch_with_hop_validation_inner<F>(
+    url: &str,
+    allow_private: bool,
+    initial_url_prechecked: bool,
+    build_request: F,
+) -> Result<reqwest::Response, SafeFetchError>
+where
+    F: Fn(&str) -> reqwest::RequestBuilder,
+{
     let mut current = url.to_string();
-    for _ in 0..=MAX_REDIRECT_HOPS {
-        check_upstream_url(&current, allow_private).await?;
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        if hop > 0 || !initial_url_prechecked {
+            check_upstream_url(&current, allow_private).await?;
+        }
         let response = build_request(&current)
             .send()
             .await
@@ -455,7 +519,9 @@ pub async fn handle_proxy_request(
         }
     };
 
-    log::debug!("Stream proxy: fetching {}", redact_url(&original_url));
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!("Stream proxy: fetching {}", redact_url(&original_url));
+    }
 
     let state = app.state::<Arc<AppState>>();
     let (user_agent, accept_invalid_certs) = {
@@ -466,17 +532,30 @@ pub async fn handle_proxy_request(
     let client = get_or_create_proxy_client(state.inner(), accept_invalid_certs).await;
 
     let range = request.headers().get(RANGE).cloned();
-    let allow_private = allows_private_hosts(&original_url, trusted).await;
+    let allow_private = match classify_initial_upstream_url(&original_url, trusted).await {
+        Ok(allow) => allow,
+        Err(SafeFetchError::Blocked) => {
+            log::warn!("Stream proxy: blocked request to private/local target");
+            return error_response(403, "Target URL not allowed");
+        }
+        Err(SafeFetchError::Unresolved) => {
+            log::warn!(
+                "Stream proxy: upstream host did not resolve for {}",
+                redact_url(&original_url)
+            );
+            return error_response(502, "Upstream host not found");
+        }
+        Err(SafeFetchError::TooManyRedirects | SafeFetchError::Request(_)) => {
+            return error_response(502, "Upstream request failed");
+        }
+    };
+    let user_agent_header = HeaderValue::from_str(&user_agent)
+        .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
     let upstream_response =
-        match fetch_with_hop_validation(&original_url, allow_private, |target| {
+        match fetch_with_hop_validation_prechecked(&original_url, allow_private, |target| {
             let mut req_builder = client
                 .get(target)
-                .header(
-                    USER_AGENT,
-                    HeaderValue::from_str(&user_agent).unwrap_or_else(|_| {
-                        HeaderValue::from_static("TiviMate/5.1.6 (Android 12)")
-                    }),
-                )
+                .header(USER_AGENT, user_agent_header.clone())
                 .timeout(PROXY_BUFFERED_RESPONSE_TIMEOUT);
 
             // Forward Range header for partial content requests
@@ -580,7 +659,8 @@ pub async fn handle_proxy_request(
         let manifest = String::from_utf8_lossy(&body);
         // Judge the host that served the manifest: a LAN URL may redirect
         // to a public CDN, whose URIs must not inherit private access.
-        let private_manifest = allow_private && allows_private_hosts(&final_url, true).await;
+        let private_manifest = allow_private
+            && (final_url == original_url || allows_private_hosts(&final_url, true).await);
         rewrite_m3u8_manifest(
             &manifest,
             &final_url,
@@ -672,6 +752,95 @@ async fn get_or_create_proxy_client(
 
     *guard = Some((client.clone(), accept_invalid_certs));
     client
+}
+
+fn get_or_create_streaming_client(state: &AppState, accept_invalid_certs: bool) -> reqwest::Client {
+    if let Ok(guard) = state.streaming_client.read()
+        && let Some((client, cached_accept_invalid)) = guard.as_ref()
+        && *cached_accept_invalid == accept_invalid_certs
+    {
+        return client.clone();
+    }
+
+    let client = build_proxy_client(
+        accept_invalid_certs,
+        PROXY_CONNECT_TIMEOUT,
+        PROXY_STARTUP_READ_TIMEOUT,
+    );
+    if let Ok(mut guard) = state.streaming_client.write() {
+        *guard = Some((client.clone(), accept_invalid_certs));
+    }
+    client
+}
+
+fn format_chunk_header(mut len: usize, buf: &mut [u8; 20]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = [0u8; 16];
+    let mut count = 0usize;
+    if len == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while len > 0 {
+            digits[count] = HEX[len & 0xf];
+            len >>= 4;
+            count += 1;
+        }
+    }
+    for i in 0..count {
+        buf[i] = digits[count - 1 - i];
+    }
+    buf[count] = b'\r';
+    buf[count + 1] = b'\n';
+    count + 2
+}
+
+/// Write a single HTTP/1.1 chunk (`<hex>\r\n<payload>\r\n`) using stack hex
+/// formatting and vectored I/O to avoid per-chunk heap allocation and reduce
+/// write syscalls from 3 to 1.
+pub(crate) async fn write_http_chunk<W>(writer: &mut W, payload: &[u8]) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if payload.is_empty() {
+        return Ok(());
+    }
+
+    use std::io::IoSlice;
+    use tokio::io::AsyncWriteExt;
+
+    let mut header_buf = [0u8; 20];
+    let header_len = format_chunk_header(payload.len(), &mut header_buf);
+    let header = &header_buf[..header_len];
+    let trailer = b"\r\n";
+
+    let total = header.len() + payload.len() + trailer.len();
+    let mut written = 0usize;
+    while written < total {
+        let n = if written < header.len() {
+            let slices = [
+                IoSlice::new(&header[written..]),
+                IoSlice::new(payload),
+                IoSlice::new(trailer),
+            ];
+            writer.write_vectored(&slices).await?
+        } else if written < header.len() + payload.len() {
+            let payload_off = written - header.len();
+            let slices = [IoSlice::new(&payload[payload_off..]), IoSlice::new(trailer)];
+            writer.write_vectored(&slices).await?
+        } else {
+            let trailer_off = written - header.len() - payload.len();
+            writer.write(&trailer[trailer_off..]).await?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write HTTP chunk",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -801,11 +970,13 @@ impl TransportStreamPacer {
             if self.scan_tail.is_empty() {
                 return None;
             }
+            let tail_len = self.scan_tail.len().min(MPEG_TS_PACKET_SIZE * 4);
             let boundary_len = payload.len().min(MPEG_TS_PACKET_SIZE * 4);
-            let mut boundary = Vec::with_capacity(self.scan_tail.len() + boundary_len);
-            boundary.extend_from_slice(&self.scan_tail);
-            boundary.extend_from_slice(&payload[..boundary_len]);
-            latest_transport_stream_pcr(&boundary, self.pcr_pid)
+            let mut boundary = [0u8; MPEG_TS_PACKET_SIZE * 8];
+            boundary[..tail_len]
+                .copy_from_slice(&self.scan_tail[self.scan_tail.len() - tail_len..]);
+            boundary[tail_len..tail_len + boundary_len].copy_from_slice(&payload[..boundary_len]);
+            latest_transport_stream_pcr(&boundary[..tail_len + boundary_len], self.pcr_pid)
         });
 
         if payload.len() >= MPEG_TS_PACKET_SIZE * 4 {
@@ -1001,7 +1172,7 @@ async fn forward_playback_remux_as_chunked_stream<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
     let Some(mut stdout) = child.stdout.take() else {
         graceful_kill(&mut child, GRACEFUL_KILL_TIMEOUT).await;
@@ -1034,19 +1205,21 @@ where
     let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel(STREAM_PROXY_READ_AHEAD_CHUNKS);
     let reader = tokio::spawn(async move {
         let mut received_data = false;
+        let mut read_buf = vec![0u8; 64 * 1024];
         loop {
-            let mut chunk = vec![0u8; 64 * 1024];
             let read_timeout = if received_data {
                 REMUX_READ_TIMEOUT
             } else {
                 PROXY_STARTUP_READ_TIMEOUT
             };
-            match tokio::time::timeout(read_timeout, stdout.read(&mut chunk)).await {
+            match tokio::time::timeout(read_timeout, stdout.read(&mut read_buf)).await {
                 Err(_) => return StreamForwardOutcome::UpstreamReadTimeout,
                 Ok(Ok(0)) => return StreamForwardOutcome::Completed,
                 Ok(Ok(read)) => {
                     received_data = true;
-                    chunk.truncate(read);
+                    // Copy only the actual bytes read so small pipe chunks do
+                    // not retain a full 64 KiB heap allocation in the queue.
+                    let chunk = read_buf[..read].to_vec();
                     let permits = read.min(STREAM_PROXY_READ_AHEAD_BYTES) as u32;
                     let permit = match budget.clone().acquire_many_owned(permits).await {
                         Ok(permit) => permit,
@@ -1076,11 +1249,7 @@ where
             tokio::time::sleep(delay).await;
         }
 
-        let size_line = format!("{:x}\r\n", chunk.len());
-        if writer.write_all(size_line.as_bytes()).await.is_err()
-            || writer.write_all(&chunk).await.is_err()
-            || writer.write_all(b"\r\n").await.is_err()
-        {
+        if write_http_chunk(writer, &chunk).await.is_err() {
             reader.abort();
             graceful_kill(&mut child, GRACEFUL_KILL_TIMEOUT).await;
             return StreamForwardResult {
@@ -1150,19 +1319,19 @@ fn latest_transport_stream_pcr(data: &[u8], preferred_pid: Option<u16>) -> Optio
             && data[*offset + MPEG_TS_PACKET_SIZE * 2] == 0x47
     })?;
 
-    let mut latest = None;
-    let mut offset = sync_offset;
-    while offset + MPEG_TS_PACKET_SIZE <= data.len() {
+    // Scan aligned packets backwards so we find the last PCR on the first hit.
+    let packet_count = (data.len() - sync_offset) / MPEG_TS_PACKET_SIZE;
+    for index in (0..packet_count).rev() {
+        let offset = sync_offset + index * MPEG_TS_PACKET_SIZE;
         let packet = &data[offset..offset + MPEG_TS_PACKET_SIZE];
         if let Some(pid) = transport_stream_packet_pid(packet)
             && preferred_pid.is_none_or(|preferred| preferred == pid)
             && let Some(pcr) = transport_stream_packet_pcr(packet)
         {
-            latest = Some((pid, pcr));
+            return Some((pid, pcr));
         }
-        offset += MPEG_TS_PACKET_SIZE;
     }
-    latest
+    None
 }
 
 fn transport_stream_packet_pid(packet: &[u8]) -> Option<u16> {
@@ -1226,7 +1395,6 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use futures::StreamExt;
-    use tokio::io::AsyncWriteExt;
 
     let mut bytes_forwarded = 0u64;
     let budget = Arc::new(tokio::sync::Semaphore::new(STREAM_PROXY_READ_AHEAD_BYTES));
@@ -1274,11 +1442,7 @@ where
                 tokio::time::sleep(delay).await;
             }
         }
-        let size_line = format!("{:x}\r\n", chunk.len());
-        if writer.write_all(size_line.as_bytes()).await.is_err()
-            || writer.write_all(&chunk).await.is_err()
-            || writer.write_all(b"\r\n").await.is_err()
-        {
+        if write_http_chunk(writer, &chunk).await.is_err() {
             reader.abort();
             return StreamForwardResult {
                 outcome: StreamForwardOutcome::DownstreamClosed,
@@ -1350,7 +1514,16 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
         port
     );
 
+    let state_for_guard = Arc::clone(host.app_state());
+    state_for_guard
+        .streaming_proxy_port
+        .store(port, Ordering::Release);
+    state_for_guard
+        .streaming_proxy_alive
+        .store(true, Ordering::Release);
+
     tokio::spawn(async move {
+        let _alive_guard = StreamingProxyAliveGuard(state_for_guard);
         loop {
             let (mut socket, _addr) = match listener.accept().await {
                 Ok(conn) => conn,
@@ -1397,10 +1570,9 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                     .map(|id| PlaybackTransport::new(Arc::clone(&host), id));
                 let url = request.url;
                 let reconnect = request.reconnect;
-                let allow_private = allows_private_hosts(&url, request.trusted).await;
-
-                match check_upstream_url(&url, allow_private).await {
-                    Ok(()) => {}
+                let allow_private = match classify_initial_upstream_url(&url, request.trusted).await
+                {
+                    Ok(allow) => allow,
                     Err(SafeFetchError::Unresolved) => {
                         log::warn!(
                             "[StreamProxy] Upstream host did not resolve for {}",
@@ -1416,9 +1588,11 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                         let _ = socket.write_all(response.as_bytes()).await;
                         return;
                     }
-                }
+                };
 
-                log::info!("[StreamProxy] Streaming {}", redact_url(&url));
+                if log::log_enabled!(log::Level::Info) {
+                    log::info!("[StreamProxy] Streaming {}", redact_url(&url));
+                }
 
                 // Fetch upstream with streaming body using settings-aware client
                 let state = host.app_state();
@@ -1426,16 +1600,6 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                     let settings = state.settings.lock().await;
                     (settings.user_agent.clone(), settings.accept_invalid_certs)
                 };
-
-                // Infinite live bodies need a much shorter inactivity timeout
-                // than buffered HLS responses so reconnects happen promptly.
-                // Keep this client local to the downstream playback session so
-                // its cookie jar is retained across upstream reconnects.
-                let client = build_proxy_client(
-                    accept_invalid_certs,
-                    PROXY_CONNECT_TIMEOUT,
-                    PROXY_STARTUP_READ_TIMEOUT,
-                );
 
                 let user_agent = HeaderValue::from_str(&user_agent)
                     .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
@@ -1512,9 +1676,25 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                     return;
                 }
 
-                let response = match fetch_with_hop_validation(&url, allow_private, |target| {
-                    client.get(target).header(USER_AGENT, user_agent.clone())
-                })
+                // Non-reconnecting requests (such as ffprobe/ffmpeg probes)
+                // reuse a cached streaming client to avoid reloading TLS CA
+                // roots per request. Reconnecting playback sessions keep an
+                // isolated cookie jar across upstream reconnects.
+                let client = if reconnect {
+                    build_proxy_client(
+                        accept_invalid_certs,
+                        PROXY_CONNECT_TIMEOUT,
+                        PROXY_STARTUP_READ_TIMEOUT,
+                    )
+                } else {
+                    get_or_create_streaming_client(state, accept_invalid_certs)
+                };
+
+                let response = match fetch_with_hop_validation_prechecked(
+                    &url,
+                    allow_private,
+                    |target| client.get(target).header(USER_AGENT, user_agent.clone()),
+                )
                 .await
                 {
                     Ok(resp) => resp,
@@ -2706,5 +2886,113 @@ segment.ts
         assert!(!is_safe_upstream_url("http://[::ffff:10.0.0.1]/", false).await);
         assert!(is_safe_upstream_url("http://8.8.8.8/", false).await);
         assert!(is_safe_upstream_url("http://[2606:4700:4700::1111]/", false).await);
+    }
+
+    #[tokio::test]
+    async fn write_http_chunk_frames_payloads_exactly() {
+        let (mut writer, mut reader) = tokio::io::duplex(128 * 1024);
+        let large = vec![b'A'; 70 * 1024];
+        let large_expected = large.clone();
+        let write_task = tokio::spawn(async move {
+            write_http_chunk(&mut writer, b"").await.unwrap();
+            write_http_chunk(&mut writer, b"hello").await.unwrap();
+            write_http_chunk(&mut writer, &large).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).await.unwrap();
+        write_task.await.unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"5\r\nhello\r\n");
+        expected.extend_from_slice(format!("{:x}\r\n", large_expected.len()).as_bytes());
+        expected.extend_from_slice(&large_expected);
+        expected.extend_from_slice(b"\r\n");
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn latest_transport_stream_pcr_reverse_scan_returns_last_pcr() {
+        let mut ts = vec![0u8; MPEG_TS_PACKET_SIZE * 6];
+        for i in 0..6 {
+            let base = i * MPEG_TS_PACKET_SIZE;
+            ts[base] = 0x47;
+            ts[base + 1] = 0x01;
+            ts[base + 2] = 0x00; // PID 0x100
+            ts[base + 3] = 0x10;
+        }
+        // Set PCR on packet 1 (pcr_base = 1000) and packet 4 (pcr_base = 4500).
+        for (pkt_idx, pcr_base) in [(1usize, 1_000u64), (4usize, 4_500u64)] {
+            let base = pkt_idx * MPEG_TS_PACKET_SIZE;
+            ts[base + 3] = 0x30;
+            ts[base + 4] = 7;
+            ts[base + 5] = 0x10;
+            ts[base + 6] = ((pcr_base >> 25) & 0xff) as u8;
+            ts[base + 7] = ((pcr_base >> 17) & 0xff) as u8;
+            ts[base + 8] = ((pcr_base >> 9) & 0xff) as u8;
+            ts[base + 9] = ((pcr_base >> 1) & 0xff) as u8;
+            ts[base + 10] = (((pcr_base & 1) as u8) << 7) | 0x7e;
+            ts[base + 11] = 0;
+        }
+
+        let found = latest_transport_stream_pcr(&ts, None);
+        assert_eq!(found, Some((0x100, 4_500 * 300)));
+    }
+
+    #[tokio::test]
+    async fn ensure_streaming_proxy_port_uses_liveness_flag_and_rebinds_when_cleared() {
+        let dir = std::env::temp_dir().join(format!("iptv-proxy-alive-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let host =
+            crate::engine::host::HeadlessHost::new(dir.clone(), serde_json::Map::new(), |_, _| {});
+
+        let port1 = ensure_streaming_proxy_port(&host).await;
+        assert_ne!(port1, 0);
+        assert!(
+            host.app_state()
+                .streaming_proxy_alive
+                .load(Ordering::Acquire)
+        );
+
+        let port2 = ensure_streaming_proxy_port(&host).await;
+        assert_eq!(port1, port2);
+
+        // Clearing liveness triggers a fresh bind.
+        host.app_state()
+            .streaming_proxy_alive
+            .store(false, Ordering::Release);
+        let port3 = ensure_streaming_proxy_port(&host).await;
+        assert_ne!(port3, 0);
+        assert_ne!(port3, port1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prechecked_hop_validation_blocks_redirect_to_private_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 1024]).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/start");
+        // Simulate an already-validated initial URL with allow_private = false;
+        // hop 1 redirects to loopback and MUST still be blocked.
+        let err = fetch_with_hop_validation_prechecked(&url, false, |target| client.get(target))
+            .await
+            .expect_err("redirect to private IP must be blocked on hop >= 1");
+        assert!(matches!(err, SafeFetchError::Blocked));
     }
 }

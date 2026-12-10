@@ -1,10 +1,46 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::error::AppError;
 use crate::models::channel::ChannelStatus;
 use crate::models::scan::RetryBackoff;
+
+const MAX_CACHED_PROXY_CLIENTS: usize = 64;
+
+static PROXY_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> =
+    OnceLock::new();
+
+fn cached_proxy_client(proxy: &str, timeout: f64) -> Option<reqwest::Client> {
+    let timeout_ms = (timeout.max(0.1) * 1000.0).round() as u64;
+    let key = (proxy.to_string(), timeout_ms);
+    let cache = PROXY_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(client) = guard.get(&key)
+    {
+        return Some(client.clone());
+    }
+
+    let proxy_url = reqwest::Proxy::all(proxy).ok()?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy_url)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs_f64(timeout))
+        .build()
+        .ok()?;
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_PROXY_CLIENTS {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Some(client)
+}
 
 fn is_valid_proxy_entry(candidate: &str) -> bool {
     let parsed = match Url::parse(candidate) {
@@ -132,19 +168,8 @@ async fn test_with_proxy_cancellable(
         return false;
     }
 
-    let proxy_url = match reqwest::Proxy::all(proxy) {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-
-    let client = match reqwest::Client::builder()
-        .proxy(proxy_url)
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs_f64(timeout))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
+    let Some(client) = cached_proxy_client(proxy, timeout) else {
+        return false;
     };
 
     let outcome = crate::engine::checker::check_channel_status_with_debug(
@@ -166,7 +191,8 @@ fn proxy_confirms_access(status: ChannelStatus) -> bool {
     matches!(status, ChannelStatus::Alive | ChannelStatus::Drm)
 }
 
-/// Confirm geoblock by testing with up to 3 random proxies.
+/// Confirm geoblock by testing up to 3 random proxies concurrently, cancelling
+/// remaining probes as soon as one confirms stream access.
 pub async fn confirm_geoblock(
     url: &str,
     proxy_list: &[String],
@@ -175,6 +201,10 @@ pub async fn confirm_geoblock(
 ) -> crate::models::channel::ChannelStatus {
     use rand::seq::IndexedRandom;
 
+    if cancel.is_cancelled() || proxy_list.is_empty() {
+        return crate::models::channel::ChannelStatus::GeoblockedUnconfirmed;
+    }
+
     // Collect sample before any await to avoid Send issues with rng
     let sample: Vec<String> = {
         let mut rng = rand::rng();
@@ -182,13 +212,27 @@ pub async fn confirm_geoblock(
         proxy_list.sample(&mut rng, sample_count).cloned().collect()
     };
 
-    for proxy in &sample {
-        if cancel.is_cancelled() {
-            break;
-        }
-        log::debug!("Testing geoblock via proxy: {}", proxy);
-        if test_with_proxy_cancellable(url, proxy, timeout, 3, cancel).await {
+    let attempt_cancel = cancel.child_token();
+    let mut set = JoinSet::new();
+    for proxy in sample {
+        let url = url.to_string();
+        let child_cancel = attempt_cancel.clone();
+        set.spawn(async move {
+            log::debug!("Testing geoblock via proxy: {}", proxy);
+            test_with_proxy_cancellable(&url, &proxy, timeout, 3, &child_cancel).await
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        if matches!(joined, Ok(true)) {
+            attempt_cancel.cancel();
+            set.abort_all();
             return crate::models::channel::ChannelStatus::GeoblockedConfirmed;
+        }
+        if cancel.is_cancelled() {
+            attempt_cancel.cancel();
+            set.abort_all();
+            break;
         }
     }
 

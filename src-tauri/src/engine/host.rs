@@ -21,6 +21,12 @@ pub const SETTINGS_STORE_FILE: &str = "settings.json";
 pub trait Host: Send + Sync + 'static {
     fn app_state(&self) -> &Arc<AppState>;
 
+    /// Whether this host consumes events named `event`. Returning `false`
+    /// lets [`emit`](dyn Host::emit) skip serializing unused payloads.
+    fn wants_event(&self, _event: &str) -> bool {
+        true
+    }
+
     /// Deliver an event whose payload is already JSON. Call
     /// [`emit`](dyn Host::emit) instead.
     fn emit_json(&self, event: &str, payload: String);
@@ -43,6 +49,9 @@ impl dyn Host {
     /// Report an event to whoever is watching: the webview's listeners, or
     /// the CLI's progress output.
     pub fn emit<S: Serialize>(&self, event: &str, payload: S) {
+        if !self.wants_event(event) {
+            return;
+        }
         match serde_json::to_string(&payload) {
             Ok(json) => self.emit_json(event, json),
             Err(error) => log::warn!("Failed to serialize `{event}` event: {error}"),
@@ -92,11 +101,14 @@ pub struct HeadlessHost(Arc<Headless>);
 
 /// Receives an event's name and JSON payload.
 type EventHandler = Box<dyn Fn(&str, &str) + Send + Sync>;
+/// Filters which event names the headless host wants serialized.
+type EventFilter = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 struct Headless {
     state: Arc<AppState>,
     data_dir: PathBuf,
     store: serde_json::Map<String, serde_json::Value>,
+    wants_event: Option<EventFilter>,
     on_event: EventHandler,
 }
 
@@ -112,6 +124,24 @@ impl HeadlessHost {
             state: AppState::new(),
             data_dir,
             store,
+            wants_event: None,
+            on_event: Box::new(on_event),
+        }))
+    }
+
+    /// Like [`new`](Self::new), but skips JSON serialization for events where
+    /// `wants_event` returns `false`.
+    pub fn with_event_filter(
+        data_dir: PathBuf,
+        store: serde_json::Map<String, serde_json::Value>,
+        wants_event: impl Fn(&str) -> bool + Send + Sync + 'static,
+        on_event: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(Headless {
+            state: AppState::new(),
+            data_dir,
+            store,
+            wants_event: Some(Box::new(wants_event)),
             on_event: Box::new(on_event),
         }))
     }
@@ -120,6 +150,10 @@ impl HeadlessHost {
 impl Host for HeadlessHost {
     fn app_state(&self) -> &Arc<AppState> {
         &self.0.state
+    }
+
+    fn wants_event(&self, event: &str) -> bool {
+        self.0.wants_event.as_ref().is_none_or(|f| f(event))
     }
 
     fn emit_json(&self, event: &str, payload: String) {
@@ -146,5 +180,43 @@ impl Host for HeadlessHost {
 
     fn share(&self) -> Arc<dyn Host> {
         Arc::new(self.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct PanicOnSerialize;
+
+    impl Serialize for PanicOnSerialize {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            panic!("filtered event should not be serialized")
+        }
+    }
+
+    #[test]
+    fn headless_host_event_filter_skips_serializing_unwanted_events() {
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&received);
+        let host = HeadlessHost::with_event_filter(
+            std::env::temp_dir(),
+            serde_json::Map::new(),
+            |event| event == "scan://progress",
+            move |event, _| {
+                seen.lock().unwrap().push(event.to_string());
+            },
+        );
+        let dyn_host: &dyn Host = &host;
+
+        // Must NOT panic because `wants_event` short-circuits before `serde_json::to_string`.
+        dyn_host.emit("scan://channel-results-batch", PanicOnSerialize);
+        dyn_host.emit("scan://progress", serde_json::json!({"completed": 1}));
+
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            &["scan://progress".to_string()]
+        );
     }
 }

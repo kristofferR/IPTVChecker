@@ -671,10 +671,20 @@ async fn run_scan(
     console: Arc<Console>,
     watch_for_stop: fn(CancellationToken, Arc<Console>),
 ) -> Result<i32, String> {
-    let host = HeadlessHost::new(data_dir, store, {
-        let console = Arc::clone(&console);
-        move |event, payload| console.on_event(event, payload)
-    });
+    let host = HeadlessHost::with_event_filter(
+        data_dir,
+        store,
+        |event| {
+            matches!(
+                event,
+                "scan://progress" | "scan://network-paused" | "scan://screenshots-paused"
+            )
+        },
+        {
+            let console = Arc::clone(&console);
+            move |event, payload| console.on_event(event, payload)
+        },
+    );
     *host.app_state().settings.lock().await = settings.clone();
 
     let preview = open_target(&host, args)

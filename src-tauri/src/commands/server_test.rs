@@ -37,6 +37,7 @@ const SERVER_TEST_MAX_SCREENSHOTS: usize = 2;
 const SERVER_TEST_PROBE_CHANNELS: usize = 2;
 const SERVER_TEST_MAX_CONCURRENT_SERVERS: usize = 4;
 
+#[cfg(test)]
 fn build_server_test_client(
     timeout: Duration,
     accept_invalid_certs: bool,
@@ -50,11 +51,196 @@ fn build_server_test_client(
         .build()
 }
 
+fn build_shared_server_test_client(
+    accept_invalid_certs: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT)
+        .build()
+}
+
+#[cfg(test)]
 async fn server_test_get(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<reqwest::Response, SafeFetchError> {
     fetch_with_hop_validation(url, false, |target| client.get(target)).await
+}
+
+async fn server_test_get_with_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response, SafeFetchError> {
+    fetch_with_hop_validation(url, false, |target| client.get(target).timeout(timeout)).await
+}
+
+fn deserialize_stream_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StreamIdVisitor;
+    impl<'de> serde::de::Visitor<'de> for StreamIdVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a stream_id string or number")
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(StreamIdVisitor)
+}
+
+fn deserialize_has_non_empty_icon<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct HasIconVisitor;
+    impl<'de> serde::de::Visitor<'de> for HasIconVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional stream_icon string")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(!v.is_empty())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(!v.is_empty())
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(false)
+        }
+    }
+
+    deserializer.deserialize_any(HasIconVisitor)
+}
+
+#[derive(serde::Deserialize)]
+struct XtreamLiveStreamSummary {
+    #[serde(default, deserialize_with = "deserialize_stream_id")]
+    stream_id: Option<String>,
+    #[serde(
+        default,
+        rename = "stream_icon",
+        deserialize_with = "deserialize_has_non_empty_icon"
+    )]
+    has_icon: bool,
+}
+
+fn parse_xtream_stream_ids(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), AppError> {
+    let streams: Vec<XtreamLiveStreamSummary> = serde_json::from_slice(bytes)
+        .map_err(|e| AppError::Parse(format!("Failed to parse live streams JSON: {}", e)))?;
+
+    let mut with_icon = Vec::new();
+    let mut without_icon = Vec::new();
+    for entry in streams {
+        let Some(id) = entry.stream_id else {
+            continue;
+        };
+        if entry.has_icon {
+            with_icon.push(id);
+        } else {
+            without_icon.push(id);
+        }
+    }
+    Ok((with_icon, without_icon))
 }
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
@@ -120,16 +306,13 @@ fn emit_server_test_progress(app: &tauri::AppHandle, message: &str) {
 }
 
 async fn fetch_xtream_stream_ids(
+    client: &reqwest::Client,
     server: &Url,
     username: &str,
     password: &str,
-    accept_invalid_certs: bool,
 ) -> Result<Vec<String>, AppError> {
     let streams_url =
         build_xtream_player_api_action_url(server, username, password, "get_live_streams");
-
-    let client = build_server_test_client(XTREAM_JSON_API_TIMEOUT, accept_invalid_certs)
-        .map_err(|e| AppError::Other(format!("Failed to build HTTP client: {}", e)))?;
 
     // Retry once on body-read failures (chunked transfer can drop mid-stream)
     let mut last_error = None;
@@ -139,7 +322,13 @@ async fn fetch_xtream_stream_ids(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        let response = match server_test_get(&client, streams_url.as_str()).await {
+        let response = match server_test_get_with_timeout(
+            client,
+            streams_url.as_str(),
+            XTREAM_JSON_API_TIMEOUT,
+        )
+        .await
+        {
             Ok(resp) => resp,
             Err(error) => {
                 last_error = Some(format!(
@@ -178,28 +367,8 @@ async fn fetch_xtream_stream_ids(
             }
         };
 
-        let streams: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
-            .map_err(|e| AppError::Parse(format!("Failed to parse live streams JSON: {}", e)))?;
-
         // Partition into channels with icons (more likely real video) vs without
-        let mut with_icon = Vec::new();
-        let mut without_icon = Vec::new();
-        for entry in &streams {
-            let id = match entry.get("stream_id") {
-                Some(serde_json::Value::Number(n)) => n.to_string(),
-                Some(serde_json::Value::String(s)) => s.clone(),
-                _ => continue,
-            };
-            let has_icon = entry
-                .get("stream_icon")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty());
-            if has_icon {
-                with_icon.push(id);
-            } else {
-                without_icon.push(id);
-            }
-        }
+        let (mut with_icon, mut without_icon) = parse_xtream_stream_ids(&bytes)?;
         // Shuffle each group, then prioritize channels with icons
         with_icon.shuffle(&mut rand::rng());
         without_icon.shuffle(&mut rand::rng());
@@ -216,15 +385,15 @@ async fn fetch_xtream_stream_ids(
 
 async fn discover_working_channels(
     app: &tauri::AppHandle,
+    client: &reqwest::Client,
     server: &Url,
     username: &str,
     password: &str,
-    accept_invalid_certs: bool,
 ) -> Result<Vec<String>, AppError> {
     use crate::engine::checker::is_placeholder_url;
 
     emit_server_test_progress(app, "Fetching channel list...");
-    let ids = fetch_xtream_stream_ids(server, username, password, accept_invalid_certs).await?;
+    let ids = fetch_xtream_stream_ids(client, server, username, password).await?;
     if ids.is_empty() {
         return Err(AppError::Other(
             "Server returned no live streams".to_string(),
@@ -232,9 +401,6 @@ async fn discover_working_channels(
     }
 
     // ids are pre-shuffled with icon-having channels first (more likely real video)
-
-    let client = build_server_test_client(SERVER_TEST_DISCOVERY_HTTP_TIMEOUT, accept_invalid_certs)
-        .map_err(|e| AppError::Other(format!("Failed to build HTTP client: {}", e)))?;
 
     let mut working = Vec::new();
     let limit = ids.len().min(SERVER_TEST_MAX_CHANNEL_CANDIDATES);
@@ -254,7 +420,9 @@ async fn discover_working_channels(
 
         // HTTP-only check: verify the stream responds with 200 and isn't a placeholder.
         // No ffprobe here — quality probing happens per-server in Phase 3.
-        match server_test_get(&client, &stream_url).await {
+        match server_test_get_with_timeout(client, &stream_url, SERVER_TEST_DISCOVERY_HTTP_TIMEOUT)
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 let final_url = resp.url().to_string();
                 if is_placeholder_url(&final_url) {
@@ -279,9 +447,9 @@ async fn discover_working_channels(
     Ok(working)
 }
 
-fn read_file_as_base64_data_uri(path: &std::path::Path) -> Option<String> {
+async fn read_file_as_base64_data_uri(path: &std::path::Path) -> Option<String> {
     use base64::Engine;
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = tokio::fs::read(path).await.ok()?;
     let mime = match path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -299,22 +467,17 @@ fn read_file_as_base64_data_uri(path: &std::path::Path) -> Option<String> {
 
 async fn probe_server_channels(
     app: &tauri::AppHandle,
+    client: &reqwest::Client,
     server: &Url,
     username: &str,
     password: &str,
     stream_ids: &[String],
     screenshot_dir: &std::path::Path,
-    accept_invalid_certs: bool,
 ) -> Vec<XtreamChannelProbe> {
     let cancel = CancellationToken::new();
-    let client = build_server_test_client(SERVER_TEST_STREAM_TIMEOUT, accept_invalid_certs);
-
-    let client = match client {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
 
     let server_host = server.host_str().unwrap_or("unknown");
+    let screenshot_dir_str = screenshot_dir.to_string_lossy().to_string();
     let mut probes = Vec::new();
     let mut screenshots_taken: usize = 0;
 
@@ -323,7 +486,8 @@ async fn probe_server_channels(
 
         // Measure TTFB + get resolved URL
         let started = Instant::now();
-        let http_result = server_test_get(&client, &stream_url).await;
+        let http_result =
+            server_test_get_with_timeout(client, &stream_url, SERVER_TEST_STREAM_TIMEOUT).await;
 
         let (latency_ms, resolved_url) = match http_result {
             Ok(resp) if resp.status().is_success() => {
@@ -337,62 +501,93 @@ async fn probe_server_channels(
         // Probe the already validated final hop so ffmpeg cannot independently
         // follow the original URL into a private redirect target.
         let probe_url = resolved_url.as_deref();
-        let (codec, resolution, fps) = if let Some(probe_url) = probe_url {
-            match ffmpeg::collect_probe_snapshot_with_timeout(
-                app,
-                probe_url,
-                None,
-                &cancel,
-                Some(SERVER_TEST_FFPROBE_TIMEOUT),
-            )
-            .await
-            {
-                Ok(snapshot) => {
-                    if let Some(video) = snapshot.video_info {
-                        (Some(video.codec), Some(video.resolution), video.fps)
-                    } else {
-                        (None, None, None)
+        let want_screenshot = screenshots_taken < SERVER_TEST_MAX_SCREENSHOTS;
+        let (codec, resolution, fps, screenshot) = if let Some(probe_url) = probe_url {
+            if want_screenshot {
+                let file_name = format!("{}-{}", server_host, stream_id);
+                match ffmpeg::run_combined_diagnostics(
+                    app,
+                    probe_url,
+                    None,
+                    PLAYLIST_DOWNLOAD_USER_AGENT,
+                    &screenshot_dir_str,
+                    &file_name,
+                    crate::models::settings::ScreenshotFormat::Webp,
+                    true,
+                    None,
+                    false,
+                    SERVER_TEST_FFPROBE_TIMEOUT.as_secs_f64(),
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(diag) => {
+                        let (codec, resolution, fps) = if let Some(video) = diag.video_info {
+                            (Some(video.codec), Some(video.resolution), video.fps)
+                        } else {
+                            (None, None, None)
+                        };
+                        let screenshot_path = if let Some(path) = diag.screenshot_path {
+                            Some(path)
+                        } else if ffmpeg::should_retry_screenshot_as_png(
+                            diag.screenshot_error_reason.as_deref(),
+                        ) {
+                            ffmpeg::capture_screenshot(
+                                app,
+                                probe_url,
+                                None,
+                                &screenshot_dir_str,
+                                &file_name,
+                                PLAYLIST_DOWNLOAD_USER_AGENT,
+                                crate::models::settings::ScreenshotFormat::Png,
+                                &cancel,
+                            )
+                            .await
+                            .ok()
+                        } else {
+                            None
+                        };
+                        let screenshot = match screenshot_path {
+                            Some(path) => {
+                                screenshots_taken += 1;
+                                read_file_as_base64_data_uri(std::path::Path::new(&path)).await
+                            }
+                            None => None,
+                        };
+                        (codec, resolution, fps, screenshot)
+                    }
+                    Err(e) => {
+                        log::debug!(
+                            "Combined probe failed for {} on {}: {}",
+                            stream_id,
+                            server_host,
+                            e
+                        );
+                        (None, None, None, None)
                     }
                 }
-                Err(_) => (None, None, None),
-            }
-        } else {
-            (None, None, None)
-        };
-
-        // Capture screenshot (limited to avoid excessive time)
-        let screenshot = if let Some(probe_url) =
-            probe_url.filter(|_| screenshots_taken < SERVER_TEST_MAX_SCREENSHOTS)
-        {
-            let file_name = format!("{}-{}", server_host, stream_id);
-            match ffmpeg::capture_screenshot(
-                app,
-                probe_url,
-                None,
-                &screenshot_dir.to_string_lossy(),
-                &file_name,
-                PLAYLIST_DOWNLOAD_USER_AGENT,
-                crate::models::settings::ScreenshotFormat::Webp,
-                &cancel,
-            )
-            .await
-            {
-                Ok(path) => {
-                    screenshots_taken += 1;
-                    read_file_as_base64_data_uri(std::path::Path::new(&path))
-                }
-                Err(e) => {
-                    log::debug!(
-                        "Screenshot failed for {} on {}: {}",
-                        stream_id,
-                        server_host,
-                        e
-                    );
-                    None
+            } else {
+                match ffmpeg::collect_probe_snapshot_with_timeout(
+                    app,
+                    probe_url,
+                    None,
+                    &cancel,
+                    Some(SERVER_TEST_FFPROBE_TIMEOUT),
+                )
+                .await
+                {
+                    Ok(snapshot) => {
+                        if let Some(video) = snapshot.video_info {
+                            (Some(video.codec), Some(video.resolution), video.fps, None)
+                        } else {
+                            (None, None, None, None)
+                        }
+                    }
+                    Err(_) => (None, None, None, None),
                 }
             }
         } else {
-            None
+            (None, None, None, None)
         };
 
         probes.push(XtreamChannelProbe {
@@ -410,21 +605,16 @@ async fn probe_server_channels(
 }
 
 async fn test_single_server_api(
+    client: &reqwest::Client,
     server: &Url,
     username: &str,
     password: &str,
-    accept_invalid_certs: bool,
 ) -> (Option<u64>, Option<XtreamAccountInfo>, Option<String>) {
     let api_url = build_xtream_player_api_url(server, username, password);
-    let client = build_server_test_client(XTREAM_PLAYER_API_TIMEOUT, accept_invalid_certs);
-
-    let client = match client {
-        Ok(c) => c,
-        Err(e) => return (None, None, Some(e.to_string())),
-    };
 
     let started = Instant::now();
-    let response = server_test_get(&client, api_url.as_str()).await;
+    let response =
+        server_test_get_with_timeout(client, api_url.as_str(), XTREAM_PLAYER_API_TIMEOUT).await;
 
     match response {
         Ok(resp) => {
@@ -526,6 +716,11 @@ async fn test_xtream_servers_inner(
         })
         .collect::<Result<Vec<_>, AppError>>()?;
 
+    // Build one shared HTTP client across Phases 1–3; per-request timeouts are
+    // applied on each RequestBuilder.
+    let shared_client = build_shared_server_test_client(accept_invalid_certs)
+        .map_err(|e| AppError::Other(format!("Failed to build HTTP client: {}", e)))?;
+
     // Phase 1: API test (parallel)
     emit_server_test_progress(
         app,
@@ -533,11 +728,11 @@ async fn test_xtream_servers_inner(
     );
 
     let api_results = stream::iter(normalized.into_iter().map(|(raw, url)| {
+        let client = shared_client.clone();
         let u = username.clone();
         let p = password.clone();
         async move {
-            let (api_latency, account, error) =
-                test_single_server_api(&url, &u, &p, accept_invalid_certs).await;
+            let (api_latency, account, error) = test_single_server_api(&client, &url, &u, &p).await;
             (raw, url, api_latency, account, error)
         }
     }))
@@ -597,9 +792,7 @@ async fn test_xtream_servers_inner(
 
     let mut working_channels = None;
     for server in &successful_servers {
-        match discover_working_channels(app, server, &username, &password, accept_invalid_certs)
-            .await
-        {
+        match discover_working_channels(app, &shared_client, server, &username, &password).await {
             Ok(channels) => {
                 working_channels = Some(channels);
                 break;
@@ -656,6 +849,7 @@ async fn test_xtream_servers_inner(
     let mut results = stream::iter(api_results.into_iter().map(
         |(raw, url, api_latency, account, api_error)| {
             let app = app.clone();
+            let client = shared_client.clone();
             let u = username.clone();
             let p = password.clone();
             let channels: Vec<String> = working_channels
@@ -678,16 +872,8 @@ async fn test_xtream_servers_inner(
                     };
                 }
 
-                let probes = probe_server_channels(
-                    &app,
-                    &url,
-                    &u,
-                    &p,
-                    &channels,
-                    &ss_dir,
-                    accept_invalid_certs,
-                )
-                .await;
+                let probes =
+                    probe_server_channels(&app, &client, &url, &u, &p, &channels, &ss_dir).await;
                 let latencies: Vec<u64> = probes.iter().filter_map(|p| p.latency_ms).collect();
                 let avg_latency = if latencies.is_empty() {
                     None
@@ -823,5 +1009,21 @@ mod tests {
             .expect_err("metadata endpoint should be blocked");
 
         assert!(error.into_message().contains("private or local"));
+    }
+
+    #[test]
+    fn parse_xtream_stream_ids_handles_numbers_strings_icons_and_extra_fields() {
+        let json = br#"[
+            {"stream_id": 101, "stream_icon": "https://cdn.example.invalid/101.png", "extra": {"nested": [1, 2, 3]}},
+            {"stream_id": "202", "stream_icon": ""},
+            {"stream_id": 303, "stream_icon": null},
+            {"stream_id": null, "stream_icon": "https://cdn.example.invalid/skip.png"},
+            {"name": "missing id", "stream_icon": "https://cdn.example.invalid/skip2.png"},
+            {"stream_id": "404", "stream_icon": "https://cdn.example.invalid/404.png"}
+        ]"#;
+        let (with_icon, without_icon) =
+            super::parse_xtream_stream_ids(json).expect("valid xtream payload");
+        assert_eq!(with_icon, vec!["101".to_string(), "404".to_string()]);
+        assert_eq!(without_icon, vec!["202".to_string(), "303".to_string()]);
     }
 }

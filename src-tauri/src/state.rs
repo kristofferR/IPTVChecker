@@ -54,6 +54,7 @@ pub struct WindowScanState {
     pub cancel_token: Option<CancellationToken>,
     pub scanning: bool,
     pub paused: bool,
+    pub paused_flag: Arc<std::sync::atomic::AtomicBool>,
     pub current_run_id: Option<String>,
     pub scan_log: Option<ScanDebugLog>,
     pub pause_notify: Arc<Notify>,
@@ -65,6 +66,7 @@ impl Default for WindowScanState {
             cancel_token: None,
             scanning: false,
             paused: false,
+            paused_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             current_run_id: None,
             scan_log: None,
             pause_notify: Arc::new(Notify::new()),
@@ -93,7 +95,9 @@ impl Drop for LocalPlaybackState {
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub proxy_client: Mutex<Option<(reqwest::Client, bool)>>,
+    pub streaming_client: std::sync::RwLock<Option<(reqwest::Client, bool)>>,
     pub streaming_proxy_port: std::sync::atomic::AtomicU16,
+    pub streaming_proxy_alive: std::sync::atomic::AtomicBool,
     pub streaming_proxy_start_lock: Mutex<()>,
     pub cast_state: Mutex<CastState>,
     pub local_playback: std::sync::Mutex<HashMap<String, LocalPlaybackState>>,
@@ -140,7 +144,9 @@ impl AppState {
         Arc::new(Self {
             settings: Mutex::new(AppSettings::default()),
             proxy_client: Mutex::new(None),
+            streaming_client: std::sync::RwLock::new(None),
             streaming_proxy_port: std::sync::atomic::AtomicU16::new(0),
+            streaming_proxy_alive: std::sync::atomic::AtomicBool::new(false),
             streaming_proxy_start_lock: Mutex::new(()),
             cast_state: Mutex::new(CastState::default()),
             local_playback: std::sync::Mutex::new(HashMap::new()),
@@ -173,7 +179,24 @@ impl AppState {
         let state = window_scan_states
             .entry(window_label.to_string())
             .or_default();
-        mutate(state)
+        let result = mutate(state);
+        state
+            .paused_flag
+            .store(state.paused, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    pub async fn window_pause_handle(
+        &self,
+        window_label: &str,
+    ) -> (Arc<std::sync::atomic::AtomicBool>, Arc<Notify>) {
+        self.with_window_scan_state(window_label, |scan_state| {
+            (
+                Arc::clone(&scan_state.paused_flag),
+                Arc::clone(&scan_state.pause_notify),
+            )
+        })
+        .await
     }
 
     pub async fn window_pause_notify(&self, window_label: &str) -> Arc<Notify> {

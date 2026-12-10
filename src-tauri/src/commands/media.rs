@@ -176,7 +176,13 @@ pub async fn capture_sample_clip(
     // A recapture supersedes this channel's earlier manual clips. Only the
     // app's own cache is pruned; a custom folder holds the user's files.
     if custom_dir_is_none {
-        remove_other_channel_clips(&output_dir, &file_name, Path::new(&clip.path));
+        let prune_dir = output_dir.clone();
+        let prune_stem = file_name.clone();
+        let prune_keep = PathBuf::from(&clip.path);
+        let _ = tokio::task::spawn_blocking(move || {
+            remove_other_channel_clips(&prune_dir, &prune_stem, &prune_keep);
+        })
+        .await;
     }
     Ok(clip)
 }
@@ -210,28 +216,171 @@ pub(crate) fn sweep_unreferenced_clips(dir: &Path, referenced: &HashSet<PathBuf>
     }
 }
 
+fn is_clip_file_name(name: &str) -> bool {
+    name.ends_with(".mp4") || name.ends_with(".ts")
+}
+
+fn clip_file_stem(name: &str) -> Option<&str> {
+    name.strip_suffix(".mp4")
+        .or_else(|| name.strip_suffix(".ts"))
+}
+
+/// Pre-scanned index of existing `.mp4`/`.ts` sample clips in a scan directory,
+/// allowing O(1) superseded-clip pruning per channel instead of re-reading the
+/// entire directory on every alive channel.
+pub(crate) struct ScanClipIndex {
+    entries: std::sync::Mutex<ScanClipIndexInner>,
+}
+
+struct ScanClipIndexInner {
+    by_key: std::collections::HashMap<String, Vec<PathBuf>>,
+    long_stems: Vec<(String, PathBuf)>,
+}
+
+impl ScanClipIndex {
+    pub(crate) fn scan_dir(dir: &Path) -> Self {
+        let mut by_key = std::collections::HashMap::<String, Vec<PathBuf>>::new();
+        let mut long_stems = Vec::<(String, PathBuf)>::new();
+
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name_str) = file_name.to_str() else {
+                    continue;
+                };
+                let Some(file_stem) = clip_file_stem(name_str) else {
+                    continue;
+                };
+                let path = entry.path();
+                Self::insert_into(&mut by_key, &mut long_stems, file_stem, path);
+            }
+        }
+
+        Self {
+            entries: std::sync::Mutex::new(ScanClipIndexInner { by_key, long_stems }),
+        }
+    }
+
+    fn insert_into(
+        by_key: &mut std::collections::HashMap<String, Vec<PathBuf>>,
+        long_stems: &mut Vec<(String, PathBuf)>,
+        file_stem: &str,
+        path: PathBuf,
+    ) {
+        if file_stem.chars().count() >= 115 {
+            long_stems.push((file_stem.to_string(), path.clone()));
+        }
+        by_key
+            .entry(file_stem.to_string())
+            .or_default()
+            .push(path.clone());
+        if let Some((prefix, digits)) = file_stem.rsplit_once('-')
+            && !digits.is_empty()
+            && digits.len() <= 4
+            && digits.as_bytes()[0] != b'0'
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits
+                .parse::<usize>()
+                .is_ok_and(|n| (2..=9_999).contains(&n))
+        {
+            by_key.entry(prefix.to_string()).or_default().push(path);
+        }
+    }
+
+    /// Prune any earlier clips belonging to `stem` other than `keep`, and
+    /// record `keep` in the index. Returns the paths that should be deleted
+    /// from disk so callers can unlink them off the lock (e.g. via
+    /// `spawn_blocking`).
+    pub(crate) fn take_superseded_clips(&self, stem: &str, keep: &Path) -> Vec<PathBuf> {
+        let base = ffmpeg::output_base(stem);
+        let mut to_remove = Vec::new();
+        let Ok(mut inner) = self.entries.lock() else {
+            return to_remove;
+        };
+
+        if let Some(candidates) = inner.by_key.get_mut(&base) {
+            candidates.retain(|path| {
+                let Some(file_stem) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(clip_file_stem)
+                else {
+                    return true;
+                };
+                if path != keep && ffmpeg::is_output_name_for_base(file_stem, &base) {
+                    if !to_remove.contains(path) {
+                        to_remove.push(path.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        if base.chars().count() >= 115 && !inner.long_stems.is_empty() {
+            inner.long_stems.retain(|(file_stem, path)| {
+                if path != keep && ffmpeg::is_output_name_for_base(file_stem, &base) {
+                    if !to_remove.contains(path) {
+                        to_remove.push(path.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        if let Some(keep_stem) = keep
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(clip_file_stem)
+        {
+            let inner = &mut *inner;
+            Self::insert_into(
+                &mut inner.by_key,
+                &mut inner.long_stems,
+                keep_stem,
+                keep.to_path_buf(),
+            );
+        }
+
+        to_remove
+    }
+}
+
 /// Delete a channel's earlier clips (`stem.{mp4,ts}`, `stem-N.{mp4,ts}`) in
-/// `dir`, except `keep`. One directory listing per capture is negligible next
-/// to the seconds each clip takes to record.
-pub(crate) fn remove_other_channel_clips(dir: &Path, stem: &str, keep: &Path) {
+/// `dir`, except `keep`.
+pub fn remove_other_channel_clips(dir: &Path, stem: &str, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for path in entries.flatten().map(|entry| entry.path()) {
-        let is_clip = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| matches!(ext, "mp4" | "ts"));
-        let same_channel = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| ffmpeg::is_output_name_for_stem(name, stem));
-        if is_clip
-            && same_channel
-            && path != keep
-            && let Err(error) = std::fs::remove_file(&path)
-        {
-            log::debug!("Failed to remove superseded sample clip: {}", error);
+    let base = ffmpeg::output_base(stem);
+    let keep_file_name = keep.file_name();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !is_clip_file_name(name_str) {
+            continue;
+        }
+        if keep_file_name == Some(file_name.as_os_str()) {
+            let path = entry.path();
+            if path == keep {
+                continue;
+            }
+        }
+        let Some(file_stem) = clip_file_stem(name_str) else {
+            continue;
+        };
+        if ffmpeg::is_output_name_for_base(file_stem, &base) {
+            let path = entry.path();
+            if path != keep
+                && let Err(error) = std::fs::remove_file(&path)
+            {
+                log::debug!("Failed to remove superseded sample clip: {}", error);
+            }
         }
     }
 }
@@ -528,5 +677,50 @@ mod tests {
             Some(Some((100, 199)))
         );
         assert_eq!(artifact_byte_span(Some("bytes=5000-"), 1_000), None);
+    }
+
+    #[test]
+    fn scan_clip_index_prunes_only_superseded_channel_clips_including_long_stems() {
+        let dir = std::env::temp_dir().join(format!("iptv-clip-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+
+        let long_stem = format!("9-{}", "a".repeat(120));
+        let long_base = crate::engine::ffmpeg::output_base(&long_stem);
+        let long_old = format!("{long_base}.ts");
+        let long_keep = format!("{long_base}-2.mp4");
+
+        for name in [
+            "3-News.ts",
+            "3-News-2.mp4",
+            "3-News-2.webp",
+            "3-News-HD.mp4",
+            "30-News.mp4",
+            "3-News-3.mp4",
+            long_old.as_str(),
+            long_keep.as_str(),
+        ] {
+            std::fs::write(dir.join(name), b"x").expect("fixture file");
+        }
+
+        let index = super::ScanClipIndex::scan_dir(&dir);
+
+        let mut pruned = index.take_superseded_clips("3-News", &dir.join("3-News-3.mp4"));
+        pruned.sort();
+        assert_eq!(
+            pruned,
+            vec![dir.join("3-News-2.mp4"), dir.join("3-News.ts")]
+        );
+        // Second call with the same keep file should find nothing left to prune.
+        assert!(
+            index
+                .take_superseded_clips("3-News", &dir.join("3-News-3.mp4"))
+                .is_empty()
+        );
+
+        let pruned_long = index.take_superseded_clips(&long_stem, &dir.join(&long_keep));
+        assert_eq!(pruned_long, vec![dir.join(&long_old)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

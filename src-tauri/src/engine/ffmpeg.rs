@@ -214,6 +214,19 @@ const SYSTEM_CA_BUNDLES: &[&str] = &[
     "/etc/ssl/ca-bundle.pem",             // openSUSE
 ];
 
+#[cfg(unix)]
+static RESOLVED_SYSTEM_CA_BUNDLE: OnceLock<Option<&'static str>> = OnceLock::new();
+
+#[cfg(unix)]
+fn resolve_system_ca_bundle() -> Option<&'static str> {
+    *RESOLVED_SYSTEM_CA_BUNDLE.get_or_init(|| {
+        SYSTEM_CA_BUNDLES
+            .iter()
+            .copied()
+            .find(|path| Path::new(path).is_file())
+    })
+}
+
 /// Prepares an ffmpeg/ffprobe spawn: no console window on Windows, and a
 /// system CA bundle on Unix unless the user set `SSL_CERT_FILE` themselves.
 pub(crate) fn configure_background_process(_command: &mut tokio::process::Command) {
@@ -225,9 +238,7 @@ pub(crate) fn configure_background_process(_command: &mut tokio::process::Comman
     }
     #[cfg(unix)]
     if std::env::var_os("SSL_CERT_FILE").is_none()
-        && let Some(bundle) = SYSTEM_CA_BUNDLES
-            .iter()
-            .find(|path| Path::new(path).is_file())
+        && let Some(bundle) = resolve_system_ca_bundle()
     {
         _command.env("SSL_CERT_FILE", bundle);
     }
@@ -390,11 +401,20 @@ pub(crate) fn sanitize_ffmpeg_stderr_line(line: &str) -> String {
         }
         return "Input #<REDACTED> from '<REDACTED_URL>'".to_string();
     }
+    if !trimmed.contains("://") {
+        return trimmed.to_string();
+    }
     FFMPEG_URL_RE
         .replace_all(trimmed, |captures: &regex::Captures<'_>| {
             redact_url(&captures[0])
         })
         .into_owned()
+}
+
+fn ends_with_ascii_ignore_case(haystack: &str, suffix: &str) -> bool {
+    haystack.len() >= suffix.len()
+        && haystack.as_bytes()[haystack.len() - suffix.len()..]
+            .eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 fn should_route_tool_through_stream_proxy(url: &str) -> bool {
@@ -405,35 +425,41 @@ fn should_route_tool_through_stream_proxy(url: &str) -> bool {
         return false;
     }
 
-    let path = parsed.path().to_ascii_lowercase();
+    let path = parsed.path();
     [
         ".ts", ".m2ts", ".mts", ".mp4", ".m4s", ".mov", ".mkv", ".avi", ".mpeg", ".mpg",
     ]
     .iter()
-    .any(|suffix| path.ends_with(suffix))
+    .any(|suffix| ends_with_ascii_ignore_case(path, suffix))
 }
 
+fn resolve_proxy_upstream_source_url<'a>(
+    url: &'a str,
+    route_hint_url: Option<&'a str>,
+) -> Option<&'a str> {
+    if should_route_tool_through_stream_proxy(url) {
+        return Some(url);
+    }
+    if let Some(hint) = route_hint_url
+        && hint != url
+        && should_route_tool_through_stream_proxy(hint)
+    {
+        return Some(hint);
+    }
+    None
+}
+
+#[cfg(test)]
 fn should_route_tool_through_stream_proxy_with_hint(
     url: &str,
     route_hint_url: Option<&str>,
 ) -> bool {
-    should_route_tool_through_stream_proxy(url)
-        || route_hint_url
-            .map(should_route_tool_through_stream_proxy)
-            .unwrap_or(false)
+    resolve_proxy_upstream_source_url(url, route_hint_url).is_some()
 }
 
+#[cfg(test)]
 fn proxy_upstream_source_url<'a>(url: &'a str, route_hint_url: Option<&'a str>) -> &'a str {
-    if should_route_tool_through_stream_proxy(url) {
-        url
-    } else if route_hint_url
-        .map(should_route_tool_through_stream_proxy)
-        .unwrap_or(false)
-    {
-        route_hint_url.unwrap_or(url)
-    } else {
-        url
-    }
+    resolve_proxy_upstream_source_url(url, route_hint_url).unwrap_or(url)
 }
 
 async fn prepare_stream_tool_url(
@@ -441,38 +467,41 @@ async fn prepare_stream_tool_url(
     url: &str,
     route_hint_url: Option<&str>,
 ) -> String {
-    if !should_route_tool_through_stream_proxy_with_hint(url, route_hint_url) {
+    let Some(proxy_source_url) = resolve_proxy_upstream_source_url(url, route_hint_url) else {
         return url.to_string();
-    }
+    };
 
-    let proxy_source_url = proxy_upstream_source_url(url, route_hint_url);
     let port = crate::engine::stream_proxy::ensure_streaming_proxy_port(host).await;
     if port == 0 {
-        log::debug!(
-            "Streaming proxy unavailable for ffmpeg/ffprobe input, using raw URL: {}",
-            redact_url(url)
-        );
+        if log::log_enabled!(log::Level::Debug) {
+            log::debug!(
+                "Streaming proxy unavailable for ffmpeg/ffprobe input, using raw URL: {}",
+                redact_url(url)
+            );
+        }
         return url.to_string();
     }
 
     let proxied = crate::engine::stream_proxy::build_streaming_proxy_url(port, proxy_source_url);
-    let routing_detail = format!(
-        "{}{}",
-        if proxy_source_url != url {
-            format!(" (resolved url: {})", redact_url(url))
-        } else {
-            String::new()
-        },
-        route_hint_url
-            .filter(|hint| *hint != proxy_source_url && *hint != url)
-            .map(|hint| format!(" (hint: {})", redact_url(hint)))
-            .unwrap_or_default()
-    );
-    log::debug!(
-        "Routing ffmpeg/ffprobe input via localhost proxy: {}{}",
-        redact_url(proxy_source_url),
-        routing_detail
-    );
+    if log::log_enabled!(log::Level::Debug) {
+        let routing_detail = format!(
+            "{}{}",
+            if proxy_source_url != url {
+                format!(" (resolved url: {})", redact_url(url))
+            } else {
+                String::new()
+            },
+            route_hint_url
+                .filter(|hint| *hint != proxy_source_url && *hint != url)
+                .map(|hint| format!(" (hint: {})", redact_url(hint)))
+                .unwrap_or_default()
+        );
+        log::debug!(
+            "Routing ffmpeg/ffprobe input via localhost proxy: {}{}",
+            redact_url(proxy_source_url),
+            routing_detail
+        );
+    }
     proxied
 }
 
@@ -643,7 +672,7 @@ pub fn build_screenshot_file_name(channel_index: usize, channel_name: &str) -> S
 }
 
 /// File name base for a media stem, before any collision suffix.
-fn output_base(stem: &str) -> String {
+pub(crate) fn output_base(stem: &str) -> String {
     let base = trim_windows_unsafe_edges(&truncate_stem(
         &sanitize_screenshot_stem(stem),
         MAX_SCREENSHOT_STEM_LEN,
@@ -687,18 +716,42 @@ fn unique_screenshot_output_path(output_dir: &Path, stem: &str, ext: &str) -> Pa
     output_dir.join(format!("{base}-{ts}.{ext}"))
 }
 
-/// Whether `file_stem` is a name [`unique_screenshot_output_path`] gives
-/// `stem`: the base itself or a `-N` collision variant, including the
-/// shortened base long names get.
-pub(crate) fn is_output_name_for_stem(file_stem: &str, stem: &str) -> bool {
-    let base = output_base(stem);
+/// Whether `file_stem` matches a precomputed [`output_base`] (`base` or
+/// `base-N` for `2..=9999`, including shortened long bases).
+pub(crate) fn is_output_name_for_base(file_stem: &str, base: &str) -> bool {
     if file_stem == base {
         return true;
     }
-    file_stem
-        .rsplit_once('-')
-        .and_then(|(_, digits)| digits.parse::<usize>().ok())
-        .is_some_and(|n| (2..=9_999).contains(&n) && file_stem == suffixed_output_base(&base, n))
+    let Some((prefix, digits)) = file_stem.rsplit_once('-') else {
+        return false;
+    };
+    if digits.is_empty()
+        || digits.len() > 4
+        || digits.as_bytes()[0] == b'0'
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(n) = digits.parse::<usize>() else {
+        return false;
+    };
+    if !(2..=9_999).contains(&n) {
+        return false;
+    }
+    let base_chars = base.chars().count();
+    if base_chars + 1 + digits.len() <= MAX_SCREENSHOT_STEM_LEN {
+        return prefix == base;
+    }
+    file_stem == suffixed_output_base(base, n)
+}
+
+/// Whether `file_stem` is a name [`unique_screenshot_output_path`] gives
+/// `stem`: the base itself or a `-N` collision variant, including the
+/// shortened base long names get.
+#[cfg(test)]
+pub(crate) fn is_output_name_for_stem(file_stem: &str, stem: &str) -> bool {
+    let base = output_base(stem);
+    is_output_name_for_base(file_stem, &base)
 }
 
 fn screenshot_header_is_valid(format: ScreenshotFormat, header: &[u8]) -> bool {
@@ -758,13 +811,15 @@ fn append_screenshot_output_args<'a>(
 }
 
 /// Run an ffmpeg/ffprobe command via resolved binary path with cancellation
-/// and optional timeout handling.
+/// and optional timeout handling. When `capture_stdout` is false, stdout is
+/// connected to null and no stdout reader task is spawned.
 async fn run_resolved_tool_command(
     resolved_bin: String,
     name: &str,
     args: &[&str],
     cancel: &CancellationToken,
     timeout: Option<std::time::Duration>,
+    capture_stdout: bool,
 ) -> Result<ToolCommandOutput, AppError> {
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
@@ -775,7 +830,12 @@ async fn run_resolved_tool_command(
 
     let mut child = command
         .args(args)
-        .stdout(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
+        .stdout(if capture_stdout {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stderr(std::process::Stdio::piped())
         // Insurance beyond token-driven graceful_kill: if the enclosing
         // future is dropped (task aborted, runtime shutdown, app exit), the
@@ -789,32 +849,24 @@ async fn run_resolved_tool_command(
 
     // Take pipes and spawn concurrent readers BEFORE waiting on the child.
     // This prevents deadlocks when output exceeds the OS pipe buffer (~64KB).
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_reader = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf).await;
-        }
-        buf
+            buf
+        })
     });
-    let stderr_reader = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let stderr_reader = spawn_stderr_tail_reader(child.stderr.take());
 
     let status = if let Some(timeout_duration) = timeout {
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stdout_reader.abort();
+                if let Some(reader) = stdout_reader {
+                    reader.abort();
+                }
                 stderr_reader.abort();
                 return Err(AppError::Cancelled);
             }
@@ -822,7 +874,9 @@ async fn run_resolved_tool_command(
                 graceful_kill(&mut child, GRACEFUL_KILL_TIMEOUT).await;
 
                 let stderr_buf = stderr_reader.await.unwrap_or_default();
-                stdout_reader.abort();
+                if let Some(reader) = stdout_reader {
+                    reader.abort();
+                }
 
                 let stderr = String::from_utf8_lossy(&stderr_buf).to_string();
                 return Err(AppError::Other(format!(
@@ -842,7 +896,9 @@ async fn run_resolved_tool_command(
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stdout_reader.abort();
+                if let Some(reader) = stdout_reader {
+                    reader.abort();
+                }
                 stderr_reader.abort();
                 return Err(AppError::Cancelled);
             }
@@ -853,7 +909,10 @@ async fn run_resolved_tool_command(
     };
 
     // Collect pipe output — completes quickly since child already exited.
-    let stdout_buf = stdout_reader.await.unwrap_or_default();
+    let stdout_buf = match stdout_reader {
+        Some(reader) => reader.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let stderr_buf = stderr_reader.await.unwrap_or_default();
 
     Ok(ToolCommandOutput {
@@ -871,9 +930,10 @@ async fn run_tool_command_with_output(
     args: &[&str],
     cancel: &CancellationToken,
     timeout: Option<std::time::Duration>,
+    capture_stdout: bool,
 ) -> Result<ToolCommandOutput, AppError> {
     let resolved_bin = resolve_binary(host, name);
-    run_resolved_tool_command(resolved_bin, name, args, cancel, timeout).await
+    run_resolved_tool_command(resolved_bin, name, args, cancel, timeout, capture_stdout).await
 }
 
 async fn run_tool_command(
@@ -883,7 +943,7 @@ async fn run_tool_command(
     cancel: &CancellationToken,
     timeout: Option<std::time::Duration>,
 ) -> Result<(String, String), AppError> {
-    let output = run_tool_command_with_output(host, name, args, cancel, timeout).await?;
+    let output = run_tool_command_with_output(host, name, args, cancel, timeout, true).await?;
 
     if !output.success {
         return Err(AppError::Other(format!(
@@ -907,10 +967,27 @@ pub async fn check_availability(host: &dyn Host) -> (bool, bool) {
     let no_cancel = CancellationToken::new();
     let version_timeout = Some(std::time::Duration::from_secs(5));
     let (ffmpeg_result, ffprobe_result) = tokio::join!(
-        run_tool_command(host, "ffmpeg", &["-version"], &no_cancel, version_timeout),
-        run_tool_command(host, "ffprobe", &["-version"], &no_cancel, version_timeout),
+        run_tool_command_with_output(
+            host,
+            "ffmpeg",
+            &["-version"],
+            &no_cancel,
+            version_timeout,
+            false
+        ),
+        run_tool_command_with_output(
+            host,
+            "ffprobe",
+            &["-version"],
+            &no_cancel,
+            version_timeout,
+            false
+        ),
     );
-    let result = (ffmpeg_result.is_ok(), ffprobe_result.is_ok());
+    let result = (
+        ffmpeg_result.is_ok_and(|out| out.success),
+        ffprobe_result.is_ok_and(|out| out.success),
+    );
     log::debug!(
         "ffmpeg available: {}, ffprobe available: {}",
         result.0,
@@ -1380,7 +1457,15 @@ async fn capture_screenshot_with_format_using_binary(
 
     // Capture the first available frame — no seeking (-ss) since live IPTV
     // streams don't support it reliably and it causes hangs.
-    let mut args = vec!["-y", "-user_agent", user_agent, "-i", url];
+    let mut args = vec![
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-user_agent",
+        user_agent,
+        "-i",
+        url,
+    ];
     append_screenshot_output_args(&mut args, format, &output_str);
 
     let command_output = run_resolved_tool_command(
@@ -1389,9 +1474,9 @@ async fn capture_screenshot_with_format_using_binary(
         &args,
         cancel,
         Some(timeout_duration),
+        false,
     )
     .await?;
-    let stderr_summary = stderr_excerpt(&command_output.stderr);
 
     if output_path.exists() {
         if let Err(error) = validate_captured_screenshot(&output_path, format) {
@@ -1407,6 +1492,7 @@ async fn capture_screenshot_with_format_using_binary(
             )));
         }
         if !command_output.success {
+            let stderr_summary = stderr_excerpt(&command_output.stderr);
             log::warn!(
                 "Screenshot captured for {} despite ffmpeg exiting {} - {}",
                 file_name,
@@ -1427,6 +1513,7 @@ async fn capture_screenshot_with_format_using_binary(
         );
         Err(AppError::Other(reason))
     } else {
+        let stderr_summary = stderr_excerpt(&command_output.stderr);
         let reason = if stderr_summary == "no stderr output" {
             "output file missing".to_string()
         } else {
@@ -1599,6 +1686,7 @@ async fn finalize_sample_clip(
     let ts_str = ts_path.to_string_lossy().to_string();
     let mp4_str = mp4_path.to_string_lossy().to_string();
     let args = [
+        "-hide_banner",
         "-y",
         "-nostdin",
         "-v",
@@ -1622,6 +1710,7 @@ async fn finalize_sample_clip(
         &args,
         cancel,
         Some(SAMPLE_CLIP_REMUX_TIMEOUT),
+        false,
     )
     .await;
     let remux_error = match remux {
@@ -1673,6 +1762,7 @@ async fn capture_sample_clip_using_binary(
     let ts_str = ts_path.to_string_lossy().to_string();
     let duration = duration_secs.to_string();
     let mut args = vec![
+        "-hide_banner",
         "-y",
         "-nostdin",
         "-user_agent",
@@ -1692,6 +1782,7 @@ async fn capture_sample_clip_using_binary(
         &args,
         cancel,
         Some(std::time::Duration::from_secs(u64::from(duration_secs)) + SAMPLE_CLIP_OPEN_GRACE),
+        false,
     )
     .await
     {
@@ -1785,7 +1876,7 @@ fn spawn_stderr_tail_reader(
 fn freeze_detect_filter(sample_secs: u64) -> String {
     // Most of the sample must be still; leaves a few seconds for startup.
     let min_frozen_secs = sample_secs.saturating_sub(3).max(2);
-    format!("scale=320:-2,freezedetect=n=-50dB:d={min_frozen_secs}")
+    format!("scale=320:-2:flags=fast_bilinear,freezedetect=n=-50dB:d={min_frozen_secs}")
 }
 
 /// True when freezedetect's last event is a freeze that had not ended when
@@ -1854,6 +1945,8 @@ pub async fn profile_bitrate(
 
     let mut child = command
         .args([
+            "-hide_banner",
+            "-nostdin",
             "-v",
             "verbose",
             "-user_agent",
@@ -1868,6 +1961,7 @@ pub async fn profile_bitrate(
             "null",
             "-",
         ])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -1991,61 +2085,68 @@ fn parse_ffmpeg_stderr(
     let mut format_bitrate_kbps: Option<u32> = None;
 
     for line in stderr.lines() {
-        // Video stream
-        if let Some(caps) = VIDEO_RE.captures(line) {
-            presence.has_video = true;
-            let codec = caps[1].to_string();
-
-            let (w, h) = RESOLUTION_RE
-                .captures(line)
-                .map(|c| {
-                    let w = c[1].parse::<u32>().ok();
-                    let h = c[2].parse::<u32>().ok();
-                    (w, h)
-                })
-                .unwrap_or((None, None));
-
-            let fps = FPS_RE
-                .captures(line)
-                .or_else(|| TBR_RE.captures(line))
-                .and_then(|c| c[1].parse::<f64>().ok())
-                .map(|f| f.round() as u32)
-                .filter(|&f| f > 0 && f <= 240);
-
-            let pixels = w.unwrap_or(0) as u64 * h.unwrap_or(0) as u64;
-            let hdr_format = detect_hdr_format_from_ffmpeg_line(line);
-            let is_better = match &best_video {
-                Some((_, _, _, _, prev_px, _)) => pixels > *prev_px,
-                None => true,
-            };
-            if is_better {
-                best_video = Some((codec, w, h, fps, pixels, hdr_format));
-            }
-
-            continue;
-        }
-
-        // Audio stream (take first)
-        if audio_info.is_none() {
-            if let Some(caps) = AUDIO_RE.captures(line) {
-                presence.has_audio = true;
+        if line.contains("Stream #") {
+            // Video stream
+            if line.contains("Video:")
+                && let Some(caps) = VIDEO_RE.captures(line)
+            {
+                presence.has_video = true;
                 let codec = caps[1].to_string();
-                let bitrate_kbps = AUDIO_BITRATE_RE
+
+                let (w, h) = RESOLUTION_RE
                     .captures(line)
-                    .and_then(|c| c[1].parse::<u32>().ok());
-                let channel_layout = AUDIO_LAYOUT_RE
+                    .map(|c| {
+                        let w = c[1].parse::<u32>().ok();
+                        let h = c[2].parse::<u32>().ok();
+                        (w, h)
+                    })
+                    .unwrap_or((None, None));
+
+                let fps = FPS_RE
                     .captures(line)
-                    .and_then(|captures| captures.get(1))
-                    .and_then(|value| normalize_audio_channel_layout(value.as_str(), None));
-                audio_info = Some(AudioInfo {
-                    codec: normalize_codec_name(&codec),
-                    bitrate_kbps,
-                    channel_layout,
-                });
+                    .or_else(|| TBR_RE.captures(line))
+                    .and_then(|c| c[1].parse::<f64>().ok())
+                    .map(|f| f.round() as u32)
+                    .filter(|&f| f > 0 && f <= 240);
+
+                let pixels = w.unwrap_or(0) as u64 * h.unwrap_or(0) as u64;
+                let hdr_format = detect_hdr_format_from_ffmpeg_line(line);
+                let is_better = match &best_video {
+                    Some((_, _, _, _, prev_px, _)) => pixels > *prev_px,
+                    None => true,
+                };
+                if is_better {
+                    best_video = Some((codec, w, h, fps, pixels, hdr_format));
+                }
+
                 continue;
             }
-        } else if line.contains("Audio:") && line.contains("Stream #") {
-            presence.has_audio = true;
+
+            // Audio stream (take first)
+            if audio_info.is_none() {
+                if line.contains("Audio:")
+                    && let Some(caps) = AUDIO_RE.captures(line)
+                {
+                    presence.has_audio = true;
+                    let codec = caps[1].to_string();
+                    let bitrate_kbps = AUDIO_BITRATE_RE
+                        .captures(line)
+                        .and_then(|c| c[1].parse::<u32>().ok());
+                    let channel_layout = AUDIO_LAYOUT_RE
+                        .captures(line)
+                        .and_then(|captures| captures.get(1))
+                        .and_then(|value| normalize_audio_channel_layout(value.as_str(), None));
+                    audio_info = Some(AudioInfo {
+                        codec: normalize_codec_name(&codec),
+                        bitrate_kbps,
+                        channel_layout,
+                    });
+                    continue;
+                }
+            } else if line.contains("Audio:") {
+                presence.has_audio = true;
+            }
+            continue;
         }
 
         // Format-level bitrate from Duration line
@@ -2202,7 +2303,15 @@ async fn run_combined_diagnostics_using_binary(
         .map(|p| p.to_string_lossy().to_string());
 
     // Build ffmpeg args
-    let mut args: Vec<&str> = vec!["-v", "verbose", "-user_agent", user_agent];
+    let mut args: Vec<&str> = vec![
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-v",
+        "verbose",
+        "-user_agent",
+        user_agent,
+    ];
     if sample_clip_secs.is_some() {
         args.extend_from_slice(&["-probesize", SAMPLE_CLIP_PROBESIZE]);
     }
@@ -2240,6 +2349,7 @@ async fn run_combined_diagnostics_using_binary(
 
     let mut child = command
         .args(&args)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -2278,7 +2388,7 @@ async fn run_combined_diagnostics_using_binary(
     let stderr_buf = stderr_reader.await.unwrap_or_default();
     let stderr = String::from_utf8_lossy(&stderr_buf);
     let stderr_has_output = !stderr.trim().is_empty();
-    let stderr_summary = stderr_excerpt(&stderr);
+    let mut cached_stderr_summary: Option<String> = None;
 
     // Parse stream metadata from verbose output
     let (track_presence, video_info, audio_info, format_bitrate_kbps) =
@@ -2291,7 +2401,11 @@ async fn run_combined_diagnostics_using_binary(
             timeout_duration.as_secs_f64()
         ))
     } else if stderr_has_output {
-        Some(stderr_summary.clone())
+        Some(
+            cached_stderr_summary
+                .get_or_insert_with(|| stderr_excerpt(&stderr))
+                .clone(),
+        )
     } else {
         Some("No decodable audio/video tracks reported by ffmpeg".to_string())
     };
@@ -2302,10 +2416,13 @@ async fn run_combined_diagnostics_using_binary(
         let read_secs = sample_secs.max(sample_clip_secs.map_or(0, u64::from));
         let kbps = parse_bytes_read(&stderr, read_secs);
         if kbps.is_none() && !timed_out {
-            if is_stream_open_failure_reason(&stderr_summary) {
+            let summary = cached_stderr_summary
+                .get_or_insert_with(|| stderr_excerpt(&stderr))
+                .as_str();
+            if is_stream_open_failure_reason(summary) {
                 log::debug!(
                     "Combined diagnostics skipped bitrate profile after ffmpeg input failure ({})",
-                    stderr_summary
+                    summary
                 );
             } else {
                 log::warn!(
@@ -2387,12 +2504,13 @@ async fn run_combined_diagnostics_using_binary(
         None => None,
     };
 
-    // Truncate stderr for debug log
+    // Truncate stderr for debug log: filter BEFORE sanitizing so URL regexes
+    // only run on the handful of retained lines rather than all verbose output.
     let diagnostics_output = {
         let relevant: String = stderr
             .lines()
-            .map(sanitize_ffmpeg_stderr_line)
-            .filter(|l| {
+            .filter(|raw| {
+                let l = strip_ffmpeg_log_prefix(raw);
                 l.contains("Stream #")
                     || l.contains("Duration:")
                     || l.contains("Input #")
@@ -2400,6 +2518,7 @@ async fn run_combined_diagnostics_using_binary(
                     || l.contains("Error")
             })
             .take(30)
+            .map(sanitize_ffmpeg_stderr_line)
             .collect::<Vec<_>>()
             .join("\n");
         if relevant.len() > MAX_FFPROBE_OUTPUT_CHARS {

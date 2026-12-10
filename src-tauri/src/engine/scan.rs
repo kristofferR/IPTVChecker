@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::commands::history;
+use crate::commands::media::ScanClipIndex;
 use crate::commands::settings;
 use crate::engine::host::Host;
 use crate::engine::xtream::apply_xtream_archive_flags_to_results;
@@ -24,8 +26,7 @@ use crate::models::backend_perf::BackendPerfSample;
 use crate::models::channel::{Channel, ChannelResult, ChannelStatus};
 use crate::models::playlist::PlaylistPreview;
 use crate::models::scan::{
-    RetryBackoff, ScanConfig, ScanErrorPayload, ScanEvent, ScanProgress, ScanResultBatchPayload,
-    ScanSummary,
+    RetryBackoff, ScanConfig, ScanErrorPayload, ScanEvent, ScanProgress, ScanSummary,
 };
 use crate::models::scan_log::{ChannelDebugLog, ScanDebugLog};
 use crate::models::settings::ScreenshotFormat;
@@ -36,11 +37,26 @@ const PROGRESS_EMIT_INTERVAL_MS: u64 = 50;
 const CHECKPOINT_FLUSH_INTERVAL_MS: u64 = 250;
 const CHECKPOINT_FLUSH_MAX_BATCH: usize = 128;
 const RESULT_BATCH_MAX_ITEMS: usize = 64;
+const RESUME_REPLAY_BATCH_MAX_ITEMS: usize = 512;
 const MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS: f64 = 15.0;
 const XTREAM_ARCHIVE_SCAN_COMPLETION_TIMEOUT: Duration = Duration::from_secs(2);
 static DIAGNOSTIC_URL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?i)\b(?:https?|rtsps?|rtmps?|rtp|udp|srt)://[^\s'"]+"#).unwrap()
 });
+
+/// Wire-compatible borrowed view of `ScanResultBatchPayload` so the event
+/// emitter can serialize `&completed_results[start..]` without cloning rows.
+#[derive(serde::Serialize)]
+struct ScanResultBatchPayloadRef<'a> {
+    items: &'a [ChannelResult],
+    progress: ScanProgress,
+}
+
+#[derive(serde::Serialize)]
+struct ScanEventRef<'a, T: serde::Serialize> {
+    run_id: &'a str,
+    payload: T,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct SharedUrlResult {
@@ -129,10 +145,6 @@ impl SharedUrlResult {
         }
     }
 }
-
-/// Per-URL memo of check results, so channels that share a stream URL are only
-/// fetched once.
-type SharedUrlResultCache = Arc<tokio::sync::Mutex<HashMap<String, Arc<SharedUrlProbe>>>>;
 
 /// One probe shared by the rows with the same URL. The row that registered it
 /// (the owner) probes first; the others wait until the owner is done, then
@@ -285,7 +297,6 @@ struct ProbeTarget<'a> {
     channel_url: &'a str,
     /// The URL handed to ffmpeg; see [`ffmpeg_target_url`].
     target_url: &'a str,
-    redacted_target_url: &'a str,
     /// The diagnostics pass is also the liveness check (Dispatcharr).
     dispatcharr_single_pass: bool,
     want_screenshot: bool,
@@ -468,7 +479,6 @@ async fn probe_over_one_connection(
     let &ProbeTarget {
         channel_url,
         target_url,
-        redacted_target_url,
         dispatcharr_single_pass,
         want_screenshot,
         sample_clip_secs,
@@ -654,7 +664,7 @@ async fn probe_over_one_connection(
         Err(err) => {
             log::warn!(
                 "Combined diagnostics failed for {}: {}",
-                redacted_target_url,
+                stream_proxy::redact_url(target_url),
                 err
             );
             if want_screenshot {
@@ -674,12 +684,15 @@ async fn probe_over_one_connection(
     Ok(format_bitrate_kbps)
 }
 
-/// The same diagnostics as separate connections: an ffprobe snapshot beside
-/// the media capture, then bitrate profiling. Returns the container bitrate.
+/// The same diagnostics as separate connections: an ffprobe snapshot (for full
+/// JSON metadata parity such as Dolby Vision `side_data_list` and stream
+/// bitrate) beside a single combined ffmpeg pass for screenshot + sample clip +
+/// bitrate profiling. Returns the container bitrate.
 async fn probe_in_parallel(
     ctx: &SharedCheckContext<'_>,
     probe: &ProbeTarget<'_>,
     shared: &mut SharedUrlResult,
+    active_semaphore: &Arc<Semaphore>,
     mut diagnostics_permit: Option<OwnedSemaphorePermit>,
 ) -> Option<u32> {
     let &SharedCheckContext {
@@ -695,14 +708,12 @@ async fn probe_in_parallel(
         ffmpeg_bitrate_timeout_secs,
         low_fps_threshold,
         screenshot_format,
-        diagnostics_semaphore,
         clip_write_lock,
         ..
     } = ctx;
     let &ProbeTarget {
         channel_url,
         target_url,
-        redacted_target_url,
         want_screenshot,
         sample_clip_secs,
         screenshots_dir,
@@ -742,59 +753,73 @@ async fn probe_in_parallel(
         }
     };
 
-    let screenshot_fut = async {
-        if !want_screenshot || cancel.is_cancelled() {
-            return Ok(None);
-        }
-        let dir = screenshots_dir.unwrap();
-        ffmpeg::capture_screenshot(
-            host,
-            target_url,
-            Some(channel_url),
-            dir,
-            screenshot_file_name,
-            user_agent,
-            screenshot_format,
-            cancel,
-        )
-        .await
-        .map(Some)
-    };
+    let run_bitrate = ffprobe_ok && profile_bitrate_flag && ffmpeg_ok;
+    let use_combined_ffmpeg = ffmpeg_ok && (run_bitrate || sample_clip_secs.is_some());
 
-    // The clip follows the screenshot rather than running beside it, so a
-    // channel never holds more than the two connections it used before.
-    let media_fut = async {
-        let screenshot_result = screenshot_fut.await;
-        let sample_clip = match (sample_clip_secs, screenshots_dir) {
-            (Some(secs), Some(dir)) if !cancel.is_cancelled() => {
-                let _clip_guard = clip_write_lock.lock().await;
-                if ctx.has_space_for_clip(dir) {
-                    ffmpeg::capture_sample_clip(
-                        host,
-                        target_url,
-                        Some(channel_url),
-                        dir,
-                        screenshot_file_name,
-                        user_agent,
-                        secs,
-                        cancel,
-                    )
-                    .await
-                    .ok()
-                } else {
-                    None
-                }
-            }
-            _ => None,
+    let (first_probe, screenshot_result, combined_media) = if use_combined_ffmpeg {
+        // Fold screenshot + sample clip + bitrate/freeze profiling into ONE
+        // ffmpeg pass running alongside ffprobe, eliminating 1-2 extra
+        // upstream connections and overlapping bitrate sampling with probing.
+        let diag_timeout = if run_bitrate {
+            ffmpeg_bitrate_timeout_secs
+        } else if want_screenshot {
+            ffprobe_timeout_secs.max(MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS)
+        } else {
+            ffprobe_timeout_secs
         };
-        (screenshot_result, sample_clip)
+        let combined_fut = async {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            let clip_guard = match sample_clip_secs {
+                Some(_) => Some(clip_write_lock.lock().await),
+                None => None,
+            };
+            let effective_clip_secs = sample_clip_secs
+                .filter(|_| screenshots_dir.is_some_and(|dir| ctx.has_space_for_clip(dir)));
+            let result = ffmpeg::run_combined_diagnostics(
+                host,
+                target_url,
+                Some(channel_url),
+                user_agent,
+                screenshots_dir.map_or("", String::as_str),
+                screenshot_file_name,
+                screenshot_format,
+                want_screenshot,
+                effective_clip_secs,
+                run_bitrate,
+                diag_timeout,
+                cancel,
+            )
+            .await;
+            drop(clip_guard);
+            result
+        };
+        let (first_probe, combined_res) = tokio::join!(probe_once(), combined_fut);
+        (first_probe, Ok(None), Some(combined_res))
+    } else {
+        let screenshot_fut = async {
+            if !want_screenshot || cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let dir = screenshots_dir.unwrap();
+            ffmpeg::capture_screenshot(
+                host,
+                target_url,
+                Some(channel_url),
+                dir,
+                screenshot_file_name,
+                user_agent,
+                screenshot_format,
+                cancel,
+            )
+            .await
+            .map(Some)
+        };
+        let (first_probe, screenshot_result) = tokio::join!(probe_once(), screenshot_fut);
+        (first_probe, screenshot_result, None)
     };
 
-    // The first probe runs beside the media capture, which keeps scans of
-    // unlimited servers fast. Retries wait until the capture is done, so a
-    // single-connection server in a mixed playlist is not asked for two
-    // streams at once.
-    let (first_probe, (screenshot_result, sample_clip)) = tokio::join!(probe_once(), media_fut);
     let (mut probe_result, mut probe_failure) = first_probe.unwrap_or((None, None));
     let mut probe_retries_used = 0u32;
     while probe_failure.is_some() && probe_retries_used < retries && !cancel.is_cancelled() {
@@ -806,14 +831,13 @@ async fn probe_in_parallel(
         }
         diagnostics_permit = tokio::select! {
             _ = cancel.cancelled() => break,
-            permit = diagnostics_semaphore.clone().acquire_owned() => permit.ok(),
+            permit = active_semaphore.clone().acquire_owned() => permit.ok(),
         };
         let Some(next) = probe_once().await else {
             break;
         };
         (probe_result, probe_failure) = next;
     }
-    shared.sample_clip = sample_clip;
     shared.probe_error_reason = probe_failure;
 
     if let Some(snapshot) = probe_result {
@@ -822,7 +846,7 @@ async fn probe_in_parallel(
             && !shared.audio_only
         {
             shared.codec = Some(info.codec);
-            shared.resolution = Some(info.resolution.clone());
+            shared.resolution = Some(info.resolution);
             shared.width = info.width;
             shared.height = info.height;
             shared.fps = info.fps;
@@ -846,40 +870,94 @@ async fn probe_in_parallel(
         );
     }
 
-    apply_parallel_screenshot_outcome(shared, screenshot_result);
+    if let Some(combined_result) = combined_media {
+        match combined_result {
+            Ok(diag) => {
+                if run_bitrate {
+                    shared.video_bitrate = Some(
+                        diag.profiled_bitrate_kbps
+                            .map_or_else(|| "N/A".to_string(), |kbps| format!("{kbps} kbps")),
+                    );
+                    shared.frozen_video = diag.frozen_video && !shared.audio_only;
+                }
+                if format_bitrate_kbps.is_none() {
+                    format_bitrate_kbps = diag.format_bitrate_kbps;
+                }
+                shared.sample_clip = diag.sample_clip;
 
-    // Release permit before bitrate profiling to avoid starving other channels.
-    drop(diagnostics_permit);
-
-    if ffprobe_ok && !cancel.is_cancelled() && profile_bitrate_flag && ffmpeg_ok {
-        match ffmpeg::profile_bitrate(
-            host,
-            target_url,
-            Some(channel_url),
-            user_agent,
-            ffmpeg_bitrate_timeout_secs,
-            cancel,
-        )
-        .await
-        {
-            Ok(profile) => {
-                shared.video_bitrate = Some(
-                    profile
-                        .bitrate_kbps
-                        .map_or_else(|| "N/A".to_string(), |kbps| format!("{kbps} kbps")),
+                let png_fallback_result = if diag.screenshot_path.is_none()
+                    && want_screenshot
+                    && screenshot_format == ScreenshotFormat::Webp
+                    && ffmpeg::should_retry_screenshot_as_png(
+                        diag.screenshot_error_reason.as_deref(),
+                    )
+                    && !cancel.is_cancelled()
+                {
+                    Some(
+                        ffmpeg::capture_screenshot(
+                            host,
+                            target_url,
+                            Some(channel_url),
+                            screenshots_dir.unwrap(),
+                            screenshot_file_name,
+                            user_agent,
+                            ScreenshotFormat::Png,
+                            cancel,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                };
+                apply_combined_screenshot_outcome(
+                    shared,
+                    diag.screenshot_path,
+                    diag.screenshot_error_reason,
+                    png_fallback_result,
                 );
-                shared.frozen_video = profile.frozen_video && !shared.audio_only;
+
+                // If a screenshot failure aborted the combined run before the
+                // clip finished, record the clip on its own.
+                if let (Some(secs), Some(dir)) = (sample_clip_secs, screenshots_dir)
+                    && shared.sample_clip.is_none()
+                    && want_screenshot
+                    && (diag.track_presence.has_audio || diag.track_presence.has_video)
+                    && !cancel.is_cancelled()
+                {
+                    let _clip_guard = clip_write_lock.lock().await;
+                    if ctx.has_space_for_clip(dir) {
+                        shared.sample_clip = ffmpeg::capture_sample_clip(
+                            host,
+                            target_url,
+                            Some(channel_url),
+                            dir,
+                            screenshot_file_name,
+                            user_agent,
+                            secs,
+                            cancel,
+                        )
+                        .await
+                        .ok();
+                    }
+                }
             }
             Err(AppError::Cancelled) => {}
             Err(err) => {
                 log::warn!(
-                    "Bitrate profiling failed for {}: {}",
-                    redacted_target_url,
+                    "Parallel combined ffmpeg pass failed for {}: {}",
+                    stream_proxy::redact_url(target_url),
                     err
                 );
+                if want_screenshot {
+                    set_screenshot_capture_error(shared, err.to_string());
+                }
             }
         }
+    } else {
+        apply_parallel_screenshot_outcome(shared, screenshot_result);
     }
+
+    drop(diagnostics_permit);
     format_bitrate_kbps
 }
 
@@ -892,6 +970,29 @@ pub(crate) async fn compute_shared_url_result(
     sample_clip_secs: Option<u32>,
     screenshots_dir: Option<&String>,
     screenshot_file_name: &str,
+) -> Result<(SharedUrlResult, WorkerTiming), AppError> {
+    compute_shared_url_result_inner(
+        ctx,
+        channel_url,
+        skip_screenshots,
+        sample_clip_secs,
+        screenshots_dir,
+        screenshot_file_name,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn compute_shared_url_result_inner(
+    ctx: &SharedCheckContext<'_>,
+    channel_url: &str,
+    skip_screenshots: bool,
+    sample_clip_secs: Option<u32>,
+    screenshots_dir: Option<&String>,
+    screenshot_file_name: &str,
+    probe_semaphore: Option<&Arc<Semaphore>>,
+    clip_index: Option<&Arc<ScanClipIndex>>,
 ) -> Result<(SharedUrlResult, WorkerTiming), AppError> {
     let &SharedCheckContext {
         cancel,
@@ -925,22 +1026,42 @@ pub(crate) async fn compute_shared_url_result(
     }
 
     let target_url = ffmpeg_target_url(channel_url, shared.stream_url.as_deref());
+    let want_screenshot = !skip_screenshots && ffmpeg_ok && screenshots_dir.is_some();
+    let effective_clip_secs = sample_clip_secs.filter(|_| ffmpeg_ok && screenshots_dir.is_some());
     let probe = ProbeTarget {
         channel_url,
         target_url: &target_url,
-        redacted_target_url: &stream_proxy::redact_url(&target_url),
         dispatcharr_single_pass,
-        want_screenshot: !skip_screenshots && ffmpeg_ok && screenshots_dir.is_some(),
-        sample_clip_secs: sample_clip_secs.filter(|_| ffmpeg_ok && screenshots_dir.is_some()),
+        want_screenshot,
+        sample_clip_secs: effective_clip_secs,
         screenshots_dir,
         screenshot_file_name,
     };
     let diagnostics_started_at = Instant::now();
-    let diagnostics_permit = diagnostics_semaphore.clone().acquire_owned().await.ok();
-    let format_bitrate_kbps = if (single_connection_mode || dispatcharr_single_pass) && ffmpeg_ok {
+    let is_light_probe_only =
+        !want_screenshot && effective_clip_secs.is_none() && !profile_bitrate_flag;
+    let use_single_conn = (single_connection_mode || dispatcharr_single_pass) && ffmpeg_ok;
+    let active_semaphore = if !use_single_conn && is_light_probe_only {
+        probe_semaphore.unwrap_or(diagnostics_semaphore)
+    } else {
+        diagnostics_semaphore
+    };
+    let diagnostics_permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        permit = active_semaphore.clone().acquire_owned() => permit.ok(),
+    };
+    let format_bitrate_kbps = if use_single_conn {
         probe_over_one_connection(ctx, &probe, &mut shared, diagnostics_permit).await?
     } else {
-        probe_in_parallel(ctx, &probe, &mut shared, diagnostics_permit).await
+        probe_in_parallel(
+            ctx,
+            &probe,
+            &mut shared,
+            active_semaphore,
+            diagnostics_permit,
+        )
+        .await
     };
 
     // Fallback: use format-level bitrate when video_bitrate is missing or N/A.
@@ -977,11 +1098,28 @@ pub(crate) async fn compute_shared_url_result(
     if let (Some(clip), Some(dir), true) =
         (&shared.sample_clip, screenshots_dir, prune_superseded_clips)
     {
-        crate::commands::media::remove_other_channel_clips(
-            std::path::Path::new(dir),
-            screenshot_file_name,
-            std::path::Path::new(&clip.path),
-        );
+        if let Some(index) = clip_index {
+            let stale_paths =
+                index.take_superseded_clips(screenshot_file_name, std::path::Path::new(&clip.path));
+            if !stale_paths.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for path in stale_paths {
+                        if let Err(error) = std::fs::remove_file(&path) {
+                            log::debug!("Failed to remove superseded sample clip: {}", error);
+                        }
+                    }
+                })
+                .await;
+            }
+        } else {
+            let dir_path = std::path::PathBuf::from(dir);
+            let stem = screenshot_file_name.to_string();
+            let keep = std::path::PathBuf::from(&clip.path);
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::commands::media::remove_other_channel_clips(&dir_path, &stem, &keep);
+            })
+            .await;
+        }
     }
     shared.channel_log.probe_error_reason = shared.probe_error_reason.clone();
     timing.diagnostics_ms = diagnostics_started_at.elapsed().as_secs_f64() * 1000.0;
@@ -1110,6 +1248,8 @@ const ACCOUNT_QUEUE_FACTOR: usize = 2;
 struct AccountLane {
     rows: VecDeque<Channel>,
     queue_slots: Arc<Semaphore>,
+    account_limit: (i64, usize),
+    lane_key: String,
 }
 
 /// Dispatch order for a scan. Rows of connection-limited provider accounts
@@ -1123,6 +1263,13 @@ struct DispatchQueue {
     cursor: usize,
 }
 
+struct DispatchedRow {
+    channel: Channel,
+    account_queue_slot: Option<OwnedSemaphorePermit>,
+    account_limit: Option<(i64, usize)>,
+    lane_key: String,
+}
+
 impl DispatchQueue {
     fn new(channels: Vec<Channel>) -> Self {
         let mut unlimited = VecDeque::new();
@@ -1134,13 +1281,17 @@ impl DispatchQueue {
                 Some((account_id, limit)) => {
                     let server =
                         crate::engine::dispatcharr::dispatcharr_server(&channel.extinf_line);
-                    let lane = *lane_of.entry((server, account_id)).or_insert_with(|| {
-                        lanes.push(AccountLane {
-                            rows: VecDeque::new(),
-                            queue_slots: Arc::new(Semaphore::new(limit * ACCOUNT_QUEUE_FACTOR)),
+                    let lane = *lane_of
+                        .entry((server.clone(), account_id))
+                        .or_insert_with(|| {
+                            lanes.push(AccountLane {
+                                rows: VecDeque::new(),
+                                queue_slots: Arc::new(Semaphore::new(limit * ACCOUNT_QUEUE_FACTOR)),
+                                account_limit: (account_id, limit),
+                                lane_key: format!("{server}|{account_id}"),
+                            });
+                            lanes.len() - 1
                         });
-                        lanes.len() - 1
-                    });
                     lanes[lane].rows.push_back(channel);
                 }
                 None => unlimited.push_back(channel),
@@ -1153,12 +1304,47 @@ impl DispatchQueue {
         }
     }
 
-    /// The next row to dispatch, with its account queue slot when it belongs
-    /// to a limited account. The slot must live as long as the row's task.
+    fn has_account_limits(&self) -> bool {
+        !self.lanes.is_empty()
+    }
+
+    /// Count how many queued rows share each `(canonical_url, lane)` probe key
+    /// and retain only keys with duplicates (`count > 1`) so unique-URL scans
+    /// allocate zero shared-probe state.
+    fn count_probe_keys(&self) -> HashMap<String, usize> {
+        let total_rows =
+            self.unlimited.len() + self.lanes.iter().map(|lane| lane.rows.len()).sum::<usize>();
+        let mut counts = HashMap::with_capacity(total_rows);
+        for channel in &self.unlimited {
+            let key = canonicalize_stream_url(&channel.url);
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        for lane in &self.lanes {
+            for channel in &lane.rows {
+                let key = format!(
+                    "{}\n{}",
+                    canonicalize_stream_url(&channel.url),
+                    lane.lane_key
+                );
+                *counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        counts.retain(|_, count| *count > 1);
+        counts
+    }
+
+    #[cfg(test)]
     async fn next(
         &mut self,
         cancel: &CancellationToken,
     ) -> Option<(Channel, Option<OwnedSemaphorePermit>)> {
+        let row = self.next_row(cancel).await?;
+        Some((row.channel, row.account_queue_slot))
+    }
+
+    /// The next row to dispatch, with its account queue slot and pre-parsed
+    /// account metadata when it belongs to a limited account.
+    async fn next_row(&mut self, cancel: &CancellationToken) -> Option<DispatchedRow> {
         // Lane 0 is the unlimited rows, then one lane per account.
         let lane_count = self.lanes.len() + 1;
         for step in 0..lane_count {
@@ -1166,7 +1352,12 @@ impl DispatchQueue {
             if lane == 0 {
                 if let Some(channel) = self.unlimited.pop_front() {
                     self.cursor = (lane + 1) % lane_count;
-                    return Some((channel, None));
+                    return Some(DispatchedRow {
+                        channel,
+                        account_queue_slot: None,
+                        account_limit: None,
+                        lane_key: String::new(),
+                    });
                 }
                 continue;
             }
@@ -1176,8 +1367,15 @@ impl DispatchQueue {
             }
             if let Ok(slot) = Arc::clone(&account.queue_slots).try_acquire_owned() {
                 let channel = account.rows.pop_front()?;
+                let account_limit = Some(account.account_limit);
+                let lane_key = account.lane_key.clone();
                 self.cursor = (lane + 1) % lane_count;
-                return Some((channel, Some(slot)));
+                return Some(DispatchedRow {
+                    channel,
+                    account_queue_slot: Some(slot),
+                    account_limit,
+                    lane_key,
+                });
             }
         }
         // Every lane with rows left is full: wait for any of them.
@@ -1200,36 +1398,45 @@ impl DispatchQueue {
             _ = cancel.cancelled() => return None,
         };
         let slot = slot.ok()?;
-        let channel = self.lanes[lane].rows.pop_front()?;
+        let account = &mut self.lanes[lane];
+        let channel = account.rows.pop_front()?;
+        let account_limit = Some(account.account_limit);
+        let lane_key = account.lane_key.clone();
         self.cursor = (lane + 2) % lane_count;
-        Some((channel, Some(slot)))
+        Some(DispatchedRow {
+            channel,
+            account_queue_slot: Some(slot),
+            account_limit,
+            lane_key,
+        })
     }
 }
 
-async fn is_scan_paused(state: &AppState, scan_scope: &str) -> bool {
-    state
-        .with_window_scan_state(scan_scope, |scan_state| scan_state.paused)
-        .await
+fn is_scan_paused_fast(paused_flag: &AtomicBool) -> bool {
+    paused_flag.load(Ordering::Acquire)
 }
 
-async fn wait_if_paused(state: &AppState, scan_scope: &str, cancel: &CancellationToken) -> bool {
+async fn wait_if_paused_fast(
+    paused_flag: &AtomicBool,
+    pause_notify: &Notify,
+    cancel: &CancellationToken,
+) -> bool {
+    if !paused_flag.load(Ordering::Acquire) {
+        return !cancel.is_cancelled();
+    }
     loop {
         if cancel.is_cancelled() {
             return false;
         }
-
-        let (paused, pause_notify) = state
-            .with_window_scan_state(scan_scope, |scan_state| {
-                (scan_state.paused, scan_state.pause_notify.clone())
-            })
-            .await;
-        if !paused {
+        let notified = pause_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !paused_flag.load(Ordering::Acquire) {
             return true;
         }
-
         tokio::select! {
             _ = cancel.cancelled() => return false,
-            _ = pause_notify.notified() => {}
+            _ = notified => {}
         }
     }
 }
@@ -1349,6 +1556,7 @@ impl ScanCounters {
     }
 }
 
+#[cfg(test)]
 fn filter_channels_by_selection(
     channels: &mut Vec<Channel>,
     selected_indices: &Option<Vec<usize>>,
@@ -1359,6 +1567,7 @@ fn filter_channels_by_selection(
     }
 }
 
+#[cfg(test)]
 fn filter_channels_by_content_type(channels: &mut Vec<Channel>, hide_vod_content: bool) {
     if hide_vod_content {
         channels.retain(|channel| {
@@ -1370,15 +1579,35 @@ fn filter_channels_by_content_type(channels: &mut Vec<Channel>, hide_vod_content
     }
 }
 
-/// The rows of `preview` a scan with `config` checks.
+/// The rows of `preview` a scan with `config` checks. Filters before cloning
+/// so partial or VOD-filtered scans never deep-copy skipped rows.
 pub(crate) fn scannable_channels(preview: &PlaylistPreview, config: &ScanConfig) -> Vec<Channel> {
-    let mut channels = preview.channels.clone();
-    filter_channels_by_selection(&mut channels, &config.selected_indices);
-    filter_channels_by_content_type(&mut channels, config.hide_vod_content);
-    // A Dispatcharr channel's no-streams row has nothing to probe.
-    channels
-        .retain(|channel| !crate::engine::dispatcharr::is_empty_channel_row(&channel.extinf_line));
-    channels
+    let selected: Option<HashSet<usize>> = config
+        .selected_indices
+        .as_ref()
+        .map(|indices| indices.iter().copied().collect());
+    preview
+        .channels
+        .iter()
+        .filter(|channel| {
+            if let Some(selected) = &selected
+                && !selected.contains(&channel.index)
+            {
+                return false;
+            }
+            if config.hide_vod_content
+                && !matches!(
+                    channel.content_type,
+                    crate::models::channel::ContentType::Live
+                )
+            {
+                return false;
+            }
+            // A Dispatcharr channel's no-streams row has nothing to probe.
+            !crate::engine::dispatcharr::is_empty_channel_row(&channel.extinf_line)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Run ids name the history files, so they have to be unique across
@@ -1624,13 +1853,16 @@ async fn emit_channel_result_event(
     host: &dyn Host,
     state: &Arc<AppState>,
     run_id: &str,
-    result: ChannelResult,
+    result: &ChannelResult,
 ) {
+    if !host.wants_event("scan://channel-result") {
+        return;
+    }
     let emit_started_at = Instant::now();
     host.emit(
         "scan://channel-result",
-        ScanEvent {
-            run_id: run_id.to_string(),
+        ScanEventRef {
+            run_id,
             payload: result,
         },
     );
@@ -1644,11 +1876,14 @@ async fn emit_progress_event(
     run_id: &str,
     progress: ScanProgress,
 ) {
+    if !host.wants_event("scan://progress") {
+        return;
+    }
     let emit_started_at = Instant::now();
     host.emit(
         "scan://progress",
-        ScanEvent {
-            run_id: run_id.to_string(),
+        ScanEventRef {
+            run_id,
             payload: progress,
         },
     );
@@ -1660,22 +1895,23 @@ async fn emit_result_batch_event(
     host: &dyn Host,
     state: &Arc<AppState>,
     run_id: &str,
-    items: Vec<ChannelResult>,
+    items: &[ChannelResult],
     progress: ScanProgress,
-) {
-    if items.is_empty() {
-        return;
+) -> bool {
+    if items.is_empty() || !host.wants_event("scan://channel-results-batch") {
+        return false;
     }
     let emit_started_at = Instant::now();
     host.emit(
         "scan://channel-results-batch",
-        ScanEvent {
-            run_id: run_id.to_string(),
-            payload: ScanResultBatchPayload { items, progress },
+        ScanEventRef {
+            run_id,
+            payload: ScanResultBatchPayloadRef { items, progress },
         },
     );
     let emit_ms = emit_started_at.elapsed().as_secs_f64() * 1000.0;
     record_backend_perf(host, state, "scan.event_emit_ms", emit_ms, Some(run_id)).await;
+    true
 }
 
 async fn flush_checkpoint_entries(
@@ -1694,7 +1930,7 @@ async fn flush_checkpoint_entries(
     let checkpoint_path = checkpoint_file.to_string();
     let flush_started_at = Instant::now();
     let flush_result = tokio::task::spawn_blocking(move || {
-        resume::write_entries_with_channel_logs(&log_path, &checkpoint_path, &batch)
+        resume::write_entries_with_channel_logs_owned(&log_path, &checkpoint_path, batch)
     })
     .await;
     let flush_ms = flush_started_at.elapsed().as_secs_f64() * 1000.0;
@@ -1806,6 +2042,9 @@ fn refresh_resumed_playlist_metadata(
     entries: &mut [resume::CheckpointResumeEntry],
     channels: &[Channel],
 ) {
+    if entries.is_empty() {
+        return;
+    }
     let channels_by_index: HashMap<usize, &Channel> = channels
         .iter()
         .map(|channel| (channel.index, channel))
@@ -1877,25 +2116,27 @@ async fn load_resume_state(
         };
     }
 
-    let channel_indices: HashSet<usize> = channels.iter().map(|channel| channel.index).collect();
     let checkpoint_entries = {
         let checkpoint_file = checkpoint_file.clone();
         tokio::task::spawn_blocking(move || resume::load_checkpoint_entries(&checkpoint_file))
             .await
             .unwrap_or_default()
     };
-    let mut resumed_entries = checkpoint_entries
-        .into_iter()
-        .filter(|entry| channel_indices.contains(&entry.result.index))
-        .collect::<Vec<_>>();
-    resumed_entries.sort_by_key(|entry| entry.result.index);
-    refresh_resumed_playlist_metadata(&mut resumed_entries, channels);
+    let resumed_entries = if checkpoint_entries.is_empty() {
+        Vec::new()
+    } else {
+        let channel_indices: HashSet<usize> =
+            channels.iter().map(|channel| channel.index).collect();
+        let mut resumed = checkpoint_entries
+            .into_iter()
+            .filter(|entry| channel_indices.contains(&entry.result.index))
+            .collect::<Vec<_>>();
+        resumed.sort_by_key(|entry| entry.result.index);
+        refresh_resumed_playlist_metadata(&mut resumed, channels);
+        resumed
+    };
 
-    let resumed_indices: HashSet<usize> = resumed_entries
-        .iter()
-        .map(|entry| entry.result.index)
-        .collect();
-    if resumed_indices.is_empty() {
+    if resumed_entries.is_empty() {
         let log_file_clone = log_file.clone();
         let checkpoint_file_clone = checkpoint_file.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -1904,6 +2145,10 @@ async fn load_resume_state(
         })
         .await;
     } else {
+        let resumed_indices: HashSet<usize> = resumed_entries
+            .iter()
+            .map(|entry| entry.result.index)
+            .collect();
         channels.retain(|channel| !resumed_indices.contains(&channel.index));
         log::info!(
             "Resuming scan {} with {} completed channels and {} remaining",
@@ -2027,18 +2272,22 @@ async fn prepare_screenshots_dir(
             Err(error) => log::warn!("Failed to write scan metadata (join): {}", error),
         }
 
-        // Pre-scan eviction: remove old dirs per retention policy
+        // Pre-scan eviction: remove old dirs per retention policy off the async worker
         let cache_root = std::path::Path::new(&dir)
             .parent()
-            .unwrap_or_else(|| std::path::Path::new(&dir));
+            .unwrap_or_else(|| std::path::Path::new(&dir))
+            .to_path_buf();
         let current_dir_name = std::path::Path::new(&dir)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let mut keep = HashSet::new();
         keep.insert(current_dir_name);
-        let freed =
-            settings::evict_old_screenshot_dirs(cache_root, &keep, screenshot_retention_count);
+        let freed = tokio::task::spawn_blocking(move || {
+            settings::evict_old_screenshot_dirs(&cache_root, &keep, screenshot_retention_count)
+        })
+        .await
+        .unwrap_or(0);
         if freed > 0 {
             log::info!(
                 "Pre-scan eviction freed {} bytes of screenshot cache",
@@ -2247,8 +2496,8 @@ impl ScreenshotDiskGuard {
     }
 
     /// Decide whether this channel should skip media capture, re-checking
-    /// disk space every `check_interval` channels.
-    fn effective_skip(
+    /// disk space every `check_interval` channels on a blocking thread.
+    async fn effective_skip(
         &self,
         host: &dyn Host,
         run_id: &str,
@@ -2265,8 +2514,15 @@ impl ScreenshotDiskGuard {
         let Some(dir) = screenshots_dir else {
             return false;
         };
-        let dir_path = std::path::Path::new(dir.as_str());
-        match disk::classify_space(dir_path, self.low_space_threshold_gb) {
+        let dir_owned = dir.clone();
+        let threshold = self.low_space_threshold_gb;
+        let tier = tokio::task::spawn_blocking(move || {
+            disk::classify_space(std::path::Path::new(&dir_owned), threshold)
+        })
+        .await
+        .unwrap_or(disk::DiskSpaceTier::Plenty);
+
+        match tier {
             disk::DiskSpaceTier::Critical => {
                 self.pause_and_emit(host, run_id);
                 true
@@ -2279,18 +2535,25 @@ impl ScreenshotDiskGuard {
                 if self.eviction_in_progress.swap(true, Ordering::Relaxed) {
                     return false;
                 }
-                let cache_root = dir_path.parent().unwrap_or(dir_path);
-                let freed = settings::evict_for_disk_space(
-                    cache_root,
-                    dir.as_str(),
-                    self.low_space_threshold_gb,
-                );
+                let dir_owned = dir.clone();
+                let eviction_flag = Arc::clone(&self.eviction_in_progress);
+                let (freed, tier_after) = tokio::task::spawn_blocking(move || {
+                    let dir_path = std::path::Path::new(dir_owned.as_str());
+                    let cache_root = dir_path.parent().unwrap_or(dir_path);
+                    let freed =
+                        settings::evict_for_disk_space(cache_root, dir_owned.as_str(), threshold);
+                    let tier_after = disk::classify_space(dir_path, threshold);
+                    eviction_flag.store(false, Ordering::Relaxed);
+                    (freed, tier_after)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    self.eviction_in_progress.store(false, Ordering::Relaxed);
+                    (0, disk::DiskSpaceTier::Plenty)
+                });
                 if freed > 0 {
                     log::info!("Disk space eviction freed {} bytes", freed);
                 }
-                self.eviction_in_progress.store(false, Ordering::Relaxed);
-                // Re-check after eviction
-                let tier_after = disk::classify_space(dir_path, self.low_space_threshold_gb);
                 if matches!(tier_after, disk::DiskSpaceTier::Critical) {
                     self.pause_and_emit(host, run_id);
                     true
@@ -2304,8 +2567,9 @@ impl ScreenshotDiskGuard {
 }
 
 /// Accumulates channel results and forwards them to the frontend, batching
-/// `scan://channel-results-batch` events (when the client supports them) and
-/// throttling `scan://progress` emissions.
+/// `scan://channel-results-batch` events (when the client supports them) from
+/// slices of `completed_results` (avoiding per-result cloning) and throttling
+/// `scan://progress` emissions.
 struct ScanEventEmitter {
     host: Arc<dyn Host>,
     state: Arc<AppState>,
@@ -2315,7 +2579,7 @@ struct ScanEventEmitter {
     counters: ScanCounters,
     completed_results: Vec<ChannelResult>,
     channel_logs: Vec<ChannelDebugLog>,
-    pending_batch: Vec<ChannelResult>,
+    pending_batch_start: usize,
     last_progress_emit: Instant,
 }
 
@@ -2336,35 +2600,52 @@ impl ScanEventEmitter {
             counters: ScanCounters::default(),
             completed_results: Vec::with_capacity(total),
             channel_logs: Vec::with_capacity(total),
-            pending_batch: Vec::with_capacity(RESULT_BATCH_MAX_ITEMS),
+            pending_batch_start: 0,
             last_progress_emit: Instant::now()
                 .checked_sub(std::time::Duration::from_millis(PROGRESS_EMIT_INTERVAL_MS))
                 .unwrap_or_else(Instant::now),
         }
     }
 
+    async fn flush_pending_batch(&mut self) -> bool {
+        if !self.batch_events_enabled || self.pending_batch_start >= self.completed_results.len() {
+            return false;
+        }
+        let start = self.pending_batch_start;
+        self.pending_batch_start = self.completed_results.len();
+        emit_result_batch_event(
+            self.host.as_ref(),
+            &self.state,
+            &self.run_id,
+            &self.completed_results[start..],
+            self.counters.as_progress(self.total),
+        )
+        .await
+    }
+
     /// Record one completed channel and emit it (batched or as a single
     /// `scan://channel-result`), plus a throttled progress event.
-    async fn ingest(&mut self, result: ChannelResult, channel_log: Option<ChannelDebugLog>) {
+    async fn ingest_with_batch_limit(
+        &mut self,
+        result: ChannelResult,
+        channel_log: Option<ChannelDebugLog>,
+        batch_limit: usize,
+    ) {
         self.counters.apply(&result);
-        self.completed_results.push(result.clone());
+        self.completed_results.push(result);
         if let Some(channel_log) = channel_log {
             self.channel_logs.push(channel_log);
         }
         if self.batch_events_enabled {
-            self.pending_batch.push(result);
-            if self.pending_batch.len() >= RESULT_BATCH_MAX_ITEMS {
-                emit_result_batch_event(
-                    self.host.as_ref(),
-                    &self.state,
-                    &self.run_id,
-                    std::mem::take(&mut self.pending_batch),
-                    self.counters.as_progress(self.total),
-                )
-                .await;
+            if self.completed_results.len() - self.pending_batch_start >= batch_limit {
+                let emitted = self.flush_pending_batch().await;
+                if emitted {
+                    self.last_progress_emit = Instant::now();
+                }
             }
         } else {
-            emit_channel_result_event(self.host.as_ref(), &self.state, &self.run_id, result).await;
+            let last = self.completed_results.last().expect("just pushed");
+            emit_channel_result_event(self.host.as_ref(), &self.state, &self.run_id, last).await;
         }
 
         if self.last_progress_emit.elapsed().as_millis() as u64 >= PROGRESS_EMIT_INTERVAL_MS {
@@ -2373,26 +2654,24 @@ impl ScanEventEmitter {
         }
     }
 
-    /// Flush any pending result batch, then emit a progress event.
+    async fn ingest(&mut self, result: ChannelResult, channel_log: Option<ChannelDebugLog>) {
+        self.ingest_with_batch_limit(result, channel_log, RESULT_BATCH_MAX_ITEMS)
+            .await;
+    }
+
+    /// Flush any pending result batch, then emit `scan://progress` unless the
+    /// batch payload already carried progress to a batch-consuming host.
     async fn flush_pending_and_emit_progress(&mut self) {
-        // pending_batch is only ever filled when batch events are enabled.
-        if !self.pending_batch.is_empty() {
-            emit_result_batch_event(
+        let emitted_batch = self.flush_pending_batch().await;
+        if !emitted_batch || !self.host.wants_event("scan://channel-results-batch") {
+            emit_progress_event(
                 self.host.as_ref(),
                 &self.state,
                 &self.run_id,
-                std::mem::take(&mut self.pending_batch),
                 self.counters.as_progress(self.total),
             )
             .await;
         }
-        emit_progress_event(
-            self.host.as_ref(),
-            &self.state,
-            &self.run_id,
-            self.counters.as_progress(self.total),
-        )
-        .await;
     }
 
     /// Emit the trailing batch plus a final progress event and hand back the
@@ -2422,10 +2701,18 @@ async fn run_event_emitter(
     let mut emitter = ScanEventEmitter::new(host, state, run_id, total, batch_events_enabled);
     let mut first_result_emitted = false;
 
-    for resumed_entry in resumed_entries {
-        emitter
-            .ingest(resumed_entry.result, resumed_entry.channel_log)
-            .await;
+    if !resumed_entries.is_empty() {
+        for resumed_entry in resumed_entries {
+            emitter
+                .ingest_with_batch_limit(
+                    resumed_entry.result,
+                    resumed_entry.channel_log,
+                    RESUME_REPLAY_BATCH_MAX_ITEMS,
+                )
+                .await;
+        }
+        emitter.flush_pending_and_emit_progress().await;
+        emitter.last_progress_emit = Instant::now();
     }
 
     while let Some(worker) = rx.recv().await {
@@ -2547,6 +2834,108 @@ pub(crate) fn build_channel_result(channel: &Channel, shared: &SharedUrlResult) 
     result
 }
 
+/// Owned fast path for [`build_channel_result`] that moves `Channel` and
+/// `SharedUrlResult` fields directly without deep cloning.
+fn into_channel_result(
+    channel: Channel,
+    shared: SharedUrlResult,
+) -> (ChannelResult, ChannelDebugLog) {
+    let SharedUrlResult {
+        status,
+        drm_system,
+        latency_ms,
+        codec,
+        resolution,
+        width,
+        height,
+        fps,
+        hdr_format,
+        video_bitrate,
+        audio_bitrate,
+        audio_codec,
+        audio_channel_layout,
+        audio_only,
+        screenshot_path,
+        screenshot_error_reason,
+        probe_error_reason,
+        sample_clip,
+        low_framerate,
+        frozen_video,
+        low_bitrate,
+        stream_url,
+        retry_count,
+        error_reason,
+        mut channel_log,
+    } = shared;
+
+    channel_log.channel_index = channel.index;
+    channel_log.channel_name = channel.name.clone();
+    channel_log.channel_url = channel.url.clone();
+
+    let (sample_clip_path, sample_clip_format) = match sample_clip {
+        Some(clip) => (Some(clip.path), Some(clip.format)),
+        None => (None, None),
+    };
+    let channel_id = parser::get_channel_id(&channel.url);
+    let label_mismatches = if status == ChannelStatus::Alive
+        && let Some(ref res) = resolution
+    {
+        let label = crate::engine::dispatcharr::stream_name(&channel.extinf_line);
+        ffmpeg::check_label_mismatch(label.as_deref().unwrap_or(&channel.name), res)
+    } else {
+        Vec::new()
+    };
+
+    let result = ChannelResult {
+        index: channel.index,
+        playlist: channel.playlist,
+        name: channel.name,
+        group: channel.group,
+        language: channel.language,
+        tvg_id: channel.tvg_id,
+        tvg_name: channel.tvg_name,
+        tvg_logo: channel.tvg_logo,
+        tvg_chno: channel.tvg_chno,
+        catchup: channel.catchup,
+        catchup_days: channel.catchup_days,
+        catchup_source: channel.catchup_source,
+        url: channel.url,
+        content_type: channel.content_type,
+        status,
+        codec,
+        resolution,
+        width,
+        height,
+        fps,
+        latency_ms,
+        hdr_format,
+        video_bitrate,
+        audio_bitrate,
+        audio_codec,
+        audio_channel_layout,
+        audio_only,
+        screenshot_path,
+        screenshot_error_reason,
+        probe_error_reason,
+        sample_clip_path,
+        sample_clip_format,
+        label_mismatches,
+        low_framerate,
+        frozen_video,
+        low_bitrate,
+        error_message: None,
+        channel_id,
+        extinf_line: channel.extinf_line,
+        metadata_lines: channel.metadata_lines,
+        stream_url,
+        retry_count,
+        error_reason,
+        drm_system,
+    };
+
+    (result, channel_log)
+}
+
 /// Read the history limit from settings and append this run to scan history
 /// on a blocking thread — serializing and writing the full results Vec (plus
 /// reading the previous run for the diff) is blocking file IO. Hands the
@@ -2588,44 +2977,54 @@ async fn append_history_blocking(
     (results, written.err())
 }
 
+fn redact_url_cached(url: &str, primary_raw: &str, primary_redacted: &str) -> String {
+    if url == primary_raw {
+        primary_redacted.to_string()
+    } else {
+        stream_proxy::redact_url(url)
+    }
+}
+
 fn redact_channel_debug_log(mut channel_log: ChannelDebugLog) -> ChannelDebugLog {
-    channel_log.channel_url = stream_proxy::redact_url(&channel_log.channel_url);
-    channel_log.redirect_chain = channel_log
-        .redirect_chain
-        .into_iter()
-        .map(|url| stream_proxy::redact_url(&url))
-        .collect();
+    let primary_raw = std::mem::take(&mut channel_log.channel_url);
+    let primary_redacted = stream_proxy::redact_url(&primary_raw);
+    channel_log.channel_url = primary_redacted.clone();
+    for url in &mut channel_log.redirect_chain {
+        *url = redact_url_cached(url, &primary_raw, &primary_redacted);
+    }
     for attempt in &mut channel_log.attempts {
-        attempt.redirect_chain = attempt
-            .redirect_chain
-            .iter()
-            .map(|url| stream_proxy::redact_url(url))
-            .collect();
+        for url in &mut attempt.redirect_chain {
+            *url = redact_url_cached(url, &primary_raw, &primary_redacted);
+        }
     }
     channel_log.diagnostics_output = channel_log
         .diagnostics_output
-        .map(|text| redact_urls_in_text(&text));
-    channel_log.final_reason = channel_log
-        .final_reason
-        .map(|text| redact_urls_in_text(&text));
+        .map(redact_urls_in_text_owned);
+    channel_log.final_reason = channel_log.final_reason.map(redact_urls_in_text_owned);
     channel_log.screenshot_error_reason = channel_log
         .screenshot_error_reason
-        .map(|text| redact_urls_in_text(&text));
+        .map(redact_urls_in_text_owned);
     channel_log.probe_error_reason = channel_log
         .probe_error_reason
-        .map(|text| redact_urls_in_text(&text));
+        .map(redact_urls_in_text_owned);
     channel_log
 }
 
-fn redact_urls_in_text(text: &str) -> String {
-    DIAGNOSTIC_URL_RE
-        .replace_all(text, |captures: &regex::Captures<'_>| {
-            stream_proxy::redact_url(&captures[0])
-        })
-        .into_owned()
+fn redact_urls_in_text_owned(text: String) -> String {
+    if !text.contains("://") {
+        return text;
+    }
+    match DIAGNOSTIC_URL_RE.replace_all(&text, |captures: &regex::Captures<'_>| {
+        stream_proxy::redact_url(&captures[0])
+    }) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(replaced) => replaced,
+    }
 }
 
-/// Store the finished scan's debug log on the window scan state.
+/// Store the finished scan's debug log on the window scan state. Redaction
+/// runs on a blocking thread before acquiring `window_scan_states` so the
+/// async runtime and state mutex are never stalled on large scans.
 async fn store_scan_log(
     state: &Arc<AppState>,
     scan_scope: &str,
@@ -2638,6 +3037,15 @@ async fn store_scan_log(
     let run_id = run_id.to_string();
     let playlist_path = config.file_path.clone();
     let source_identity = config.source_identity.clone();
+    let redacted_channels = tokio::task::spawn_blocking(move || {
+        channel_logs
+            .into_iter()
+            .map(redact_channel_debug_log)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let finished_at_epoch_ms = now_epoch_ms();
     state
         .with_window_scan_state(scan_scope, |scan_state| {
             scan_state.scan_log = Some(ScanDebugLog {
@@ -2645,12 +3053,9 @@ async fn store_scan_log(
                 playlist_path,
                 source_identity,
                 started_at_epoch_ms,
-                finished_at_epoch_ms: now_epoch_ms(),
+                finished_at_epoch_ms,
                 summary,
-                channels: channel_logs
-                    .into_iter()
-                    .map(redact_channel_debug_log)
-                    .collect(),
+                channels: redacted_channels,
             });
         })
         .await;
@@ -2712,7 +3117,8 @@ struct ScanWorkers {
     host: Arc<dyn Host>,
     state: Arc<AppState>,
     run_id: String,
-    scan_scope: String,
+    paused_flag: Arc<AtomicBool>,
+    pause_notify: Arc<Notify>,
     config: ScanConfig,
     cancel: CancellationToken,
     client: reqwest::Client,
@@ -2724,11 +3130,13 @@ struct ScanWorkers {
     screenshot_format: ScreenshotFormat,
     low_space_threshold_gb: f64,
     screenshots_dir: Option<String>,
+    clip_index: Option<Arc<ScanClipIndex>>,
     single_provider: bool,
     /// Viewer counts come through the session this source was loaded with.
     dispatcharr_connection: Option<String>,
     scan_semaphore: Arc<Semaphore>,
     diagnostics_semaphore: Arc<Semaphore>,
+    probe_semaphore: Arc<Semaphore>,
     clip_write_lock: tokio::sync::Mutex<()>,
     disk_guard: ScreenshotDiskGuard,
     consecutive_net_failures: AtomicU32,
@@ -2745,8 +3153,9 @@ struct ChannelJob {
     /// Held until the worker ends: the account's queue slot, a scan slot, or
     /// a waiting-pool slot for a duplicate URL.
     dispatch_permit: OwnedSemaphorePermit,
-    /// The probe shared by every row with this URL.
-    probe: Arc<SharedUrlProbe>,
+    /// `Some` only when 2+ rows in this scan share the same `(url, lane)`.
+    /// Unique URLs bypass `OnceCell`/cloning completely.
+    probe: Option<Arc<SharedUrlProbe>>,
     /// Another row registered the probe first.
     duplicate_url: bool,
     account_limit: Option<(i64, usize)>,
@@ -2761,7 +3170,7 @@ impl ScanWorkers {
         let ChannelJob {
             channel,
             dispatch_permit: _dispatch_permit,
-            probe: result_cell,
+            probe: shared_probe,
             duplicate_url,
             account_limit,
             account_semaphore,
@@ -2776,12 +3185,15 @@ impl ScanWorkers {
         let screenshot_file_name = ffmpeg::build_screenshot_file_name(channel.index, &channel.name);
 
         // Check disk space periodically (every ~20 channels)
-        let media_paused = self.disk_guard.effective_skip(
-            self.host.as_ref(),
-            &self.run_id,
-            config.skip_screenshots && !config.auto_capture_sample_clips,
-            self.screenshots_dir.as_ref(),
-        );
+        let media_paused = self
+            .disk_guard
+            .effective_skip(
+                self.host.as_ref(),
+                &self.run_id,
+                config.skip_screenshots && !config.auto_capture_sample_clips,
+                self.screenshots_dir.as_ref(),
+            )
+            .await;
         let effective_skip_screenshots = config.skip_screenshots || media_paused;
         let sample_clip_secs = (config.auto_capture_sample_clips && !media_paused)
             .then_some(config.sample_clip_duration_secs);
@@ -2813,33 +3225,55 @@ impl ScanWorkers {
             low_space_threshold_gb: self.low_space_threshold_gb,
             clip_write_lock: &self.clip_write_lock,
         };
-        let owner = (!duplicate_url).then(|| SharedUrlOwner(Arc::clone(&result_cell)));
-        if duplicate_url {
-            let mut owner_done = result_cell.owner_done.subscribe();
-            tokio::select! {
-                _ = owner_done.wait_for(|done| *done) => {}
-                _ = cancel.cancelled() => return,
-            }
-        }
-        let shared_result = result_cell
-            .cell
-            .get_or_init(|| {
-                self.probe_shared_url(
-                    &check_ctx,
-                    &channel,
-                    duplicate_url,
-                    account_limit,
-                    account_semaphore.as_ref(),
-                    effective_skip_screenshots,
-                    sample_clip_secs,
-                    &screenshot_file_name,
-                )
-            })
-            .await;
-        drop(owner);
 
-        let (mut shared, timing) = match shared_result {
-            Ok(value) => value.clone(),
+        let owned_outcome = if let Some(result_cell) = shared_probe {
+            let owner = (!duplicate_url).then(|| SharedUrlOwner(Arc::clone(&result_cell)));
+            if duplicate_url {
+                let mut owner_done = result_cell.owner_done.subscribe();
+                tokio::select! {
+                    _ = owner_done.wait_for(|done| *done) => {}
+                    _ = cancel.cancelled() => return,
+                }
+            }
+            let shared_result = result_cell
+                .cell
+                .get_or_init(|| {
+                    self.probe_shared_url(
+                        &check_ctx,
+                        &channel,
+                        duplicate_url,
+                        account_limit,
+                        account_semaphore.as_ref(),
+                        effective_skip_screenshots,
+                        sample_clip_secs,
+                        &screenshot_file_name,
+                    )
+                })
+                .await;
+            drop(owner);
+            match shared_result {
+                Ok(value) => Ok(value.clone()),
+                Err(AppError::Cancelled) => Err(AppError::Cancelled),
+                Err(error) => Err(AppError::Other(error.to_string())),
+            }
+        } else {
+            // Fast path for unique URLs: move result by value with zero
+            // OnceCell/watch overhead and zero deep clone.
+            self.probe_shared_url(
+                &check_ctx,
+                &channel,
+                false,
+                account_limit,
+                account_semaphore.as_ref(),
+                effective_skip_screenshots,
+                sample_clip_secs,
+                &screenshot_file_name,
+            )
+            .await
+        };
+
+        let (shared, timing) = match owned_outcome {
+            Ok(value) => value,
             Err(AppError::Cancelled) => return,
             Err(error) => {
                 let reason = error.to_string();
@@ -2887,31 +3321,33 @@ impl ScanWorkers {
             .await;
         }
 
-        log::info!(
-            "[Scan] #{} {} → {} (bitrate: {}, latency: {}, url: {})",
-            channel.index,
-            channel.name,
-            shared.status,
-            shared.video_bitrate.as_deref().unwrap_or("—"),
-            shared
-                .latency_ms
-                .map(|ms| format!("{ms} ms"))
-                .unwrap_or_else(|| "—".to_string()),
-            stream_proxy::redact_url(&channel.url),
-        );
+        if log::log_enabled!(log::Level::Info) {
+            log::info!(
+                "[Scan] #{} {} → {} (bitrate: {}, latency: {}, url: {})",
+                channel.index,
+                channel.name,
+                shared.status,
+                shared.video_bitrate.as_deref().unwrap_or("—"),
+                shared
+                    .latency_ms
+                    .map(|ms| format!("{ms} ms"))
+                    .unwrap_or_else(|| "—".to_string()),
+                stream_proxy::redact_url(&channel.url),
+            );
+        }
 
-        shared.channel_log.channel_index = channel.index;
-        shared.channel_log.channel_name = channel.name.clone();
-        shared.channel_log.channel_url = channel.url.clone();
+        let log_entry = self
+            .checkpoints
+            .as_ref()
+            .map(|_| format!("{} - {} {}", channel.index + 1, channel.name, channel.url));
+        let (result, channel_log) = into_channel_result(channel, shared);
 
-        let result = build_channel_result(&channel, &shared);
-
-        if let Some(checkpoints) = &self.checkpoints {
+        if let (Some(checkpoints), Some(log_entry)) = (&self.checkpoints, log_entry) {
             let _ = checkpoints
                 .send(resume::CheckpointWriteEntryWithLog {
-                    log_entry: format!("{} - {} {}", channel.index + 1, channel.name, channel.url),
+                    log_entry,
                     result: result.clone(),
-                    channel_log: shared.channel_log.clone(),
+                    channel_log: channel_log.clone(),
                 })
                 .await;
         }
@@ -2919,7 +3355,7 @@ impl ScanWorkers {
             .results
             .send(WorkerOutput {
                 result,
-                channel_log: shared.channel_log.clone(),
+                channel_log,
             })
             .await;
     }
@@ -2945,7 +3381,9 @@ impl ScanWorkers {
                 .as_deref()
                 .and_then(crate::engine::dispatcharr::account_viewers)
         });
-        let account_label = crate::engine::dispatcharr::account_label(&channel.extinf_line);
+        let account_label = viewers
+            .as_ref()
+            .map(|_| crate::engine::dispatcharr::account_label(&channel.extinf_line));
 
         let mut busy_retries = 0;
         loop {
@@ -2956,25 +3394,26 @@ impl ScanWorkers {
                     // the account's shared slot, so a paused window never
                     // blocks another scan of the same provider.
                     let permits = loop {
-                        if !wait_if_paused(&self.state, &self.scan_scope, cancel).await {
+                        if !wait_if_paused_fast(&self.paused_flag, &self.pause_notify, cancel).await
+                        {
                             return Err(AppError::Cancelled);
                         }
                         let permits =
                             acquire_account_then_scan(account, &self.scan_semaphore, cancel)
                                 .await?;
-                        if is_scan_paused(&self.state, &self.scan_scope).await {
+                        if is_scan_paused_fast(&self.paused_flag) {
                             continue;
                         }
                         // Viewers watching through Dispatcharr hold
                         // connections too. Wait, holding no slot, until the
                         // account has one free.
-                        if let (Some(viewers), Some((account_id, limit))) =
-                            (&viewers, account_limit)
+                        if let (Some(viewers), Some((account_id, limit)), Some(label)) =
+                            (&viewers, account_limit, account_label.as_deref())
                         {
                             let ours = limit.saturating_sub(account.available_permits());
                             if ours + viewers.on_account(account_id, false).await > limit {
                                 drop(permits);
-                                self.busy_accounts.set(&account_label, true);
+                                self.busy_accounts.set(label, true);
                                 // Rows that backed off together come back at
                                 // different times, so one takes a free
                                 // connection instead of all retreating.
@@ -2988,7 +3427,7 @@ impl ScanWorkers {
                                 }
                                 continue;
                             }
-                            self.busy_accounts.set(&account_label, false);
+                            self.busy_accounts.set(label, false);
                         }
                         break permits;
                     };
@@ -3004,13 +3443,15 @@ impl ScanWorkers {
                 }],
                 None => Vec::new(),
             };
-            let outcome = compute_shared_url_result(
+            let outcome = compute_shared_url_result_inner(
                 check_ctx,
                 &channel.url,
                 effective_skip_screenshots,
                 sample_clip_secs,
                 self.screenshots_dir.as_ref(),
                 screenshot_file_name,
+                Some(&self.probe_semaphore),
+                self.clip_index.as_ref(),
             )
             .await;
             // A probe refused while a viewer holds the account says nothing
@@ -3056,20 +3497,29 @@ async fn execute_scan_run(
 
     let preview = parse_playlist_with_cache(host.as_ref(), &state, &config, &run_id).await?;
     let preview_single_provider = preview.single_provider;
+    let using_custom_screenshots_dir = config.screenshots_dir.is_some();
+    let full_scope_scan = config
+        .selected_indices
+        .as_ref()
+        .is_none_or(|indices| indices.is_empty());
     // A partial rescan must keep old clips of URLs shared with unselected
-    // rows: those rows still point at the file.
-    let mut url_counts: HashMap<String, usize> = HashMap::new();
-    for channel in &preview.channels {
-        *url_counts
-            .entry(canonicalize_stream_url(&channel.url))
-            .or_default() += 1;
-    }
-    let shared_urls: Arc<HashSet<String>> = Arc::new(
-        url_counts
-            .into_iter()
-            .filter_map(|(url, count)| (count > 1).then_some(url))
-            .collect(),
-    );
+    // rows: those rows still point at the file. Skip scanning all preview URLs
+    // when clip pruning cannot consult this set.
+    let shared_urls: HashSet<String> =
+        if !using_custom_screenshots_dir && !full_scope_scan && config.auto_capture_sample_clips {
+            let mut url_counts: HashMap<String, usize> = HashMap::new();
+            for channel in &preview.channels {
+                *url_counts
+                    .entry(canonicalize_stream_url(&channel.url))
+                    .or_default() += 1;
+            }
+            url_counts
+                .into_iter()
+                .filter_map(|(url, count)| (count > 1).then_some(url))
+                .collect()
+        } else {
+            HashSet::new()
+        };
     // Viewer counts come through the session this source was loaded with.
     let dispatcharr_connection = preview.dispatcharr_connection.clone();
     let mut channels = scannable_channels(&preview, &config);
@@ -3140,7 +3590,6 @@ async fn execute_scan_run(
         let s = state.settings.lock().await;
         (s.screenshot_retention_count, s.low_space_threshold_gb)
     };
-    let using_custom_screenshots_dir = config.screenshots_dir.is_some();
     let screenshots_dir = prepare_screenshots_dir(
         host.as_ref(),
         &config,
@@ -3152,16 +3601,30 @@ async fn execute_scan_run(
     )
     .await?;
 
+    // Pre-scan the app cache directory once for O(1) clip pruning during the scan.
+    let clip_index = if config.auto_capture_sample_clips
+        && !using_custom_screenshots_dir
+        && let Some(dir) = screenshots_dir.clone()
+    {
+        tokio::task::spawn_blocking(move || {
+            Arc::new(ScanClipIndex::scan_dir(std::path::Path::new(&dir)))
+        })
+        .await
+        .ok()
+    } else {
+        None
+    };
+
+    let mut dispatch_queue = DispatchQueue::new(channels);
     // Rows of connection-limited provider accounts (Dispatcharr) get the same
     // one-connection treatment as a single-provider playlist, per row.
-    let has_account_limits = channels.iter().any(|channel| {
-        crate::engine::dispatcharr::dispatcharr_connection_limit(&channel.extinf_line).is_some()
-    });
+    let has_account_limits = dispatch_queue.has_account_limits();
     let client = {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .danger_accept_invalid_certs(config.accept_invalid_certs)
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(checker::CachingDnsResolver::new()));
         if single_provider || has_account_limits {
             // Single-provider IPTV servers enforce connection limits.
             // Disable connection pooling so the checker's HTTP connection
@@ -3181,7 +3644,13 @@ async fn execute_scan_run(
     } else {
         usize::max(1, usize::min(config.concurrency as usize, 4))
     };
+    let probe_limit = if single_provider {
+        1
+    } else {
+        usize::max(1, config.concurrency as usize)
+    };
     let diagnostics_semaphore = Arc::new(Semaphore::new(diagnostics_limit));
+    let probe_semaphore = Arc::new(Semaphore::new(probe_limit));
     let (low_fps_threshold, min_video_bitrate_kbps, screenshot_format) = {
         let settings = state.settings.lock().await;
         (
@@ -3190,6 +3659,7 @@ async fn execute_scan_run(
             settings.screenshot_format,
         )
     };
+    let (paused_flag, pause_notify) = state.window_pause_handle(&scan_scope).await;
     let (tx, rx) = tokio::sync::mpsc::channel::<WorkerOutput>(256);
     let (checkpoint_tx, checkpoint_task) = match &checkpoint {
         Some(files) => {
@@ -3223,19 +3693,18 @@ async fn execute_scan_run(
         rx,
     ));
 
-    let shared_url_results: SharedUrlResultCache =
-        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-
-    let full_scope_scan = config
-        .selected_indices
-        .as_ref()
-        .is_none_or(|indices| indices.is_empty());
+    // Pre-count how many rows share each `(canonical_url, lane)` probe key:
+    // unique URLs bypass the map/OnceCell/cloning altogether, and shared URLs
+    // are removed from the map as soon as their last duplicate row is dispatched.
+    let mut remaining_by_key = dispatch_queue.count_probe_keys();
+    let mut shared_url_results: HashMap<String, Arc<SharedUrlProbe>> = HashMap::new();
 
     let workers = Arc::new(ScanWorkers {
         host: Arc::clone(&host),
         state: Arc::clone(&state),
         run_id: run_id.clone(),
-        scan_scope: scan_scope.clone(),
+        paused_flag: Arc::clone(&paused_flag),
+        pause_notify: Arc::clone(&pause_notify),
         config: config.clone(),
         cancel: cancel_token.clone(),
         client,
@@ -3247,10 +3716,12 @@ async fn execute_scan_run(
         screenshot_format,
         low_space_threshold_gb,
         screenshots_dir: screenshots_dir.clone(),
+        clip_index,
         single_provider,
         dispatcharr_connection,
         scan_semaphore: Arc::clone(&semaphore),
         diagnostics_semaphore,
+        probe_semaphore,
         clip_write_lock: tokio::sync::Mutex::new(()),
         // Disk space tracking for screenshot pause
         disk_guard: ScreenshotDiskGuard::new(
@@ -3271,27 +3742,43 @@ async fn execute_scan_run(
         checkpoints: checkpoint_tx,
     });
 
-    let mut handles = Vec::new();
-    let mut dispatch_queue = DispatchQueue::new(channels);
-    while let Some((channel, account_queue_slot)) = dispatch_queue.next(&cancel_token).await {
+    let mut worker_tasks = JoinSet::new();
+    let mut panicked_workers = 0u32;
+    while let Some(DispatchedRow {
+        channel,
+        account_queue_slot,
+        account_limit,
+        lane_key,
+    }) = dispatch_queue.next_row(&cancel_token).await
+    {
+        // Continuously reap completed worker handles so JoinSet stays O(concurrency).
+        while let Some(joined) = worker_tasks.try_join_next() {
+            if let Err(err) = joined {
+                panicked_workers += 1;
+                log::error!("Scan worker task failed: {err}");
+            }
+        }
+
         if cancel_token.is_cancelled() {
             break;
         }
 
-        let pause_wait_started_at = Instant::now();
-        if !wait_if_paused(state.as_ref(), &scan_scope, &cancel_token).await {
-            break;
-        }
-        let pause_wait_ms = pause_wait_started_at.elapsed().as_secs_f64() * 1000.0;
-        if pause_wait_ms >= 1.0 {
-            record_backend_perf(
-                host.as_ref(),
-                &state,
-                "scan.pause_wait_ms",
-                pause_wait_ms,
-                Some(&run_id),
-            )
-            .await;
+        if is_scan_paused_fast(&paused_flag) {
+            let pause_wait_started_at = Instant::now();
+            if !wait_if_paused_fast(&paused_flag, &pause_notify, &cancel_token).await {
+                break;
+            }
+            let pause_wait_ms = pause_wait_started_at.elapsed().as_secs_f64() * 1000.0;
+            if pause_wait_ms >= 1.0 {
+                record_backend_perf(
+                    host.as_ref(),
+                    &state,
+                    "scan.pause_wait_ms",
+                    pause_wait_ms,
+                    Some(&run_id),
+                )
+                .await;
+            }
         }
 
         // Check if enough consecutive network failures have occurred to warrant a connectivity check
@@ -3312,8 +3799,6 @@ async fn execute_scan_run(
             .before_dispatch(host.as_ref(), &run_id)
             .await;
 
-        let account_limit =
-            crate::engine::dispatcharr::dispatcharr_connection_limit(&channel.extinf_line);
         let account_semaphore = account_limit.map(|(account_id, limit)| {
             crate::engine::dispatcharr::account_connection_slots(
                 &channel.extinf_line,
@@ -3321,38 +3806,52 @@ async fn execute_scan_run(
                 limit,
             )
         });
+        let need_shared_url_check =
+            !using_custom_screenshots_dir && !full_scope_scan && !shared_urls.is_empty();
+        let need_probe_dedup = !remaining_by_key.is_empty();
+        let canonical_url = (need_shared_url_check || need_probe_dedup)
+            .then(|| canonicalize_stream_url(&channel.url));
         let prune_superseded_clips = !using_custom_screenshots_dir
-            && (full_scope_scan || !shared_urls.contains(&canonicalize_stream_url(&channel.url)));
-        // Rows sharing a URL wait on one probe. Settle which row owns it
-        // before reserving capacity, so a waiting duplicate never holds the
-        // scan slot that probe needs.
-        let (result_cell, duplicate_url) = {
-            let mut cache = shared_url_results.lock().await;
-            // Rows share a probe only within one provider lane, so a row of an
-            // unlimited account never probes for one with a connection limit.
-            let lane = account_limit
-                .map(|(account_id, _)| {
-                    format!(
-                        "{}|{}",
-                        crate::engine::dispatcharr::dispatcharr_server(&channel.extinf_line),
-                        account_id
-                    )
-                })
-                .unwrap_or_default();
-            match cache.entry(format!(
-                "{}\n{}",
-                canonicalize_stream_url(&channel.url),
-                lane
-            )) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    (Arc::clone(entry.get()), true)
+            && (full_scope_scan
+                || canonical_url
+                    .as_deref()
+                    .is_none_or(|url| !shared_urls.contains(url)));
+
+        // Rows sharing a URL within one provider lane wait on one probe.
+        // Unique URLs skip the shared map and OnceCell completely.
+        let (result_cell, duplicate_url) = if need_probe_dedup {
+            let canonical_url = canonical_url.unwrap_or_default();
+            let probe_key = if lane_key.is_empty() {
+                canonical_url
+            } else {
+                format!("{canonical_url}\n{lane_key}")
+            };
+            match remaining_by_key.get_mut(&probe_key) {
+                Some(remaining)
+                    if *remaining > 1 || shared_url_results.contains_key(&probe_key) =>
+                {
+                    *remaining = remaining.saturating_sub(1);
+                    let last_row_for_key = *remaining == 0;
+                    let (cell, is_dup) = if let Some(existing) = shared_url_results.get(&probe_key)
+                    {
+                        (Arc::clone(existing), true)
+                    } else {
+                        let probe = Arc::new(SharedUrlProbe::new());
+                        shared_url_results.insert(probe_key.clone(), Arc::clone(&probe));
+                        (probe, false)
+                    };
+                    if last_row_for_key {
+                        shared_url_results.remove(&probe_key);
+                        remaining_by_key.remove(&probe_key);
+                    }
+                    (Some(cell), is_dup)
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => (
-                    Arc::clone(entry.insert(Arc::new(SharedUrlProbe::new()))),
-                    false,
-                ),
+                _ => (None, false),
             }
+        } else {
+            (None, false)
         };
+
         // Account rows already hold their account's queue slot; duplicates
         // wait in the shared waiting pool; everything else takes a scan slot.
         let permit = match account_queue_slot {
@@ -3369,26 +3868,27 @@ async fn execute_scan_run(
                 }
             }
         };
-        handles.push(tokio::spawn(Arc::clone(&workers).check_channel(
-            ChannelJob {
-                channel,
-                dispatch_permit: permit,
-                probe: result_cell,
-                duplicate_url,
-                account_limit,
-                account_semaphore,
-                prune_superseded_clips,
-            },
-        )));
+        worker_tasks.spawn(Arc::clone(&workers).check_channel(ChannelJob {
+            channel,
+            dispatch_permit: permit,
+            probe: result_cell,
+            duplicate_url,
+            account_limit,
+            account_semaphore,
+            prune_superseded_clips,
+        }));
     }
+
+    // Drop dispatch-side probe maps promptly so shared results free as workers end.
+    drop(shared_url_results);
+    drop(remaining_by_key);
 
     // The workers hold the only other handles: once the last one ends, the
     // result and checkpoint channels close.
     drop(workers);
 
-    let mut panicked_workers = 0u32;
-    for handle in handles {
-        if let Err(err) = handle.await {
+    while let Some(joined) = worker_tasks.join_next().await {
+        if let Err(err) = joined {
             panicked_workers += 1;
             log::error!("Scan worker task failed: {err}");
         }
@@ -4349,5 +4849,71 @@ mod tests {
                 assert!(scan_state.current_run_id.is_none());
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn window_pause_handle_stays_synced_with_state_mutations() {
+        let state = AppState::new();
+        let (paused_flag, _notify) = state.window_pause_handle("main").await;
+        assert!(!paused_flag.load(Ordering::Acquire));
+
+        state
+            .with_window_scan_state("main", |scan_state| {
+                scan_state.paused = true;
+            })
+            .await;
+        assert!(paused_flag.load(Ordering::Acquire));
+
+        state
+            .with_window_scan_state("main", |scan_state| {
+                scan_state.paused = false;
+            })
+            .await;
+        assert!(!paused_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn into_channel_result_matches_build_channel_result_field_for_field() {
+        let channel = Channel {
+            index: 7,
+            playlist: "synthetic.m3u8".to_string(),
+            name: "Synthetic 7 HD".to_string(),
+            group: "Sports".to_string(),
+            language: Some("en".to_string()),
+            tvg_id: Some("epg-7".to_string()),
+            tvg_name: Some("Synthetic 7".to_string()),
+            tvg_logo: Some("https://cdn.example.invalid/7.png".to_string()),
+            tvg_chno: Some("7".to_string()),
+            catchup: Some("default".to_string()),
+            catchup_days: Some(7),
+            catchup_source: Some("https://cdn.example.invalid/catchup/7".to_string()),
+            url: "https://stream.example.invalid/live/7.ts".to_string(),
+            content_type: crate::models::channel::ContentType::Live,
+            extinf_line: "#EXTINF:-1,Synthetic 7 HD".to_string(),
+            metadata_lines: vec!["#EXTVLCOPT:http-user-agent=test".to_string()],
+        };
+        let mut shared = make_shared_result();
+        shared.codec = Some("h264".to_string());
+        shared.resolution = Some("1080p".to_string());
+        shared.width = Some(1920);
+        shared.height = Some(1080);
+        shared.fps = Some(50);
+        shared.latency_ms = Some(123);
+        shared.video_bitrate = Some("4500 kbps".to_string());
+        shared.audio_codec = Some("AAC".to_string());
+        shared.audio_bitrate = Some("128".to_string());
+        shared.audio_channel_layout = Some("Stereo".to_string());
+        shared.stream_url = Some("https://cdn.example.invalid/resolved/7.ts".to_string());
+        shared.retry_count = Some(1);
+
+        let expected = build_channel_result(&channel, &shared);
+        let (actual, actual_log) = into_channel_result(channel.clone(), shared);
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(actual_log.channel_index, channel.index);
+        assert_eq!(actual_log.channel_name, channel.name);
+        assert_eq!(actual_log.channel_url, channel.url);
     }
 }
