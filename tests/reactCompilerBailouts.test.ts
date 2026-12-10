@@ -19,6 +19,10 @@ describe("React Compiler bailout gate", () => {
       const code = readFileSync(file, "utf8");
       transformSync(code, {
         filename: file,
+        babelrc: false,
+        configFile: false,
+        code: false,
+        sourceMaps: false,
         parserOpts: { plugins: ["typescript", "jsx"] },
         plugins: [
           [
@@ -64,5 +68,5 @@ describe("React Compiler bailout gate", () => {
     }
 
     expect(avoidableBailouts).toEqual([]);
-  });
+  }, 30_000);
 });
