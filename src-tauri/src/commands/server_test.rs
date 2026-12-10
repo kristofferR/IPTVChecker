@@ -10,7 +10,8 @@ use crate::engine::remote_cache::{
     PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT, PLAYLIST_DOWNLOAD_USER_AGENT,
 };
 use crate::engine::stream_proxy::{
-    SafeFetchError, SystemProxyRules, fetch_with_hop_validation_routed,
+    SafeFetchError, SystemProxyRules, build_validated_reqwest_proxy,
+    fetch_with_hop_validation_routed,
 };
 use crate::engine::xtream::{
     XTREAM_JSON_API_TIMEOUT, XTREAM_PLAYER_API_TIMEOUT, build_xtream_player_api_action_url,
@@ -49,8 +50,10 @@ struct ServerTestClients {
 }
 
 impl ServerTestClients {
-    fn build(accept_invalid_certs: bool) -> Result<Self, reqwest::Error> {
-        let direct = build_shared_server_test_client(accept_invalid_certs, None)?;
+    fn build(accept_invalid_certs: bool) -> Result<Self, AppError> {
+        let direct = build_shared_server_test_client(accept_invalid_certs, None).map_err(|e| {
+            AppError::Other(format!("Failed to build HTTP client: {}", e.into_message()))
+        })?;
         Ok(Self {
             accept_invalid_certs,
             direct,
@@ -69,8 +72,7 @@ impl ServerTestClients {
         if let Some((_, client)) = guard.iter().find(|(cached, _)| cached == proxy_url) {
             return Ok(client.clone());
         }
-        let client = build_shared_server_test_client(self.accept_invalid_certs, Some(proxy_url))
-            .map_err(SafeFetchError::Request)?;
+        let client = build_shared_server_test_client(self.accept_invalid_certs, Some(proxy_url))?;
         if guard.len() >= SERVER_TEST_MAX_CACHED_PROXY_CLIENTS {
             guard.remove(0);
         }
@@ -82,7 +84,7 @@ impl ServerTestClients {
 fn build_shared_server_test_client(
     accept_invalid_certs: bool,
     explicit_proxy_url: Option<&str>,
-) -> Result<reqwest::Client, reqwest::Error> {
+) -> Result<reqwest::Client, SafeFetchError> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -90,13 +92,13 @@ fn build_shared_server_test_client(
         .danger_accept_invalid_certs(accept_invalid_certs)
         .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT);
     if let Some(proxy_url) = explicit_proxy_url {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+        builder = builder.proxy(build_validated_reqwest_proxy(proxy_url)?);
     } else {
         builder = builder.dns_resolver(std::sync::Arc::new(
             crate::engine::stream_proxy::PublicOnlyDnsResolver,
         ));
     }
-    builder.build()
+    builder.build().map_err(SafeFetchError::Request)
 }
 
 async fn server_test_get_with_rules(
@@ -846,8 +848,7 @@ async fn test_xtream_servers_inner(
     // `PublicOnlyDnsResolver` for direct hops, plus optional system-proxy
     // client for proxy-matched hops); per-request timeouts are applied on each
     // RequestBuilder.
-    let shared_client = ServerTestClients::build(accept_invalid_certs)
-        .map_err(|e| AppError::Other(format!("Failed to build HTTP client: {}", e)))?;
+    let shared_client = ServerTestClients::build(accept_invalid_certs)?;
 
     // Phase 1: API test (parallel)
     emit_server_test_progress(
@@ -1224,6 +1225,23 @@ mod tests {
             removed_err,
             crate::engine::stream_proxy::SafeFetchError::Unresolved
         ));
+
+        // Invalid proxy URLs that reqwest::Proxy::all would otherwise silently
+        // discard must fail closed (never build an unguarded direct client).
+        for bad_proxy in [
+            "ftp://127.0.0.1:21",
+            "ws://127.0.0.1:8080",
+            "socks5://bad^host:1080",
+            "socks5:///no-host",
+        ] {
+            let bad_err = clients
+                .client_for_hop(Some(bad_proxy))
+                .expect_err("discarded proxy URL must fail closed");
+            assert!(matches!(
+                bad_err,
+                crate::engine::stream_proxy::SafeFetchError::InvalidProxy
+            ));
+        }
 
         server_a.abort();
         server_b.abort();

@@ -588,27 +588,81 @@ impl NoProxyEntry {
 
 const MAX_CACHED_EXPLICIT_PROXY_CLIENTS: usize = 8;
 
+/// Validates `raw` against the exact URL and `http::Uri` rules used by
+/// `reqwest::Proxy::all` + `hyper_util::client::proxy::matcher::parse_env_uri`,
+/// returning the canonical wire URL string guaranteed to install a proxy
+/// intercept (never silently discarded into an unguarded direct connection).
+pub(crate) fn validate_explicit_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parsed = Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(
+        scheme,
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return None;
+    }
+    if parsed.host().is_none() || parsed.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    // Mirror `reqwest::IntoProxy`: default SOCKS port to 1080 so
+    // `String::from(parsed)` matches what `reqwest::Proxy::all` passes to
+    // `hyper_util::Matcher::builder().all(...)`.
+    if parsed.port().is_none() && matches!(scheme, "socks4" | "socks4a" | "socks5" | "socks5h") {
+        parsed.set_port(Some(1080)).ok()?;
+    }
+    let wire = String::from(parsed);
+
+    // Mirror `hyper_util::client::proxy::matcher::parse_env_uri` verbatim so
+    // `reqwest::Proxy::all(&wire)` cannot silently discard the intercept.
+    let uri = wire.parse::<tauri::http::Uri>().ok()?;
+    let uri_scheme = uri.scheme()?;
+    if !matches!(
+        uri_scheme.as_str(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return None;
+    }
+    let authority = uri.authority()?;
+    let host_port = match authority.as_str().split_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority.as_str(),
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    let dst = tauri::http::Uri::builder()
+        .scheme(uri_scheme.clone())
+        .authority(host_port)
+        .path_and_query("/")
+        .build()
+        .ok()?;
+    dst.authority()?;
+    Some(wire)
+}
+
+/// Build a `reqwest::Proxy::all` only after proving the URL will not be
+/// silently discarded by `reqwest`/`hyper-util`; fails closed with
+/// [`SafeFetchError::InvalidProxy`] otherwise.
+pub(crate) fn build_validated_reqwest_proxy(
+    proxy_url: &str,
+) -> Result<reqwest::Proxy, SafeFetchError> {
+    let canonical = validate_explicit_proxy_url(proxy_url).ok_or(SafeFetchError::InvalidProxy)?;
+    reqwest::Proxy::all(&canonical).map_err(SafeFetchError::Request)
+}
+
 fn normalize_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if trimmed.contains("://") {
-        Url::parse(trimmed)
-            .ok()
-            .filter(|parsed| {
-                matches!(
-                    parsed.scheme(),
-                    "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
-                ) && parsed.host().is_some()
-            })
-            .map(|_| trimmed.to_string())
+        validate_explicit_proxy_url(trimmed)
     } else {
-        let candidate = format!("http://{trimmed}");
-        Url::parse(&candidate)
-            .ok()
-            .filter(|parsed| parsed.host().is_some())
-            .map(|_| candidate)
+        validate_explicit_proxy_url(&format!("http://{trimmed}"))
     }
 }
 
@@ -967,6 +1021,8 @@ pub(crate) enum SafeFetchError {
     Blocked,
     /// A hop's host did not resolve.
     Unresolved,
+    /// Configured upstream proxy URL was rejected by fail-closed validation.
+    InvalidProxy,
     TooManyRedirects,
     Request(reqwest::Error),
 }
@@ -976,6 +1032,7 @@ impl SafeFetchError {
         match self {
             Self::Blocked => "request targeted a private or local network address".to_string(),
             Self::Unresolved => "DNS failure".to_string(),
+            Self::InvalidProxy => "invalid upstream proxy configuration".to_string(),
             Self::TooManyRedirects => "request exceeded the redirect limit".to_string(),
             Self::Request(error) => error.without_url().to_string(),
         }
@@ -1112,7 +1169,11 @@ pub async fn handle_proxy_request(
                 );
                 return error_response(502, "Upstream host not found");
             }
-            Err(SafeFetchError::TooManyRedirects | SafeFetchError::Request(_)) => {
+            Err(
+                SafeFetchError::TooManyRedirects
+                | SafeFetchError::InvalidProxy
+                | SafeFetchError::Request(_),
+            ) => {
                 return error_response(502, "Upstream request failed");
             }
         }
@@ -1171,6 +1232,13 @@ pub async fn handle_proxy_request(
                 redact_url(&original_url)
             );
             return error_response(502, "Upstream host not found");
+        }
+        Err(SafeFetchError::InvalidProxy) => {
+            log::warn!(
+                "Stream proxy: rejected invalid upstream proxy configuration for {}",
+                redact_url(&original_url)
+            );
+            return error_response(502, "Upstream proxy unavailable");
         }
         Err(SafeFetchError::Request(err)) => {
             log::warn!(
@@ -1326,7 +1394,7 @@ fn build_proxy_client(
         builder = builder.cookie_provider(jar);
     }
     if let Some(proxy_url) = explicit_proxy_url {
-        let proxy = reqwest::Proxy::all(proxy_url).map_err(SafeFetchError::Request)?;
+        let proxy = build_validated_reqwest_proxy(proxy_url)?;
         builder = builder.proxy(proxy);
     } else if !allow_private {
         builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
@@ -2439,6 +2507,13 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                                 );
                                 ("HTTP/1.1 502 Bad Gateway", "Upstream host not found")
                             }
+                            SafeFetchError::InvalidProxy => {
+                                log::warn!(
+                                    "[StreamProxy] Rejected invalid upstream proxy configuration for {}",
+                                    redact_url(&url)
+                                );
+                                ("HTTP/1.1 502 Bad Gateway", "Upstream proxy unavailable")
+                            }
                             SafeFetchError::Request(err) => {
                                 log::warn!(
                                     "[StreamProxy] Upstream request failed for {} ({})",
@@ -2622,6 +2697,9 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                                     SafeFetchError::Unresolved => "DNS failure".to_string(),
                                     SafeFetchError::TooManyRedirects => {
                                         "too many redirects".to_string()
+                                    }
+                                    SafeFetchError::InvalidProxy => {
+                                        "invalid proxy configuration".to_string()
                                     }
                                     SafeFetchError::Request(err) => {
                                         reqwest_error_kind(err).to_string()
@@ -3893,7 +3971,7 @@ segment.ts
         assert!(rules.has_any_proxy());
         assert_eq!(
             rules.proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap()),
-            Some("http://127.0.0.1:8080")
+            Some("http://127.0.0.1:8080/")
         );
         // Scheme mismatch: only HTTP_PROXY is configured, so HTTPS stays direct.
         assert_eq!(
@@ -3911,7 +3989,7 @@ segment.ts
         );
         assert_eq!(
             rules.proxy_for(&Url::parse("http://notdirect.example/live.ts").unwrap()),
-            Some("http://127.0.0.1:8080")
+            Some("http://127.0.0.1:8080/")
         );
         assert_eq!(
             rules.proxy_for(&Url::parse("http://internal.lan/live.ts").unwrap()),
@@ -3932,7 +4010,7 @@ segment.ts
         );
         assert_eq!(
             rules.proxy_for(&Url::parse("http://198.51.100.8/live.ts").unwrap()),
-            Some("http://127.0.0.1:8080")
+            Some("http://127.0.0.1:8080/")
         );
         assert_eq!(
             rules.proxy_for(&Url::parse("http://[2001:db8::1]/live.ts").unwrap()),
@@ -3940,7 +4018,7 @@ segment.ts
         );
         assert_eq!(
             rules.proxy_for(&Url::parse("http://[2001:db9::1]/live.ts").unwrap()),
-            Some("http://127.0.0.1:8080")
+            Some("http://127.0.0.1:8080/")
         );
 
         // Wildcard NO_PROXY forces every hop direct.
@@ -4186,6 +4264,80 @@ segment.ts
             seen_b.iter().all(|t| !t.contains("missing.invalid")),
             "post-removal hop must never be forwarded to proxy B, saw: {seen_b:?}"
         );
+    }
+
+    #[test]
+    fn explicit_proxy_validation_fails_closed_on_urls_reqwest_would_discard() {
+        // Prove these URLs are accepted by raw `reqwest::Proxy::all` yet
+        // silently turned into an empty `proxies: [Matcher]` (unguarded direct
+        // connection!) inside `reqwest`/`hyper-util`.
+        let silently_discarded_by_reqwest = [
+            "ftp://127.0.0.1:21",
+            "ws://127.0.0.1:8080",
+            "socks://127.0.0.1:1080",
+        ];
+        for raw in silently_discarded_by_reqwest {
+            let raw_proxy = reqwest::Proxy::all(raw)
+                .expect("reqwest::Proxy::all unexpectedly rejected test vector");
+            let raw_client = reqwest::Client::builder()
+                .no_proxy()
+                .proxy(raw_proxy)
+                .build()
+                .expect("raw client should build");
+            assert!(
+                format!("{raw_client:?}").contains("proxies: [Matcher]"),
+                "expected reqwest to silently discard intercept for {raw:?}, got {raw_client:?}"
+            );
+        }
+
+        let discarded_or_invalid = [
+            "ftp://127.0.0.1:21",
+            "ws://127.0.0.1:8080",
+            "socks://127.0.0.1:1080",
+            "socks5://bad^host:1080",
+            "socks5:///no-host",
+            "http://",
+            "",
+            "   ",
+            "not a url",
+        ];
+        for raw in discarded_or_invalid {
+            assert_eq!(
+                validate_explicit_proxy_url(raw),
+                None,
+                "validate_explicit_proxy_url must reject {raw:?}"
+            );
+            let err = build_proxy_client(
+                false,
+                false,
+                Some(raw),
+                None,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .expect_err("build_proxy_client must fail closed on invalid proxy URL");
+            assert!(
+                matches!(err, SafeFetchError::InvalidProxy),
+                "expected InvalidProxy for {raw:?}, got {err:?}"
+            );
+            let rules = SystemProxyRules::from_parts(Some(raw), Some(raw), None, None);
+            assert!(
+                !rules.has_any_proxy(),
+                "SystemProxyRules must ignore discarded proxy URL {raw:?}"
+            );
+        }
+
+        // Valid proxy URLs (including SOCKS without explicit port) canonicalize cleanly.
+        assert_eq!(
+            validate_explicit_proxy_url("http://127.0.0.1:8080"),
+            Some("http://127.0.0.1:8080/".to_string())
+        );
+        assert_eq!(
+            validate_explicit_proxy_url("socks5h://127.0.0.1"),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+        assert!(build_validated_reqwest_proxy("http://127.0.0.1:8080").is_ok());
+        assert!(build_validated_reqwest_proxy("socks5h://user:pass@127.0.0.1:1080").is_ok());
     }
 
     #[test]
