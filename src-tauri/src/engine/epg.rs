@@ -41,6 +41,8 @@ const EPG_READ_BUF_CAPACITY: usize = 128 * 1024;
 const EPG_WRITE_BUF_CAPACITY: usize = 256 * 1024;
 /// Initial bytes inspected to detect UTF-8 vs non-UTF-8 encodings before parsing.
 const ENCODING_PREFIX_PROBE_LEN: usize = 256;
+/// Upper bound on non-whitespace bytes collected while streaming a padded `<?xml ...?>` declaration.
+const MAX_COMPACT_XML_DECL_LEN: usize = 4096;
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -736,13 +738,14 @@ fn parse_end_tag_name(inner: &[u8]) -> Result<&[u8], AppError> {
     Ok(&inner[..name_end])
 }
 
-enum DetectedXmlEncoding {
+enum ResolvedXmlEncoding {
     Utf8,
     /// UTF-16 (LE/BE, with or without BOM) — auto-detected by `DecodingReader`.
     Utf16,
     /// ASCII-compatible non-UTF-8 declared in `<?xml ... encoding="..."?>` (e.g. windows-1252).
-    /// Carries the byte range of the declaration inside `prefix`.
-    NonUtf8AsciiCompat(usize, usize),
+    /// Carries the compact declaration bytes so `DecodingReader::set_encoding` can be applied
+    /// before any body bytes are read.
+    NonUtf8AsciiCompat(Vec<u8>),
 }
 
 fn xml_decl_start_in_prefix(prefix: &[u8]) -> Option<usize> {
@@ -765,50 +768,21 @@ fn xml_decl_start_in_prefix(prefix: &[u8]) -> Option<usize> {
     }
 }
 
-/// Decide from the initial bytes whether this XMLTV stream can safely bypass
-/// `DecodingReader` and be read directly as UTF-8. Non-UTF-8 encodings
-/// (windows-1252, UTF-16, ISO-8859-1, etc.) fall back to `DecodingReader`.
-fn detect_xml_prefix_encoding(prefix: &[u8]) -> DetectedXmlEncoding {
-    if prefix.is_empty() {
-        return DetectedXmlEncoding::Utf8;
+/// Classify a complete `<?xml ...?>` declaration slice using `quick_xml`.
+fn classify_xml_decl(decl_slice: &[u8]) -> Result<ResolvedXmlEncoding, AppError> {
+    std::str::from_utf8(decl_slice)
+        .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
+    let mut decl_reader = Reader::from_reader(decl_slice);
+    let mut tmp_buf = Vec::new();
+    match decl_reader.read_event_into(&mut tmp_buf) {
+        Ok(Event::Decl(declaration)) => match declaration.encoder() {
+            None => Ok(ResolvedXmlEncoding::Utf8),
+            Some(encoding) if encoding.name() == "UTF-8" => Ok(ResolvedXmlEncoding::Utf8),
+            Some(_) => Ok(ResolvedXmlEncoding::NonUtf8AsciiCompat(decl_slice.to_vec())),
+        },
+        Ok(_) => Ok(ResolvedXmlEncoding::Utf8),
+        Err(error) => Err(AppError::Other(format!("Failed to parse XMLTV: {error}"))),
     }
-    if matches!(
-        detect_encoding(prefix),
-        Some(
-            DetectedEncoding::Utf16BeBom
-                | DetectedEncoding::Utf16LeBom
-                | DetectedEncoding::Utf16BeLike
-                | DetectedEncoding::Utf16LeLike
-        )
-    ) {
-        return DetectedXmlEncoding::Utf16;
-    }
-    if prefix.iter().take(4).any(|&b| b == 0) {
-        return DetectedXmlEncoding::Utf16;
-    }
-    if let Some(decl_start) = xml_decl_start_in_prefix(prefix) {
-        let rest = &prefix[decl_start..];
-        let Some(rel_end) = rest[2..].windows(2).position(|window| window == b"?>") else {
-            // Very long (>128 KiB) or unclosed declarations stay on the UTF-8
-            // streaming path, which skips valid padded UTF-8 declarations in O(1)
-            // memory and rejects unclosed ones cleanly without invoking
-            // `DecodingReader::set_encoding`.
-            return DetectedXmlEncoding::Utf8;
-        };
-        let decl_end = decl_start + rel_end + 4;
-        let decl_slice = &prefix[decl_start..decl_end];
-        let mut decl_reader = Reader::from_reader(decl_slice);
-        let mut tmp_buf = Vec::new();
-        return match decl_reader.read_event_into(&mut tmp_buf) {
-            Ok(Event::Decl(declaration)) => match declaration.encoder() {
-                None => DetectedXmlEncoding::Utf8,
-                Some(encoding) if encoding.name() == "UTF-8" => DetectedXmlEncoding::Utf8,
-                Some(_) => DetectedXmlEncoding::NonUtf8AsciiCompat(decl_start, decl_end),
-            },
-            _ => DetectedXmlEncoding::Utf8,
-        };
-    }
-    DetectedXmlEncoding::Utf8
 }
 
 #[inline]
@@ -900,28 +874,6 @@ impl<R: Read> FastXmltvScanner<R> {
                 Err(error) => return Err(error),
             }
         }
-        // If an XML declaration starts in the prefix without closing `?>`, keep
-        // probing up to the 128 KiB buffer capacity in O(n) time so long or
-        // short-chunked non-UTF-8 declarations are resolved before
-        // `DecodingReader` starts.
-        if let Some(decl_start) = xml_decl_start_in_prefix(&buf[..len]) {
-            let mut scan = decl_start + 2;
-            while !eof && len < EPG_READ_BUF_CAPACITY {
-                if buf[scan..len].windows(2).any(|window| window == b"?>") {
-                    break;
-                }
-                scan = len.saturating_sub(1).max(decl_start + 2);
-                match inner.read(&mut buf[len..EPG_READ_BUF_CAPACITY]) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(n) => len += n,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-        }
         Ok(Self {
             inner,
             buf,
@@ -930,6 +882,123 @@ impl<R: Read> FastXmltvScanner<R> {
             len,
             eof,
         })
+    }
+
+    /// Resolve whether the stream is UTF-8, UTF-16, or an ASCII-compatible
+    /// non-UTF-8 encoding (e.g. windows-1252). If `<?xml` extends past the
+    /// initial buffer, streams through it up to `?>` in O(1) memory while
+    /// collapsing runs of whitespace so arbitrary padding never misclassifies
+    /// the declared encoding.
+    fn resolve_xml_encoding(&mut self) -> Result<ResolvedXmlEncoding, AppError> {
+        let prefix = self.buffered();
+        if prefix.is_empty() {
+            return Ok(ResolvedXmlEncoding::Utf8);
+        }
+        if matches!(
+            detect_encoding(prefix),
+            Some(
+                DetectedEncoding::Utf16BeBom
+                    | DetectedEncoding::Utf16LeBom
+                    | DetectedEncoding::Utf16BeLike
+                    | DetectedEncoding::Utf16LeLike
+            )
+        ) || prefix.iter().take(4).any(|&b| b == 0)
+        {
+            return Ok(ResolvedXmlEncoding::Utf16);
+        }
+        let Some(decl_start_rel) = xml_decl_start_in_prefix(prefix) else {
+            return Ok(ResolvedXmlEncoding::Utf8);
+        };
+
+        // Fast path: complete `<?xml ...?>` already lies inside the initial buffer.
+        let decl_start = self.pos + decl_start_rel;
+        if let Some(rel_end) = self.buf[decl_start + 2..self.len]
+            .windows(2)
+            .position(|window| window == b"?>")
+        {
+            let decl_end = decl_start + rel_end + 4;
+            return classify_xml_decl(&self.buf[decl_start..decl_end]);
+        }
+
+        // Streaming path: consume `<?xml ...?>` up to `?>` collapsing consecutive
+        // unquoted XML whitespace so arbitrarily padded declarations resolve their
+        // `encoding="..."` attribute in constant memory.
+        self.pos = decl_start;
+        let mut compact_decl = Vec::with_capacity(128);
+        let mut in_quote: Option<u8> = None;
+        let mut prev_was_ws = false;
+        let mut prev_was_qmark = false;
+
+        loop {
+            for i in self.pos..self.len {
+                let b = self.buf[i];
+                if in_quote.is_none() && prev_was_qmark && b == b'>' {
+                    compact_decl.push(b'>');
+                    self.pos = i + 1;
+                    return classify_xml_decl(&compact_decl);
+                }
+                prev_was_qmark = in_quote.is_none() && b == b'?';
+                if let Some(q) = in_quote {
+                    if b == q {
+                        in_quote = None;
+                    }
+                    prev_was_ws = false;
+                    if compact_decl.len() >= MAX_COMPACT_XML_DECL_LEN {
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: oversized XML declaration".to_string(),
+                        ));
+                    }
+                    compact_decl.push(b);
+                } else if is_xml_ws(b) {
+                    if !prev_was_ws {
+                        prev_was_ws = true;
+                        if compact_decl.len() >= MAX_COMPACT_XML_DECL_LEN {
+                            return Err(AppError::Other(
+                                "Failed to parse XMLTV: oversized XML declaration".to_string(),
+                            ));
+                        }
+                        compact_decl.push(b' ');
+                    }
+                } else {
+                    if b == b'"' || b == b'\'' {
+                        in_quote = Some(b);
+                    }
+                    prev_was_ws = false;
+                    if compact_decl.len() >= MAX_COMPACT_XML_DECL_LEN {
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: oversized XML declaration".to_string(),
+                        ));
+                    }
+                    compact_decl.push(b);
+                }
+            }
+
+            if self.eof {
+                return Err(AppError::Other(
+                    "Failed to parse XMLTV: unclosed XML declaration".to_string(),
+                ));
+            }
+            self.pos = 0;
+            self.len = 0;
+            loop {
+                match self.inner.read(&mut self.buf) {
+                    Ok(0) => {
+                        self.eof = true;
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: unclosed XML declaration".to_string(),
+                        ));
+                    }
+                    Ok(n) => {
+                        self.len = n;
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        return Err(AppError::Other(format!("Failed to parse XMLTV: {error}")));
+                    }
+                }
+            }
+        }
     }
 
     fn buffered(&self) -> &[u8] {
@@ -2273,19 +2342,18 @@ pub fn parse_xmltv_into_with_source<R: Read>(
 ) -> Result<(), AppError> {
     let mut scanner = FastXmltvScanner::new(source)
         .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
-    match detect_xml_prefix_encoding(scanner.buffered()) {
-        DetectedXmlEncoding::Utf8 => scanner.parse(wanted, source_identity, index),
-        DetectedXmlEncoding::Utf16 => {
+    match scanner.resolve_xml_encoding()? {
+        ResolvedXmlEncoding::Utf8 => scanner.parse(wanted, source_identity, index),
+        ResolvedXmlEncoding::Utf16 => {
             // DecodingReader auto-detects UTF-16 LE/BE from the BOM or byte pattern.
             let chained = scanner.into_prefix_reader();
             let buffered = BufReader::with_capacity(EPG_READ_BUF_CAPACITY, chained);
             let mut reader = Reader::from_reader(DecodingReader::new(buffered));
             parse_xmltv_with_decoding_reader(&mut reader, wanted, source_identity, index)
         }
-        DetectedXmlEncoding::NonUtf8AsciiCompat(decl_start, decl_end) => {
+        ResolvedXmlEncoding::NonUtf8AsciiCompat(decl_bytes) => {
             // Pre-apply the declared ASCII-compatible encoding before any reads so
             // long or short-chunked declarations never panic in `set_encoding()`.
-            let decl_bytes = scanner.buffered()[decl_start..decl_end].to_vec();
             let chained = scanner.into_prefix_reader();
             let buffered = BufReader::with_capacity(EPG_READ_BUF_CAPACITY, chained);
             let mut decoding = DecodingReader::new(buffered);
@@ -3753,6 +3821,49 @@ mod tests {
             assert_eq!(
                 padded_index.programmes_for("café", 0, i64::MAX)[0].title,
                 "Café Padded"
+            );
+        }
+
+        // >128 KiB whitespace-padded windows-1252 declarations (both with encoding before
+        // and after the padding) must still decode body bytes 0xC3 0xA9 as "Ã©" (not "é").
+        let pad_over_128k = EPG_READ_BUF_CAPACITY + 4_096;
+        let win1252_cases = [
+            // encoding before >128 KiB trailing padding
+            {
+                let mut doc = b"<?xml version=\"1.0\" encoding=\"windows-1252\"".to_vec();
+                doc.extend(std::iter::repeat_n(b' ', pad_over_128k));
+                doc.extend_from_slice(
+                    b"?><tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>\xc3\xa9</title></programme></tv>",
+                );
+                doc
+            },
+            // encoding after >128 KiB leading padding
+            {
+                let mut doc = b"<?xml version=\"1.0\"".to_vec();
+                doc.extend(std::iter::repeat_n(b' ', pad_over_128k));
+                doc.extend_from_slice(
+                    b"encoding=\"windows-1252\"?><tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>\xc3\xa9</title></programme></tv>",
+                );
+                doc
+            },
+        ];
+        let ch1_wanted = HashSet::from(["ch1".to_string()]);
+        for (i, doc) in win1252_cases.iter().enumerate() {
+            let mut win_idx = EpgIndex::default();
+            parse_xmltv_into(
+                ChunkedReader {
+                    data: doc,
+                    pos: 0,
+                    chunk_size: 4096,
+                },
+                &ch1_wanted,
+                &mut win_idx,
+            )
+            .unwrap_or_else(|e| panic!("padded windows-1252 case {i} must parse: {e}"));
+            assert_eq!(
+                win_idx.programmes_for("ch1", 0, i64::MAX)[0].title,
+                "Ã©",
+                "case {i}: windows-1252 0xC3 0xA9 must decode as Ã©, not UTF-8 é"
             );
         }
 
