@@ -3,7 +3,11 @@ import React, { act, StrictMode, useEffect, useLayoutEffect, useRef } from "reac
 import { createRoot } from "react-dom/client";
 import { shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
 import { LazyFeature } from "../src/components/FeatureErrorBoundary";
-import type { UseChromecastResult } from "../src/hooks/useChromecast";
+import {
+  type UseChromecastDeps,
+  type UseChromecastResult,
+  useChromecast,
+} from "../src/hooks/useChromecast";
 import { useDispatcharrModule } from "../src/hooks/useDispatcharrModule";
 import { type UseLazyPlaybackOptions, useLazyPlayback } from "../src/hooks/useLazyPlayback";
 import type { UseStreamPlayerReturn } from "../src/hooks/useStreamPlayer";
@@ -11,17 +15,19 @@ import { useStrictModeSafeDrain } from "../src/hooks/useStrictModeSafeDrain";
 import { verifyAllArchives, verifyArchives } from "../src/lib/archiveVerifyRun";
 import {
   type DispatcharrModule,
+  finalizeScanLaunch,
   hasDispatcharrSource,
   isDispatcharrPlaceholderFast,
   resolveDispatcharrLinkedForScan,
 } from "../src/lib/dispatcharrMeta";
+import { openExternalWithGuards } from "../src/lib/externalPlayback";
 import {
   ensureNativeCastStoppedIfUnknown,
   LazyCastActionQueue,
   LazyPlaybackCommandQueue,
   NativeCastReadinessController,
 } from "../src/lib/lazyPlaybackQueue";
-import { createRetryableLazy } from "../src/lib/lazyWithRetry";
+import { createRetryableLazy, handleVitePreloadError } from "../src/lib/lazyWithRetry";
 import {
   clearPlaybackTelemetry,
   registerPlaybackTelemetryReset,
@@ -636,17 +642,19 @@ function makeDeferred<T>() {
 
 function StrictModePlaybackHost({
   counters,
-  onReadyPlay,
+  runtimeReady,
+  onHandle,
 }: {
   counters: StrictModeCounters;
-  onReadyPlay: (play: (ch: ChannelResult) => void) => void;
+  runtimeReady: boolean;
+  onHandle: (handle: ReturnType<typeof useLazyPlayback>) => void;
 }) {
   const lazyPlayback = useLazyPlayback("playlist-strict", {
     getCastStatus: async () => null,
     stopCast: async () => {},
   });
-  onReadyPlay(lazyPlayback.streamPlayer.play);
-  return lazyPlayback.activated
+  onHandle(lazyPlayback);
+  return lazyPlayback.activated && runtimeReady
     ? React.createElement(SimulatedPlaybackRuntime, {
         onSync: lazyPlayback.syncRuntime,
         onDrain: lazyPlayback.drainQueuedCommands,
@@ -655,12 +663,24 @@ function StrictModePlaybackHost({
     : null;
 }
 
+function ChromecastProbe({
+  deps,
+  onResult,
+}: {
+  deps: UseChromecastDeps;
+  onResult: (result: UseChromecastResult) => void;
+}) {
+  const result = useChromecast(deps);
+  onResult(result);
+  return null;
+}
+
 function RecoveredView({ label }: { label: string }) {
   return React.createElement("span", null, `Loaded: ${label}`);
 }
 
 describe("S4: StrictMode double-mount preserves first queued play", () => {
-  test("drains queued play once onto the surviving <video> element under React.StrictMode", async () => {
+  test("drains queued play once onto the surviving <video> element under React.StrictMode (non-vacuous)", async () => {
     await withMinimalDom(async (container) => {
       const targetChannel = makeChannel(7);
       const counters: StrictModeCounters = {
@@ -668,9 +688,10 @@ describe("S4: StrictMode double-mount preserves first queued play", () => {
         playCalls: 0,
         teardownCalls: 0,
       };
-      let triggerPlay: ((ch: ChannelResult) => void) | null = null;
+      let handle!: ReturnType<typeof useLazyPlayback>;
 
       const root = createRoot(container);
+      // Step 1: Mount host while lazy PlaybackRuntime chunk is still loading (runtimeReady = false).
       await act(async () => {
         root.render(
           React.createElement(
@@ -678,22 +699,49 @@ describe("S4: StrictMode double-mount preserves first queued play", () => {
             null,
             React.createElement(StrictModePlaybackHost, {
               counters,
-              onReadyPlay: (fn) => {
-                triggerPlay = fn;
+              runtimeReady: false,
+              onHandle: (h) => {
+                handle = h;
               },
             }),
           ),
         );
       });
 
-      // Trigger first play while PlaybackRuntime is not yet mounted (simulating cold first play).
+      // Step 2: Trigger cold first play and let getCastStatus() settle BEFORE PlaybackRuntime mounts.
+      // Because runtime is unmounted, the play command is genuinely enqueued in LazyPlaybackCommandQueue.
       await act(async () => {
-        triggerPlay!(targetChannel);
+        handle.streamPlayer.play(targetChannel);
+        await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
       });
 
-      // StrictMode mounted -> tore down -> remounted, and the queued play drained ONCE onto the surviving video.
+      expect(handle.activated).toBe(true);
+      expect(counters.playCalls).toBe(0);
+      expect(counters.teardownCalls).toBe(0);
+      expect(counters.activeVideoSrc).toBeNull();
+
+      // Step 3: Lazy PlaybackRuntime finishes loading and mounts inside StrictMode
+      // (mount #1 -> teardown -> mount #2). Only useStrictModeSafeDrain(onDrain) can drain the queue.
+      await act(async () => {
+        root.render(
+          React.createElement(
+            StrictMode,
+            null,
+            React.createElement(StrictModePlaybackHost, {
+              counters,
+              runtimeReady: true,
+              onHandle: (h) => {
+                handle = h;
+              },
+            }),
+          ),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
       expect(counters.teardownCalls).toBe(1);
       expect(counters.playCalls).toBe(1);
       expect(counters.activeVideoSrc).toBe(targetChannel.url);
@@ -705,7 +753,7 @@ describe("S4: StrictMode double-mount preserves first queued play", () => {
   });
 });
 
-describe("S5: Retryable lazy chunk recovery", () => {
+describe("S5: Retryable lazy chunk recovery & reload fallback", () => {
   test("contains failed chunk import locally and recovers on retry with a fresh React.lazy instance", async () => {
     await withMinimalDom(async (container) => {
       let attempts = 0;
@@ -765,6 +813,125 @@ describe("S5: Retryable lazy chunk recovery", () => {
         console.warn = prevConsoleWarn;
       }
     });
+  });
+
+  test("escalates to reload recovery after a failed retry for older webviews caching failed ESM URLs", async () => {
+    await withMinimalDom(async (container) => {
+      let attempts = 0;
+      const loader = createRetryableLazy(async () => {
+        attempts += 1;
+        throw new Error(`Persistent chunk failure #${attempts}`);
+      });
+
+      let lastRetry: (() => void) | null = null;
+      let lastReload: (() => void) | null = null;
+      let lastAttempt = -1;
+      const onReload = mock(() => {});
+      const prevConsoleError = console.error;
+      const prevConsoleWarn = console.warn;
+      console.error = () => {};
+      console.warn = () => {};
+
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(LazyFeature, {
+              loader,
+              featureName: "PersistentFailFeature",
+              componentProps: { label: "Never" },
+              onReload,
+              errorFallback: (
+                retry: () => void,
+                _err: Error | null,
+                recovery: { attempt: number; reload: () => void },
+              ) => {
+                lastRetry = retry;
+                lastReload = recovery.reload;
+                lastAttempt = recovery.attempt;
+                return React.createElement("div", null, `Attempt ${recovery.attempt}`);
+              },
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        expect(attempts).toBe(1);
+        expect(lastAttempt).toBe(0);
+        expect(onReload).not.toHaveBeenCalled();
+
+        // First retry swaps in a fresh React.lazy wrapper and fails again.
+        await act(async () => {
+          lastRetry!();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        expect(attempts).toBe(2);
+        expect(lastAttempt).toBe(1);
+        expect(onReload).not.toHaveBeenCalled();
+
+        // Second recovery exposes explicit reload AND escalates retry() to reload.
+        lastRetry!();
+        expect(onReload).toHaveBeenCalledTimes(1);
+        lastReload!();
+        expect(onReload).toHaveBeenCalledTimes(2);
+
+        await act(async () => {
+          root.unmount();
+        });
+      } finally {
+        console.error = prevConsoleError;
+        console.warn = prevConsoleWarn;
+      }
+    });
+  });
+
+  test("handleVitePreloadError reloads once per chunk signature and guards against reload loops", () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+    };
+    const reload = mock(() => {});
+    let now = 1_000;
+
+    const firstPrevent = mock(() => {});
+    expect(
+      handleVitePreloadError(
+        { preventDefault: firstPrevent, payload: new Error("Failed to load chunk A") },
+        { storage, reload, now: () => now },
+      ),
+    ).toBe(true);
+    expect(firstPrevent).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Immediate repeat with the same signature is suppressed (no infinite loop).
+    const repeatPrevent = mock(() => {});
+    now += 5_000;
+    expect(
+      handleVitePreloadError(
+        { preventDefault: repeatPrevent, payload: new Error("Failed to load chunk A") },
+        { storage, reload, now: () => now },
+      ),
+    ).toBe(false);
+    expect(repeatPrevent).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // After the cooldown expires, recovery can trigger again.
+    const laterPrevent = mock(() => {});
+    now += 31_000;
+    expect(
+      handleVitePreloadError(
+        { preventDefault: laterPrevent, payload: new Error("Failed to load chunk A") },
+        { storage, reload, now: () => now },
+      ),
+    ).toBe(true);
+    expect(laterPrevent).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -997,23 +1164,185 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
     });
   });
 
-  test("(e) getCastStatus rejection keeps readiness 'unknown' so a later probe retries", async () => {
+  test("(a2) Synchronous store commit setPlaylist(B) before React effect flush aborts A's play & external cast stop", async () => {
+    await withMinimalDom(async (container) => {
+      const playlistA = {
+        file_path: "/tmp/sync-a.m3u",
+        file_name: "sync-a.m3u",
+        source_identity: "sync-source-A",
+        channels: [makeChannel(1)],
+        groups: ["News"],
+        total_channels: 1,
+        single_provider: true,
+      } as unknown as PlaylistPreview;
+      const playlistB = {
+        ...playlistA,
+        file_path: "/tmp/sync-b.m3u",
+        file_name: "sync-b.m3u",
+        source_identity: "sync-source-B",
+      } as unknown as PlaylistPreview;
+
+      useAppStore.getState().setPlaylist(playlistA);
+
+      const probe = makeDeferred<CastSession | null>();
+      const getCastStatus = mock(() => probe.promise);
+      const stopCast = mock(async () => {});
+      const { player, calls } = makeMockPlayer();
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "sync-source-A",
+            options: { getCastStatus, stopCast },
+            onHandle: (h) => {
+              handle = h;
+            },
+            livePlayer: player,
+          }),
+        );
+      });
+
+      // Start local play AND external playback prep on A while getCastStatus() is pending.
+      let externalPrepPromise!: ReturnType<typeof handle.prepareExternalPlayback>;
+      await act(async () => {
+        handle.streamPlayer.play(makeChannel(1));
+        externalPrepPromise = handle.prepareExternalPlayback();
+      });
+      expect(getCastStatus).toHaveBeenCalledTimes(1);
+
+      // Commit playlist B directly into Zustand WITHOUT re-rendering React or flushing effects!
+      useAppStore.getState().setPlaylist(playlistB);
+
+      // Resolve deferred cast status as active; synchronous generation check must abort BOTH.
+      probe.resolve(activeCast);
+      const externalPrep = await externalPrepPromise;
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(stopCast).not.toHaveBeenCalled();
+      expect(calls).toEqual([]);
+      expect(externalPrep.outcome.kind).toBe("aborted_stale");
+      expect(externalPrep.isStillCurrent()).toBe(false);
+
+      useAppStore.getState().setPlaylist(null);
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  test("(e) getCastStatus rejection fails closed and keeps readiness 'unknown' so a later probe retries", async () => {
     const controller = new NativeCastReadinessController();
     let attempt = 0;
+    const probeErr = new Error("IPC temporarily unavailable");
     const getCastStatus = mock(async () => {
       attempt += 1;
-      if (attempt === 1) throw new Error("IPC temporarily unavailable");
+      if (attempt === 1) throw probeErr;
       return activeCast;
     });
+    const stopCast = mock(async () => {});
 
-    const first = await controller.probe(getCastStatus);
-    expect(first).toBe("unknown");
+    // Rejected cold probe MUST fail closed in ensureStoppedForAction (NOT "ready")!
+    const failedAction = await controller.ensureStoppedForAction({
+      getCastStatus,
+      stopCast,
+      isStillCurrent: () => true,
+    });
+    expect(failedAction.kind).toBe("failed");
+    if (failedAction.kind === "failed") {
+      expect(failedAction.error).toBe(probeErr);
+    }
     expect(controller.state).toBe("unknown");
+    expect(stopCast).not.toHaveBeenCalled();
 
+    // Rejected cold probe MUST NOT return "ready" in checkActiveForConnection!
+    const failController = new NativeCastReadinessController();
+    const unknownConn = await failController.checkActiveForConnection({
+      getCastStatus: async () => {
+        throw probeErr;
+      },
+      isStillCurrent: () => true,
+    });
+    expect(unknownConn.kind).toBe("unknown");
+    if (unknownConn.kind === "unknown") {
+      expect(unknownConn.error).toBe(probeErr);
+    }
+    expect(failController.state).toBe("unknown");
+
+    // Subsequent probe retries and observes active session.
     const second = await controller.probe(getCastStatus);
-    expect(second).toBe("active");
+    expect(second).toEqual({ status: "active" });
     expect(controller.state).toBe("active");
     expect(getCastStatus).toHaveBeenCalledTimes(2);
+  });
+
+  test("S6a: useChromecast keeps statusSynced false when initial getCastStatus rejects", async () => {
+    await withMinimalDom(async (container) => {
+      let observedFail!: UseChromecastResult;
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(ChromecastProbe, {
+            deps: {
+              getCastStatus: async () => {
+                throw new Error("cast backend unreachable");
+              },
+              listen: (async () => () => {}) as unknown as UseChromecastDeps["listen"],
+            },
+            onResult: (r) => {
+              observedFail = r;
+            },
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(observedFail.statusSynced).toBe(false);
+      await act(async () => {
+        root.unmount();
+      });
+
+      // Contrast: successful getCastStatus marks statusSynced true.
+      let observedOk!: UseChromecastResult;
+      const root2 = createRoot(container);
+      await act(async () => {
+        root2.render(
+          React.createElement(ChromecastProbe, {
+            deps: {
+              getCastStatus: async () => null,
+              listen: (async () => () => {}) as unknown as UseChromecastDeps["listen"],
+            },
+            onResult: (r) => {
+              observedOk = r;
+            },
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(observedOk.statusSynced).toBe(true);
+      await act(async () => {
+        root2.unmount();
+      });
+    });
+  });
+
+  test("S14: delayed null probe reply cannot overwrite a newer markActive() observation", async () => {
+    const controller = new NativeCastReadinessController();
+    const delayedProbe = makeDeferred<CastSession | null>();
+    const pending = controller.probe(() => delayedProbe.promise);
+
+    // While the initial probe is still in flight, a cast starts and marks active.
+    controller.markActive();
+    expect(controller.state).toBe("active");
+
+    // Older delayed probe resolves with null (stopped) — version mismatch must preserve "active"!
+    delayedProbe.resolve(null);
+    const result = await pending;
+    expect(result).toEqual({ status: "active" });
+    expect(controller.state).toBe("active");
   });
 
   test("(f) active cast where stopCast rejects aborts playback, keeps readiness active, and reports error", async () => {
@@ -1053,12 +1382,77 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
 
       // Subsequent connection check still sees active cast (readiness stayed "active").
       const scanCheck = await handle.checkNativeCastActiveForConnection();
-      expect(scanCheck).toBe("active");
+      expect(scanCheck).toEqual({ kind: "active" });
 
       await act(async () => {
         root.unmount();
       });
     });
+  });
+
+  test("S13: openExternalWithGuards reserves externalPlaybackActive before IPC and releases on rejection", async () => {
+    const playlist = {
+      file_path: "/tmp/ext.m3u",
+      file_name: "ext.m3u",
+      source_identity: "ext-source",
+      channels: [makeChannel(0)],
+      groups: ["News"],
+      total_channels: 1,
+      single_provider: true,
+      dispatcharr_limited_accounts: true,
+    } as unknown as PlaylistPreview;
+    const store = useAppStore.getState();
+    store.setPlaylist(playlist);
+    store.setExternalPlaybackActive(false);
+    store.setPlaybackError(null);
+    store.applyScanRuntime({ scanState: "idle" });
+
+    // Case 1: Active while openChannelInPlayer IPC is in flight, stays active on resolve.
+    const launchOk = makeDeferred<void>();
+    const launchPromise = openExternalWithGuards({
+      result: makeChannel(0),
+      handleStopPlayer: () => {},
+      prepareExternalPlayback: async () => ({
+        outcome: { kind: "ready" },
+        isStillCurrent: () => true,
+      }),
+      openPlayer: () => launchOk.promise,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useAppStore.getState().externalPlaybackActive).toBe(true);
+    launchOk.resolve();
+    expect(await launchPromise).toBe(true);
+    expect(useAppStore.getState().externalPlaybackActive).toBe(true);
+
+    // Case 2: Active while pending, released to false when openChannelInPlayer rejects.
+    useAppStore.getState().setExternalPlaybackActive(false);
+    const launchFail = makeDeferred<void>();
+    const prevError = console.error;
+    console.error = () => {};
+    try {
+      const failPromise = openExternalWithGuards({
+        result: makeChannel(0),
+        handleStopPlayer: () => {},
+        prepareExternalPlayback: async () => ({
+          outcome: { kind: "ready" },
+          isStillCurrent: () => true,
+        }),
+        openPlayer: () => launchFail.promise,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useAppStore.getState().externalPlaybackActive).toBe(true);
+      launchFail.reject(new Error("External player not installed"));
+      expect(await failPromise).toBe(false);
+      expect(useAppStore.getState().externalPlaybackActive).toBe(false);
+      expect(useAppStore.getState().playbackError).toContain("External player not installed");
+    } finally {
+      console.error = prevError;
+      useAppStore.getState().setPlaylist(null);
+      useAppStore.getState().setExternalPlaybackActive(false);
+      useAppStore.getState().setPlaybackError(null);
+    }
   });
 
   test("S13: prepareExternalPlayback aborts stale external launch when source switches during cast check", async () => {
@@ -1180,7 +1574,7 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
     });
   });
 
-  test("S11: resolveDispatcharrLinkedForScan aborts when source changes during async import and reads fresh state otherwise", async () => {
+  test("S11: resolveDispatcharrLinkedForScan and finalizeScanLaunch abort on source switch or Dispatcharr write in flight", async () => {
     const previewA = {
       file_path: "/tmp/a.m3u",
       file_name: "a.m3u",
@@ -1196,33 +1590,86 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
       source_identity: "dispatcharr:b",
     } as unknown as PlaylistPreview;
 
-    let currentState = {
-      playlist: previewA as PlaylistPreview | null,
-      resultChunks: [[makeChannel(0)]],
-      dispatcharrOrders: {} as Record<number, number[]>,
-      scanState: "idle" as const,
-      archiveVerifyRun: null,
-      archiveGuideTestRunning: false,
-      runningArchiveProbeCount: 0,
-      sampleCaptureActive: false,
-    };
+    const store = useAppStore.getState();
+    store.setPlaylist(previewA);
+    store.resetDispatcharrEdits();
+    store.applyScanRuntime({ scanState: "idle" });
+    store.setExternalPlaybackActive(false);
+    const genA = useAppStore.getState().playlistSourceGeneration;
 
+    // (a1) Source B committed during async Dispatcharr import aborts resolveDispatcharrLinkedForScan.
     const deferred = makeDeferred<{ dispatcharrLinkedIndices: () => number[] | null }>();
     const pendingStale = resolveDispatcharrLinkedForScan({
+      initialSourceGeneration: genA,
       initialSourceIdentity: "dispatcharr:a",
-      getState: () => currentState,
+      getState: () => useAppStore.getState(),
       isScanActive,
       loadModule: () => deferred.promise,
     });
-    // Switch committed source before import resolves.
-    currentState = { ...currentState, playlist: previewB };
+    useAppStore.getState().setPlaylist(previewB);
     deferred.resolve({ dispatcharrLinkedIndices: () => [0] });
     expect((await pendingStale).kind).toBe("stale");
 
+    // (a2) Source switched right before caller resumes into finalizeScanLaunch -> returns "stale".
+    const genB = useAppStore.getState().playlistSourceGeneration;
+    const modStub = { dispatcharrLinkedIndices: () => [0] };
+    useAppStore.getState().setPlaylist(previewA);
+    const finalizedStale = finalizeScanLaunch({
+      initialSourceGeneration: genB,
+      initialSourceIdentity: "dispatcharr:b",
+      explicitSelection: [],
+      dispatcharrMod: modStub,
+      getState: () => useAppStore.getState(),
+      isScanActive,
+      playbackHoldsProvider: () => false,
+    });
+    expect(finalizedStale.kind).toBe("stale");
+
+    // (b) Dispatcharr order write starting during async import aborts both resolve and finalizeScanLaunch.
+    const genA2 = useAppStore.getState().playlistSourceGeneration;
+    const writingDeferred = makeDeferred<{ dispatcharrLinkedIndices: () => number[] | null }>();
+    const pendingWriting = resolveDispatcharrLinkedForScan({
+      initialSourceGeneration: genA2,
+      initialSourceIdentity: "dispatcharr:a",
+      getState: () => useAppStore.getState(),
+      isScanActive,
+      loadModule: () => writingDeferred.promise,
+    });
+    useAppStore.getState().setDispatcharrRowState(42, { kind: "writing" });
+    writingDeferred.resolve(modStub);
+    expect((await pendingWriting).kind).toBe("writing");
+
+    const finalizedWriting = finalizeScanLaunch({
+      initialSourceGeneration: genA2,
+      initialSourceIdentity: "dispatcharr:a",
+      explicitSelection: [],
+      dispatcharrMod: modStub,
+      getState: () => useAppStore.getState(),
+      isScanActive,
+      playbackHoldsProvider: () => false,
+    });
+    expect(finalizedWriting.kind).toBe("writing");
+    useAppStore.getState().setDispatcharrRowState(42, null);
+
+    // (c) External playback reserved before finalizeScanLaunch blocks scan start.
+    useAppStore.getState().setExternalPlaybackActive(true);
+    const finalizedBlockedPlayback = finalizeScanLaunch({
+      initialSourceGeneration: genA2,
+      initialSourceIdentity: "dispatcharr:a",
+      explicitSelection: [],
+      dispatcharrMod: modStub,
+      getState: () => useAppStore.getState(),
+      isScanActive,
+      playbackHoldsProvider: () => useAppStore.getState().externalPlaybackActive,
+    });
+    expect(finalizedBlockedPlayback.kind).toBe("blocked_playback");
+    useAppStore.getState().setExternalPlaybackActive(false);
+
     // Failed dynamic import returns load_failed cleanly.
     const failed = await resolveDispatcharrLinkedForScan({
-      initialSourceIdentity: "dispatcharr:b",
-      getState: () => currentState,
+      initialSourceGeneration: genA2,
+      initialSourceIdentity: "dispatcharr:a",
+      getState: () => useAppStore.getState(),
       isScanActive,
       loadModule: async () => {
         throw new Error("chunk 404");
@@ -1230,31 +1677,31 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
     });
     expect(failed.kind).toBe("load_failed");
 
-    // Same source reads fresh resultChunks/orders after await.
+    // Same source with clean guards reads fresh resultChunks/orders synchronously.
     const freshChunks = [[makeChannel(0), makeChannel(1)]];
-    const freshDeferred = makeDeferred<{
-      dispatcharrLinkedIndices: (r: unknown, o: unknown) => number[] | null;
-    }>();
-    const pendingFresh = resolveDispatcharrLinkedForScan({
-      initialSourceIdentity: "dispatcharr:b",
-      getState: () => currentState,
-      isScanActive,
-      loadModule: () => freshDeferred.promise,
-    });
-    currentState = { ...currentState, resultChunks: freshChunks };
     const seenArgs: unknown[] = [];
-    freshDeferred.resolve({
-      dispatcharrLinkedIndices: (chunks) => {
+    const freshMod = {
+      dispatcharrLinkedIndices: (chunks: unknown) => {
         seenArgs.push(chunks);
         return [1];
       },
+    };
+    useAppStore.setState({ resultChunks: freshChunks });
+    const finalizedOk = finalizeScanLaunch({
+      initialSourceGeneration: genA2,
+      initialSourceIdentity: "dispatcharr:a",
+      explicitSelection: [],
+      dispatcharrMod: freshMod,
+      getState: () => useAppStore.getState(),
+      isScanActive,
+      playbackHoldsProvider: () => false,
     });
-    const ok = await pendingFresh;
-    expect(ok.kind).toBe("ok");
-    if (ok.kind === "ok") {
-      expect(ok.linked).toEqual([1]);
+    expect(finalizedOk.kind).toBe("ready");
+    if (finalizedOk.kind === "ready") {
+      expect(finalizedOk.effectiveSelection).toEqual([1]);
       expect(seenArgs[0]).toBe(freshChunks);
     }
+    useAppStore.getState().setPlaylist(null);
   });
 
   test("S12: delayed verifier import from Scan #1 cannot attach to Scan #2 on the same playlist", async () => {

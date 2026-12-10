@@ -4,6 +4,7 @@ import type { AppStore, PlaylistSlice } from "../types";
 
 export const createPlaylistSlice: StateCreator<AppStore, [], [], PlaylistSlice> = (set, get) => ({
   playlist: null,
+  playlistSourceGeneration: 0,
   cachedSourcePreview: null,
   playlistLoading: false,
   playlistLoadProgress: null,
@@ -19,7 +20,11 @@ export const createPlaylistSlice: StateCreator<AppStore, [], [], PlaylistSlice> 
     const nextIdentity = playlist?.source_identity ?? playlist?.file_path;
     if (previousIdentity !== nextIdentity) {
       clearPlaybackTelemetry();
-      set({ playlist, menuExportRequest: null });
+      set((state) => ({
+        playlist,
+        playlistSourceGeneration: state.playlistSourceGeneration + 1,
+        menuExportRequest: null,
+      }));
       return;
     }
     set({ playlist });

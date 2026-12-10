@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type CastStopOutcome,
+  type ConnectionCastCheckOutcome,
   LazyCastActionQueue,
   LazyPlaybackCommandQueue,
   type LazyStreamPlayerController,
@@ -9,6 +10,7 @@ import {
 import type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
 import { getCastStatus as tauriGetCastStatus, stopCast as tauriStopCast } from "../lib/tauri";
 import type { CastMediaRequest, CastSession, ChannelResult, ChromecastDevice } from "../lib/types";
+import { useAppStore } from "../store";
 import type { UseChromecastResult } from "./useChromecast";
 import type { UseStreamPlayerReturn } from "./useStreamPlayer";
 
@@ -56,6 +58,7 @@ export function useLazyPlayback(
   const castQueueRef = useRef<LazyCastActionQueue | null>(null);
   const castReadinessRef = useRef<NativeCastReadinessController | null>(null);
   const sourceIdentityRef = useRef<string | null>(sourceIdentity);
+  const storeSourceGenRef = useRef(useAppStore.getState().playlistSourceGeneration);
   const sourceEpochRef = useRef(0);
   const playActionTokenRef = useRef(0);
 
@@ -80,18 +83,34 @@ export function useLazyPlayback(
     return castReadinessRef.current;
   }, []);
 
-  // Invalidate queued source-bound playback/cast commands and any in-flight
-  // cast probes whenever the active playlist source switches or closes.
-  useEffect(() => {
-    if (sourceIdentityRef.current === sourceIdentity) return;
-    sourceIdentityRef.current = sourceIdentity;
+  const invalidateCurrentSource = useCallback(() => {
     sourceEpochRef.current += 1;
     playActionTokenRef.current += 1;
     const epoch = sourceEpochRef.current;
     playbackQueueRef.current?.invalidateSource(epoch);
     castQueueRef.current?.invalidateSource(epoch);
     onActionSupersededRef.current?.();
-  }, [sourceIdentity]);
+  }, []);
+
+  // Synchronously observe store-committed playlist source switches without
+  // waiting for React's passive commit/effect cycle.
+  useEffect(() => {
+    return useAppStore.subscribe((nextState) => {
+      if (nextState.playlistSourceGeneration === storeSourceGenRef.current) return;
+      storeSourceGenRef.current = nextState.playlistSourceGeneration;
+      sourceIdentityRef.current = nextState.playlist
+        ? (nextState.playlist.source_identity ?? nextState.playlist.file_path)
+        : null;
+      invalidateCurrentSource();
+    });
+  }, [invalidateCurrentSource]);
+
+  // Also handle prop-driven source changes (e.g. isolated harnesses without store commits).
+  useEffect(() => {
+    if (sourceIdentityRef.current === sourceIdentity) return;
+    sourceIdentityRef.current = sourceIdentity;
+    invalidateCurrentSource();
+  }, [sourceIdentity, invalidateCurrentSource]);
 
   const activate = useCallback(() => {
     setActivated((prev) => (prev ? prev : true));
@@ -114,10 +133,18 @@ export function useLazyPlayback(
   const drainQueuedCommands = useCallback(() => {
     const live = runtimeRef.current;
     if (!live) return;
+    const latestState = useAppStore.getState();
+    if (latestState.playlistSourceGeneration !== storeSourceGenRef.current) {
+      storeSourceGenRef.current = latestState.playlistSourceGeneration;
+      sourceIdentityRef.current = latestState.playlist
+        ? (latestState.playlist.source_identity ?? latestState.playlist.file_path)
+        : null;
+      invalidateCurrentSource();
+    }
     const epoch = sourceEpochRef.current;
     playbackQueueRef.current?.flush(live.streamPlayer, epoch);
     castQueueRef.current?.flush(live.chromecast, epoch);
-  }, []);
+  }, [invalidateCurrentSource]);
 
   const failPendingCommands = useCallback((error: unknown) => {
     playActionTokenRef.current += 1;
@@ -133,10 +160,13 @@ export function useLazyPlayback(
       runLive: (live: UseStreamPlayerReturn) => void,
       enqueueForEpoch: (queue: LazyPlaybackCommandQueue, epoch: number) => void,
     ) => {
+      const capturedGen = useAppStore.getState().playlistSourceGeneration;
       const capturedEpoch = sourceEpochRef.current;
       const capturedToken = ++playActionTokenRef.current;
       const isStillCurrent = () =>
-        sourceEpochRef.current === capturedEpoch && playActionTokenRef.current === capturedToken;
+        useAppStore.getState().playlistSourceGeneration === capturedGen &&
+        sourceEpochRef.current === capturedEpoch &&
+        playActionTokenRef.current === capturedToken;
       const readiness = getCastReadiness();
       const liveNow = runtimeRef.current?.streamPlayer;
 
@@ -326,6 +356,8 @@ export function useLazyPlayback(
 
   const cast = useCallback(
     async (device: ChromecastDevice, request: CastMediaRequest) => {
+      const capturedGen = useAppStore.getState().playlistSourceGeneration;
+      const capturedEpoch = sourceEpochRef.current;
       const live = runtimeRef.current?.chromecast;
       if (live) {
         await live.cast(device, request);
@@ -333,7 +365,13 @@ export function useLazyPlayback(
         return;
       }
       activate();
-      await getCastQueue().enqueueCast(device, request, sourceEpochRef.current);
+      if (
+        useAppStore.getState().playlistSourceGeneration !== capturedGen ||
+        sourceEpochRef.current !== capturedEpoch
+      ) {
+        throw new Error("Playlist changed before cast started");
+      }
+      await getCastQueue().enqueueCast(device, request, capturedEpoch);
       getCastReadiness().markActive();
     },
     [activate, getCastQueue, getCastReadiness],
@@ -362,10 +400,13 @@ export function useLazyPlayback(
     outcome: CastStopOutcome;
     isStillCurrent: () => boolean;
   }> => {
+    const capturedGen = useAppStore.getState().playlistSourceGeneration;
     const capturedEpoch = sourceEpochRef.current;
     const capturedToken = ++playActionTokenRef.current;
     const isStillCurrent = () =>
-      sourceEpochRef.current === capturedEpoch && playActionTokenRef.current === capturedToken;
+      useAppStore.getState().playlistSourceGeneration === capturedGen &&
+      sourceEpochRef.current === capturedEpoch &&
+      playActionTokenRef.current === capturedToken;
     const live = runtimeRef.current?.chromecast;
     const outcome = await getCastReadiness().ensureStoppedForAction({
       getCastStatus: getCastStatusFn,
@@ -379,15 +420,17 @@ export function useLazyPlayback(
    * Probes native cast readiness for a connection-limited scan when the lazy
    * playback runtime has not yet mounted.
    */
-  const checkNativeCastActiveForConnection = useCallback(async (): Promise<
-    "active" | "ready" | "aborted_stale"
-  > => {
-    const capturedEpoch = sourceEpochRef.current;
-    return getCastReadiness().checkActiveForConnection({
-      getCastStatus: getCastStatusFn,
-      isStillCurrent: () => sourceEpochRef.current === capturedEpoch,
-    });
-  }, [getCastReadiness, getCastStatusFn]);
+  const checkNativeCastActiveForConnection =
+    useCallback(async (): Promise<ConnectionCastCheckOutcome> => {
+      const capturedGen = useAppStore.getState().playlistSourceGeneration;
+      const capturedEpoch = sourceEpochRef.current;
+      return getCastReadiness().checkActiveForConnection({
+        getCastStatus: getCastStatusFn,
+        isStillCurrent: () =>
+          useAppStore.getState().playlistSourceGeneration === capturedGen &&
+          sourceEpochRef.current === capturedEpoch,
+      });
+    }, [getCastReadiness, getCastStatusFn]);
 
   const livePlayer = runtime?.streamPlayer ?? null;
   const streamPlayer = useMemo<LazyStreamPlayerController>(

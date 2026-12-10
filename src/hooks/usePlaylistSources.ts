@@ -232,7 +232,12 @@ export async function runHideVodUpdate({
           archiveProbeGeneration: s.archiveProbeGeneration + 1,
           epgLoadSummary: null,
           playlist: preview,
-          ...(sourceChanged ? { menuExportRequest: null } : {}),
+          ...(sourceChanged
+            ? {
+                playlistSourceGeneration: s.playlistSourceGeneration + 1,
+                menuExportRequest: null,
+              }
+            : {}),
           groupFilter: resolvePreservedGroupFilter(s.groupFilter, preview.groups),
           // The table recounts its rows once some drop out; until then the count
           // only has to stay within what is left.
@@ -474,6 +479,9 @@ export function usePlaylistSources({
             }
             return {
               playlist: preview,
+              ...(sourceChanged || mode === "freshOpen"
+                ? { playlistSourceGeneration: state.playlistSourceGeneration + 1 }
+                : {}),
               cachedSourcePreview: cachedPreview,
               currentSourceDescriptor: descriptor,
               lastAppliedSourceFilter: appliedSourceFilter,

@@ -35,6 +35,8 @@ import type { UpdateNotice, UpdatePhase } from "../lib/updateState";
 
 export interface PlaylistSlice {
   playlist: PlaylistPreview | null;
+  /** Monotonic counter incremented synchronously whenever the committed playlist source changes or clears. */
+  playlistSourceGeneration: number;
   cachedSourcePreview: PlaylistPreview | null;
   playlistLoading: boolean;
   playlistLoadProgress: PlaylistLoadProgress | null;

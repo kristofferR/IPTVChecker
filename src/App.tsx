@@ -34,11 +34,19 @@ import { resolveArchivePlayback } from "./lib/archive";
 import { registerArchiveTimezoneResolver } from "./lib/archiveTimezone";
 import { buildCastRequest, isCastSessionActive } from "./lib/cast";
 import {
+  type DispatcharrModule,
+  finalizeScanLaunch,
   getLoadedDispatcharrModule,
   hasDispatcharrSource,
+  hasDispatcharrWriteInFlight,
   isDispatcharrPlaceholderFast,
   resolveDispatcharrLinkedForScan,
 } from "./lib/dispatcharrMeta";
+import {
+  blockPlaybackDuringArchiveVerification,
+  isArchiveVerificationBlockingPlayback,
+  openExternalWithGuards,
+} from "./lib/externalPlayback";
 import { formatNumber } from "./lib/format";
 import { createRetryableLazy } from "./lib/lazyWithRetry";
 import {
@@ -47,7 +55,6 @@ import {
   clearScanHistory,
   getScanHistory,
   getTitleBarVisibility,
-  openChannelInPlayer,
   quickCheckChannel,
   testXtreamServers,
 } from "./lib/tauri";
@@ -146,83 +153,6 @@ function sourceIdentityOf(
   return playlist ? (playlist.source_identity ?? playlist.file_path) : null;
 }
 
-async function openExternalWithGuards(options: {
-  result: ChannelResult;
-  handleStopPlayer: () => void;
-  prepareExternalPlayback: () => Promise<{
-    outcome: { kind: "ready" } | { kind: "aborted_stale" } | { kind: "failed"; error: unknown };
-    isStillCurrent: () => boolean;
-  }>;
-}): Promise<void> {
-  const { result, handleStopPlayer, prepareExternalPlayback } = options;
-  if (isDispatcharrPlaceholderFast(result)) return;
-  if (blockPlaybackDuringArchiveVerification()) return;
-  const initialState = getStore();
-  const initialPlaylist = initialState.playlist;
-  const initialSourceIdentity = sourceIdentityOf(initialPlaylist);
-  // An external player opens its own provider connection, which a
-  // running scan of a connection-limited source may already hold.
-  if (isScanActive(initialState.scanState) && isSingleConnectionPlaylist(initialPlaylist)) {
-    getStore().setPlaybackError(t("app.playback.stopScanFirst"));
-    return;
-  }
-  if (isSingleConnectionPlaylist(initialPlaylist) && initialState.sampleCaptureActive) {
-    getStore().setPlaybackError(t("app.playback.waitForSampleCapture"));
-    return;
-  }
-  try {
-    let isStillCurrent = () => true;
-    if (isSingleConnectionPlaylist(initialPlaylist)) {
-      handleStopPlayer();
-      const prepared = await prepareExternalPlayback();
-      if (prepared.outcome.kind === "aborted_stale") {
-        return;
-      }
-      if (prepared.outcome.kind === "failed") {
-        logger.error(
-          "[Player] Failed to stop active cast before external playback:",
-          errorToString(prepared.outcome.error),
-        );
-        getStore().setPlaybackError(errorToString(prepared.outcome.error));
-        return;
-      }
-      isStillCurrent = prepared.isStillCurrent;
-    }
-
-    // Revalidate source, token, and single-connection guards after async cast check.
-    const freshState = getStore();
-    const freshPlaylist = freshState.playlist;
-    const freshIdentity = sourceIdentityOf(freshPlaylist);
-    if (!isStillCurrent() || freshIdentity !== initialSourceIdentity || !freshPlaylist) {
-      return;
-    }
-    if (blockPlaybackDuringArchiveVerification()) return;
-    if (isSingleConnectionPlaylist(freshPlaylist)) {
-      if (isScanActive(freshState.scanState)) {
-        getStore().setPlaybackError(t("app.playback.stopScanFirst"));
-        return;
-      }
-      if (freshState.sampleCaptureActive) {
-        getStore().setPlaybackError(t("app.playback.waitForSampleCapture"));
-        return;
-      }
-    }
-
-    await openChannelInPlayer({
-      extinf_line: result.extinf_line,
-      metadata_lines: result.metadata_lines,
-      url: result.url,
-    });
-    const postLaunchState = getStore();
-    if (isStillCurrent() && sourceIdentityOf(postLaunchState.playlist) === initialSourceIdentity) {
-      postLaunchState.setExternalPlaybackActive(true);
-    }
-  } catch (err) {
-    logger.error("[Player] Failed to open channel in external player:", errorToString(err));
-    getStore().setPlaybackError(errorToString(err));
-  }
-}
-
 async function restoreAndFocusWindow(window: {
   unminimize: () => Promise<void>;
   show: () => Promise<void>;
@@ -245,27 +175,6 @@ const TABLE_PROFILER_ROW_LIMIT = 50_000;
 const getStore = () => useAppStore.getState();
 // Xtream panels interpret timeshift starts in their own timezone.
 registerArchiveTimezoneResolver(() => getStore().playlist?.xtream_account_info?.timezone ?? null);
-function isArchiveVerificationBlockingPlayback(): boolean {
-  const state = getStore();
-  if (!isSingleConnectionPlaylist(state.playlist)) return false;
-  if (
-    state.archiveVerifyRun != null ||
-    state.archiveGuideTestRunning ||
-    state.runningArchiveProbeCount > 0
-  ) {
-    return true;
-  }
-  for (const download of Object.values(state.archiveDownloads)) {
-    if (download.status === "running") return true;
-  }
-  return false;
-}
-
-function blockPlaybackDuringArchiveVerification(): boolean {
-  if (!isArchiveVerificationBlockingPlayback()) return false;
-  getStore().setPlaybackError(t("app.playback.blockedByArchiveVerification"));
-  return true;
-}
 
 function formatScanNotificationBody(stats: {
   alive: number;
@@ -1127,6 +1036,11 @@ export default function App() {
   const startScanWithSelection = useCallback(
     async (selection: number[], verifyCatchup = false) => {
       const state = getStore();
+      const initialSourceGeneration = state.playlistSourceGeneration;
+      const initialSourceIdentity = sourceIdentityOf(state.playlist);
+      if (!state.playlist) {
+        return false;
+      }
       if (
         state.archiveVerifyRun ||
         state.archiveGuideTestRunning ||
@@ -1137,25 +1051,37 @@ export default function App() {
         return false;
       }
       if (playbackHoldsProvider()) return false;
-      if (state.playlist?.dispatcharr_limited_accounts && !state.castActive) {
+      if (state.playlist.dispatcharr_limited_accounts && !state.castActive) {
         const castStatus = await checkNativeCastActiveForConnection();
-        if (castStatus === "aborted_stale") return false;
-        if (castStatus === "active") {
+        if (castStatus.kind === "aborted_stale") return false;
+        if (castStatus.kind === "active") {
           getStore().setCastActive(true);
           getStore().setScanInputError(t("app.scan.stopPlaybackFirst"));
+          return false;
+        }
+        if (castStatus.kind === "unknown") {
+          getStore().setScanInputError(errorToString(castStatus.error));
           return false;
         }
       }
       // A scan snapshots the stream order; one still being written would
       // change underneath it.
-      if (Object.values(state.dispatcharrRowStates).some((row) => row?.kind === "writing")) {
-        state.setScanInputError(t("app.scan.waitForDispatcharrSave"));
+      const preFilterState = getStore();
+      if (
+        !preFilterState.playlist ||
+        preFilterState.playlistSourceGeneration !== initialSourceGeneration ||
+        sourceIdentityOf(preFilterState.playlist) !== initialSourceIdentity
+      ) {
         return false;
       }
-      const currentChannelSearchError = validateSourceFilterPattern(state.channelSearch);
+      if (hasDispatcharrWriteInFlight(preFilterState.dispatcharrRowStates)) {
+        preFilterState.setScanInputError(t("app.scan.waitForDispatcharrSave"));
+        return false;
+      }
+      const currentChannelSearchError = validateSourceFilterPattern(preFilterState.channelSearch);
 
       if (currentChannelSearchError) {
-        state.setScanInputError(
+        preFilterState.setScanInputError(
           t("app.scan.invalidSourceFilter", { error: currentChannelSearchError }),
         );
         return false;
@@ -1171,24 +1097,25 @@ export default function App() {
         await runCancelArchiveProbes();
       }
 
-      let scanStateSnapshot = getStore();
+      const postProbeState = getStore();
       if (
-        scanStateSnapshot.archiveVerifyRun ||
-        scanStateSnapshot.archiveGuideTestRunning ||
-        scanStateSnapshot.runningArchiveProbeCount > 0 ||
-        scanStateSnapshot.sampleCaptureActive ||
-        isScanActive(scanStateSnapshot.scanState)
+        !postProbeState.playlist ||
+        postProbeState.playlistSourceGeneration !== initialSourceGeneration ||
+        sourceIdentityOf(postProbeState.playlist) !== initialSourceIdentity ||
+        postProbeState.archiveVerifyRun ||
+        postProbeState.archiveGuideTestRunning ||
+        postProbeState.runningArchiveProbeCount > 0 ||
+        postProbeState.sampleCaptureActive ||
+        isScanActive(postProbeState.scanState)
       ) {
         return false;
       }
-      const initialPlaylist = scanStateSnapshot.playlist;
-      if (!initialPlaylist) return false;
-      const initialSourceIdentity = initialPlaylist.source_identity ?? initialPlaylist.file_path;
       const explicitSelection = applyResult.reapplied ? [] : selection;
       // Scans of a Dispatcharr source skip streams unlinked this session.
-      let linked: number[] | null = null;
-      if (hasDispatcharrSource(initialPlaylist, scanStateSnapshot.resultChunks)) {
+      let dispatcharrMod: Pick<DispatcharrModule, "dispatcharrLinkedIndices"> | null = null;
+      if (hasDispatcharrSource(postProbeState.playlist, postProbeState.resultChunks)) {
         const resolved = await resolveDispatcharrLinkedForScan({
+          initialSourceGeneration,
           initialSourceIdentity,
           getState: getStore,
           isScanActive,
@@ -1196,40 +1123,53 @@ export default function App() {
         if (resolved.kind === "stale") {
           return false;
         }
+        if (resolved.kind === "writing") {
+          getStore().setScanInputError(t("app.scan.waitForDispatcharrSave"));
+          return false;
+        }
         if (resolved.kind === "load_failed") {
           logger.warn("[Scan] Failed to load Dispatcharr helper:", resolved.error);
           getStore().setScanInputError(errorToString(resolved.error));
           return false;
         }
-        linked = resolved.linked;
-        scanStateSnapshot = resolved.freshState;
+        dispatcharrMod = resolved.dispatcharrMod;
       }
-      const currentPlaylist = scanStateSnapshot.playlist;
-      if (!currentPlaylist) return false;
-      const currentChannelSearch = normalizeSourceFilter(scanStateSnapshot.channelSearch);
-      const currentGroupFilter = scanStateSnapshot.groupFilter;
-      const currentSettings = scanStateSnapshot.settings;
-      const linkedSet = linked ? new Set(linked) : null;
-      const effectiveSelection =
-        explicitSelection.length > 0
-          ? linkedSet
-            ? explicitSelection.filter((index) => linkedSet.has(index))
-            : explicitSelection
-          : (linked ?? []);
-      if (linked && linked.length === 0 && explicitSelection.length === 0) {
+
+      // Final synchronous revalidation after ALL awaits with zero intervening
+      // awaits before calling `start(...)`.
+      const finalized = finalizeScanLaunch({
+        initialSourceGeneration,
+        initialSourceIdentity,
+        explicitSelection,
+        dispatcharrMod,
+        getState: getStore,
+        isScanActive,
+        playbackHoldsProvider,
+      });
+      if (finalized.kind === "stale" || finalized.kind === "blocked_playback") {
+        return false;
+      }
+      if (finalized.kind === "writing") {
+        getStore().setScanInputError(t("app.scan.waitForDispatcharrSave"));
+        return false;
+      }
+      if (finalized.kind === "reload_to_scan_linked") {
         // Only streams linked from Find streams are left; the source has no
         // row to scan them from until it is reloaded.
         getStore().setMenuInfo(t("app.scan.reloadToScanLinked"));
         return false;
       }
-      if (explicitSelection.length > 0 && effectiveSelection.length === 0) {
+      if (finalized.kind === "selected_streams_removed") {
         // Everything selected was unlinked; an empty selection must not
         // widen into a scan of the whole playlist.
         getStore().setMenuInfo(t("app.scan.selectedStreamsRemoved"));
         return false;
       }
 
-      if (!currentPlaylist) return false;
+      const { state: finalState, playlist: currentPlaylist, effectiveSelection } = finalized;
+      const currentChannelSearch = normalizeSourceFilter(finalState.channelSearch);
+      const currentGroupFilter = finalState.groupFilter;
+      const currentSettings = finalState.settings;
 
       const config: ScanConfig = {
         file_path: currentPlaylist.file_path,
@@ -1264,10 +1204,8 @@ export default function App() {
         },
       };
 
-      // Playback may have started while the steps above awaited.
-      if (playbackHoldsProvider()) return false;
       verifyCatchupScanStartedRef.current = verifyCatchup;
-      scanStateSnapshot.setVerifyCatchupAfterScan(verifyCatchup);
+      finalState.setVerifyCatchupAfterScan(verifyCatchup);
       await start(config, currentPlaylist.total_channels, effectiveSelection);
       return true;
     },
