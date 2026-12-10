@@ -39,22 +39,52 @@ function swap(values: number[], a: number, b: number): void {
   values[b] = tmp;
 }
 
+function isAsciiNonSpace(code: number): boolean {
+  return code > 0x20 && code < 0x7f;
+}
+
 /**
- * In-place 3-way Quickselect: rearranges `values` so that `values[k]` holds the
+ * In-place 3-way Introselect: rearranges `values` so that `values[k]` holds the
  * k-th smallest element, every element before `k` is `<= values[k]`, and every
- * element after `k` is `>= values[k]`. 3-way partitioning keeps duplicate-heavy
- * latency distributions O(N) on average.
+ * element after `k` is `>= values[k]`.
+ *
+ * Uses a deterministic pseudo-random median-of-three pivot + 3-way Dutch
+ * National Flag partition (linear on duplicate-heavy and rise-then-fall inputs),
+ * with an Introselect work budget that falls back to native `Float64Array.sort()`
+ * on the remaining subrange to guarantee O(N log N) worst-case time.
  */
 function quickselectInPlace(values: number[], k: number): number {
   let left = 0;
   let right = values.length - 1;
+  let seed = (values.length ^ 0x9e3779b9) >>> 0;
+  const maxIterations = Math.max(16, Math.ceil(Math.log2(values.length + 1)) * 3);
+  const workBudget = values.length * 6;
+  let iterations = 0;
+  let workDone = 0;
 
   while (left < right) {
-    // Median-of-three pivot selection avoids quadratic behavior on sorted inputs.
-    const mid = (left + right) >> 1;
-    if (values[mid] < values[left]) swap(values, left, mid);
+    const span = right - left + 1;
+    if (iterations >= maxIterations || workDone > workBudget) {
+      const slice = new Float64Array(span);
+      for (let idx = 0; idx < span; idx += 1) {
+        slice[idx] = values[left + idx];
+      }
+      slice.sort();
+      for (let idx = 0; idx < span; idx += 1) {
+        values[left + idx] = slice[idx];
+      }
+      return values[k];
+    }
+    iterations += 1;
+    workDone += span;
+
+    // Median of three using a pseudo-random interior probe to defeat structured
+    // adversarial sequences (e.g., rise-then-fall / organ-pipe).
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const probe = left + (seed % span);
+    if (values[probe] < values[left]) swap(values, left, probe);
     if (values[right] < values[left]) swap(values, left, right);
-    if (values[mid] < values[right]) swap(values, mid, right);
+    if (values[probe] < values[right]) swap(values, probe, right);
     const pivot = values[right];
 
     let lt = left;
@@ -200,7 +230,7 @@ export function computePlaylistReportMetrics(
       if (
         tvgId !== null &&
         tvgId.length > 0 &&
-        (tvgId.charCodeAt(0) > 32 || tvgId.trim().length > 0)
+        (isAsciiNonSpace(tvgId.charCodeAt(0)) || tvgId.trim().length > 0)
       ) {
         epgCount += 1;
       }
@@ -224,8 +254,8 @@ export function computePlaylistReportMetrics(
       rawCodec === null
         ? ""
         : rawCodec.length > 0 &&
-            rawCodec.charCodeAt(0) > 32 &&
-            rawCodec.charCodeAt(rawCodec.length - 1) > 32
+            isAsciiNonSpace(rawCodec.charCodeAt(0)) &&
+            isAsciiNonSpace(rawCodec.charCodeAt(rawCodec.length - 1))
           ? rawCodec
           : rawCodec.trim();
     codecs.set(codec, (codecs.get(codec) ?? 0) + 1);

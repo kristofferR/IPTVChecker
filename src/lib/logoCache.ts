@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 export type LogoCacheStatus = "idle" | "loading" | "ready" | "error";
 
@@ -11,11 +11,13 @@ interface LogoCacheEntry {
 
 const LOGO_CACHE_LIMIT = 4096;
 export const MAX_CONCURRENT_LOGO_LOADS = 6;
+const DEFAULT_LOGO_LOAD_TIMEOUT_MS = 12_000;
 
 const logoCache = new Map<string, LogoCacheEntry>();
 const pendingQueue = new Set<string>();
 let activeLoadCount = 0;
 let scrollDeferCount = 0;
+let logoLoadTimeoutMs = DEFAULT_LOGO_LOAD_TIMEOUT_MS;
 
 function notify(entry: LogoCacheEntry): void {
   for (const listener of entry.listeners) {
@@ -58,13 +60,6 @@ function getOrCreateLogoEntry(url: string): LogoCacheEntry {
   return next;
 }
 
-function finishLogoLoad(entry: LogoCacheEntry): void {
-  entry.inFlight = false;
-  activeLoadCount = Math.max(0, activeLoadCount - 1);
-  evictLogoCacheEntries();
-  pumpLogoQueue();
-}
-
 function startLogoLoad(url: string, entry: LogoCacheEntry): void {
   if (entry.status === "ready" || entry.status === "error" || entry.inFlight) {
     return;
@@ -80,7 +75,37 @@ function startLogoLoad(url: string, entry: LogoCacheEntry): void {
   image.decoding = "async";
   image.referrerPolicy = "no-referrer";
 
+  let settled = false;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  const settle = (nextStatus: "ready" | "error", abortImage = false) => {
+    if (settled) return;
+    settled = true;
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
+    image.onload = null;
+    image.onerror = null;
+    if (abortImage) {
+      image.src = "";
+    }
+    entry.status = nextStatus;
+    entry.inFlight = false;
+    activeLoadCount = Math.max(0, activeLoadCount - 1);
+    notify(entry);
+    evictLogoCacheEntries();
+    pumpLogoQueue();
+  };
+
+  timeoutId = setTimeout(() => {
+    settle("error", true);
+  }, logoLoadTimeoutMs);
+
+  let loadTriggered = false;
   const onLoaded = async () => {
+    if (loadTriggered || settled) return;
+    loadTriggered = true;
     image.onload = null;
     image.onerror = null;
     try {
@@ -90,33 +115,17 @@ function startLogoLoad(url: string, entry: LogoCacheEntry): void {
     } catch {
       // Browsers can reject decode() for already-decoded or SVG images.
     }
-    entry.status = "ready";
-    notify(entry);
-    finishLogoLoad(entry);
+    settle("ready");
   };
 
-  const onFailed = () => {
-    image.onload = null;
-    image.onerror = null;
-    entry.status = "error";
-    notify(entry);
-    finishLogoLoad(entry);
-  };
-
-  let settled = false;
   image.onload = () => {
-    if (settled) return;
-    settled = true;
     void onLoaded();
   };
   image.onerror = () => {
-    if (settled) return;
-    settled = true;
-    onFailed();
+    settle("error");
   };
   image.src = url;
   if (!settled && image.complete && image.naturalWidth > 0) {
-    settled = true;
     void onLoaded();
   }
 }
@@ -150,8 +159,7 @@ function pumpLogoQueue(): void {
   }
 }
 
-export function requestLogoLoad(url: string): void {
-  const entry = getOrCreateLogoEntry(url);
+function enqueueLogoEntry(url: string, entry: LogoCacheEntry): void {
   if (
     entry.status === "ready" ||
     entry.status === "error" ||
@@ -165,6 +173,11 @@ export function requestLogoLoad(url: string): void {
   entry.queued = true;
   pendingQueue.add(url);
   pumpLogoQueue();
+}
+
+export function requestLogoLoad(url: string): void {
+  const entry = getOrCreateLogoEntry(url);
+  enqueueLogoEntry(url, entry);
 }
 
 export function setLogoScrolling(scrolling: boolean): void {
@@ -181,6 +194,9 @@ export function setLogoScrolling(scrolling: boolean): void {
 export function subscribeToLogo(url: string, onStoreChange: () => void): () => void {
   const entry = getOrCreateLogoEntry(url);
   entry.listeners.add(onStoreChange);
+  // Enqueue immediately upon subscription so cold logos always start once
+  // mounted (avoids racing a separate useEffect against useSyncExternalStore).
+  enqueueLogoEntry(url, entry);
   return () => {
     entry.listeners.delete(onStoreChange);
     if (entry.listeners.size === 0 && entry.queued) {
@@ -205,14 +221,12 @@ export function useLogoCacheStatus(url: string | null): LogoCacheStatus {
   );
   const getSnapshot = useCallback(() => getLogoStatus(url), [url]);
 
-  useEffect(() => {
-    if (!url) {
-      return;
-    }
-    requestLogoLoad(url);
-  }, [url]);
-
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/** Test-only timeout configuration for deterministic stall tests. */
+export function setLogoLoadTimeoutMsForTests(ms: number): void {
+  logoLoadTimeoutMs = ms;
 }
 
 /** Test-only reset for isolating unit tests and benchmarks. */
@@ -221,6 +235,7 @@ export function resetLogoCacheForTests(): void {
   pendingQueue.clear();
   activeLoadCount = 0;
   scrollDeferCount = 0;
+  logoLoadTimeoutMs = DEFAULT_LOGO_LOAD_TIMEOUT_MS;
 }
 
 /** Test-only inspection helper. */
