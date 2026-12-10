@@ -616,6 +616,21 @@ pub(crate) struct XtreamStreamEntry {
 
 impl<'de> Deserialize<'de> for XtreamStreamEntry {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum StreamField {
+            Name,
+            StreamId,
+            EpgChannelId,
+            StreamIcon,
+            CategoryId,
+            ContainerExtension,
+            TvArchive,
+            TvArchiveDuration,
+            #[serde(other)]
+            Ignore,
+        }
+
         struct EntryVisitor;
 
         impl<'de> Visitor<'de> for EntryVisitor {
@@ -627,23 +642,31 @@ impl<'de> Deserialize<'de> for XtreamStreamEntry {
 
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut entry = XtreamStreamEntry::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "name" => entry.name = map.next_value::<LossyOptStr>()?.0,
-                        "stream_id" => entry.stream_id = map.next_value::<LossyOptId>()?.0,
-                        "epg_channel_id" => {
+                while let Some(key) = map.next_key::<StreamField>()? {
+                    match key {
+                        StreamField::Name => entry.name = map.next_value::<LossyOptStr>()?.0,
+                        StreamField::StreamId => {
+                            entry.stream_id = map.next_value::<LossyOptId>()?.0;
+                        }
+                        StreamField::EpgChannelId => {
                             entry.epg_channel_id = map.next_value::<LossyOptStr>()?.0;
                         }
-                        "stream_icon" => entry.stream_icon = map.next_value::<LossyOptStr>()?.0,
-                        "category_id" => entry.category_id = map.next_value::<LossyOptId>()?.0,
-                        "container_extension" => {
+                        StreamField::StreamIcon => {
+                            entry.stream_icon = map.next_value::<LossyOptStr>()?.0;
+                        }
+                        StreamField::CategoryId => {
+                            entry.category_id = map.next_value::<LossyOptId>()?.0;
+                        }
+                        StreamField::ContainerExtension => {
                             entry.container_extension = map.next_value::<LossyOptStr>()?.0;
                         }
-                        "tv_archive" => entry.tv_archive = map.next_value::<LossyOptI64>()?.0,
-                        "tv_archive_duration" => {
+                        StreamField::TvArchive => {
+                            entry.tv_archive = map.next_value::<LossyOptI64>()?.0;
+                        }
+                        StreamField::TvArchiveDuration => {
                             entry.tv_archive_duration = map.next_value::<LossyOptI64>()?.0;
                         }
-                        _ => {
+                        StreamField::Ignore => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }
@@ -664,6 +687,15 @@ struct XtreamCategoryEntry {
 
 impl<'de> Deserialize<'de> for XtreamCategoryEntry {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum CategoryField {
+            CategoryId,
+            CategoryName,
+            #[serde(other)]
+            Ignore,
+        }
+
         struct CategoryVisitor;
 
         impl<'de> Visitor<'de> for CategoryVisitor {
@@ -675,13 +707,15 @@ impl<'de> Deserialize<'de> for XtreamCategoryEntry {
 
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut entry = XtreamCategoryEntry::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "category_id" => entry.category_id = map.next_value::<LossyOptStr>()?.0,
-                        "category_name" => {
+                while let Some(key) = map.next_key::<CategoryField>()? {
+                    match key {
+                        CategoryField::CategoryId => {
+                            entry.category_id = map.next_value::<LossyOptStr>()?.0;
+                        }
+                        CategoryField::CategoryName => {
                             entry.category_name = map.next_value::<LossyOptStr>()?.0;
                         }
-                        _ => {
+                        CategoryField::Ignore => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
                     }

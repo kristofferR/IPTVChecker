@@ -365,6 +365,18 @@ fn contains_catchup_source_ci(haystack: &str) -> bool {
     false
 }
 
+fn needs_extinf_sanitization(extinf_line: &str) -> bool {
+    if extinf_line.is_ascii() {
+        contains_catchup_source_ci(extinf_line)
+    } else {
+        static CATCHUP_SOURCE_UNICODE_RE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)catchup-source").expect("valid catchup-source regex")
+            });
+        CATCHUP_SOURCE_UNICODE_RE.is_match(extinf_line)
+    }
+}
+
 enum MaybeSanitized<'a> {
     Borrowed(&'a ChannelResult),
     Owned(Box<ChannelResult>),
@@ -377,6 +389,24 @@ impl serde::Serialize for MaybeSanitized<'_> {
             Self::Owned(result) => result.serialize(serializer),
         }
     }
+}
+
+fn prepare_persisted_result(result: &ChannelResult) -> MaybeSanitized<'_> {
+    let needs_extinf = needs_extinf_sanitization(&result.extinf_line);
+    if result.catchup_source.is_none() && !needs_extinf {
+        return MaybeSanitized::Borrowed(result);
+    }
+    let mut sanitized = result.clone();
+    if let Some(catchup_source) = sanitized.catchup_source.as_deref() {
+        sanitized.catchup_source = Some(crate::engine::resume::sanitize_url_for_persistence(
+            catchup_source,
+        ));
+    }
+    if needs_extinf {
+        sanitized.extinf_line =
+            crate::engine::resume::sanitize_extinf_for_persistence(&sanitized.extinf_line);
+    }
+    MaybeSanitized::Owned(Box::new(sanitized))
 }
 
 fn write_run_file(
@@ -393,26 +423,7 @@ fn write_run_file(
     let tmp_path = runs_dir.join(format!("{run_id}.json.tmp"));
     // Borrow unmodified results directly and only clone/sanitize rows that
     // actually carry a catchup-source credential template.
-    let persisted = results.iter().map(|result| {
-        // Non-ASCII lines may contain Unicode case-folding equivalents such as
-        // `catchup-ſource` (`\u{017f}`), which the regex matches case-insensitively.
-        let needs_extinf =
-            !result.extinf_line.is_ascii() || contains_catchup_source_ci(&result.extinf_line);
-        if result.catchup_source.is_none() && !needs_extinf {
-            return MaybeSanitized::Borrowed(result);
-        }
-        let mut sanitized = result.clone();
-        if let Some(catchup_source) = sanitized.catchup_source.as_deref() {
-            sanitized.catchup_source = Some(crate::engine::resume::sanitize_url_for_persistence(
-                catchup_source,
-            ));
-        }
-        if needs_extinf {
-            sanitized.extinf_line =
-                crate::engine::resume::sanitize_extinf_for_persistence(&sanitized.extinf_line);
-        }
-        MaybeSanitized::Owned(Box::new(sanitized))
-    });
+    let persisted = results.iter().map(prepare_persisted_result);
 
     let write_result = (|| -> Result<(), AppError> {
         let file = std::fs::File::create(&tmp_path).map_err(AppError::Io)?;
@@ -1571,6 +1582,20 @@ http://streams.example.com/c.m3u8
         let mut prev_unicode_catchup =
             sample_result("http://example.com/live/4.ts", ChannelStatus::Alive);
         prev_unicode_catchup.extinf_line = "#EXTINF:-1 catchup-\u{017f}ource=\"https://archive:unicode-secret@example.com/timeshift?token=uni\",UnicodeArchive".to_string();
+
+        // Clean international Unicode rows must stay borrowed without cloning.
+        let mut clean_unicode =
+            sample_result("http://example.com/live/99.ts", ChannelStatus::Alive);
+        clean_unicode.extinf_line =
+            "#EXTINF:-1 group-title=\"Émissions\",Chaîne Café 日本語".to_string();
+        assert!(matches!(
+            prepare_persisted_result(&clean_unicode),
+            MaybeSanitized::Borrowed(_)
+        ));
+        assert!(matches!(
+            prepare_persisted_result(&prev_unicode_catchup),
+            MaybeSanitized::Owned(_)
+        ));
 
         let prev_results = vec![prev_clean, prev_catchup, prev_lost, prev_unicode_catchup];
         write_run_file(&root, "run-prev", &prev_results).expect("write_run_file should succeed");

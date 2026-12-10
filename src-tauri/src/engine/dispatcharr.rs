@@ -952,12 +952,13 @@ impl DispatcharrClient {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let chunk_requests: Vec<(usize, Value)> = ids
+        let chunk_requests: Vec<(usize, usize, Value)> = ids
             .chunks(STREAMS_BY_IDS_CHUNK)
-            .map(|chunk| (chunk.len(), json!({ "ids": chunk })))
+            .enumerate()
+            .map(|(chunk_idx, chunk)| (chunk_idx, chunk.len(), json!({ "ids": chunk })))
             .collect();
-        let chunk_results: Vec<Vec<DispatcharrStream>> = stream::iter(chunk_requests)
-            .map(|(chunk_len, body)| async move {
+        let mut chunk_results: Vec<(usize, Vec<DispatcharrStream>)> = stream::iter(chunk_requests)
+            .map(|(chunk_idx, chunk_len, body)| async move {
                 let mut chunk_streams = Vec::with_capacity(chunk_len);
                 // Current servers answer with a bare list; follow pages in case
                 // a server paginates, repeating the request body for each page.
@@ -991,14 +992,16 @@ impl DispatcharrClient {
                         }
                     }
                 }
-                Ok::<Vec<DispatcharrStream>, AppError>(chunk_streams)
+                Ok::<(usize, Vec<DispatcharrStream>), AppError>((chunk_idx, chunk_streams))
             })
-            .buffered(CHANNEL_STREAMS_CONCURRENCY)
+            .buffer_unordered(CHANNEL_STREAMS_CONCURRENCY)
             .try_collect()
             .await?;
 
+        chunk_results.sort_unstable_by_key(|(idx, _)| *idx);
+
         let mut streams = Vec::with_capacity(ids.len());
-        for chunk_streams in chunk_results {
+        for (_, chunk_streams) in chunk_results {
             streams.extend(chunk_streams);
         }
         Ok(streams)
@@ -2932,5 +2935,125 @@ mod tests {
         assert_eq!(streams.len(), 1100);
         assert_eq!(streams.iter().map(|s| s.id).collect::<Vec<_>>(), ids);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_streams_by_ids_avoids_head_of_line_blocking_and_fails_fast() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chunk9_started = Arc::new(tokio::sync::Notify::new());
+        let release_chunk1 = Arc::new(tokio::sync::Notify::new());
+        let chunk10_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let chunk9_started_srv = Arc::clone(&chunk9_started);
+        let release_chunk1_srv = Arc::clone(&release_chunk1);
+        let chunk10_seen_srv = Arc::clone(&chunk10_seen);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let chunk9_started = Arc::clone(&chunk9_started_srv);
+                let release_chunk1 = Arc::clone(&release_chunk1_srv);
+                let chunk10_seen = Arc::clone(&chunk10_seen_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut content_length = None;
+                    let mut header_end = None;
+                    loop {
+                        let Ok(n) = socket.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_length = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                        if let (Some(h_end), Some(len)) = (header_end, content_length)
+                            && raw.len() >= h_end + len
+                        {
+                            break;
+                        }
+                    }
+                    let Some(h_end) = header_end else {
+                        return;
+                    };
+                    let Ok(req) = serde_json::from_slice::<Value>(&raw[h_end..]) else {
+                        return;
+                    };
+                    let ids: Vec<i64> = req["ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_i64().unwrap())
+                        .collect();
+                    let first_id = ids[0];
+                    if first_id == 1 {
+                        // Hold chunk 1 until the client has already failed fast on chunk 9.
+                        release_chunk1.notified().await;
+                        return;
+                    }
+                    if first_id == 4001 {
+                        // Chunk 9 (index 8): only starts if chunk 1 didn't head-of-line block.
+                        chunk9_started.notify_one();
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if first_id == 4501 {
+                        chunk10_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let items: Vec<Value> = ids
+                        .into_iter()
+                        .map(|id| {
+                            json!({
+                                "id": id,
+                                "name": format!("S{id}"),
+                                "url": format!("http://s/{id}.ts")
+                            })
+                        })
+                        .collect();
+                    let resp_body = serde_json::to_string(&items).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = DispatcharrClient::new(
+            Url::parse(&format!("http://{addr}")).unwrap(),
+            DispatcharrAuth::ApiKey("test-key".into()),
+            false,
+        )
+        .unwrap();
+        // 10 chunks of 500 ids (concurrency = 8): chunk 1 stays blocked while
+        // chunks 2..8 finish, chunk 9 starts and returns 404 -> fails promptly.
+        let ids: Vec<i64> = (1..=5000).collect();
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), client.fetch_streams_by_ids(&ids))
+                .await
+                .expect("error on chunk 9 must return promptly while chunk 1 is still pending");
+        assert!(result.is_err());
+        release_chunk1.notify_waiters();
+        server.abort();
+        // Chunk 9 ran (otherwise fetch would have timed out waiting on chunk 1).
+        let _ = chunk10_seen;
     }
 }
