@@ -242,6 +242,16 @@ describe("archive probe store", () => {
       expect(selectArchiveProbe(useAppStore.getState(), 10)?.running).toBe(false);
       expect(selectArchiveProbe(useAppStore.getState(), 10)?.checkedAt).not.toBeNull();
 
+      // Even while channel 2 remains blocked, the 60ms coalescing timer commits
+      // channel 1's completed entry to `archiveProbes` without dropping channel 2's
+      // active running state.
+      await new Promise((resolve) => setTimeout(resolve, 75));
+      expect(useAppStore.getState().archiveProbes[10]?.running).toBe(false);
+      expect(useAppStore.getState().archiveProbes[10]?.checkedAt).not.toBeNull();
+      expect(useAppStore.getState().activeArchiveProbes[10]).toBeUndefined();
+      expect(useAppStore.getState().activeArchiveProbes[20]?.running).toBe(true);
+      expect(useAppStore.getState().runningArchiveProbeCount).toBe(1);
+
       releaseSecond();
       await verifyPromise;
       verifyPromise = null;

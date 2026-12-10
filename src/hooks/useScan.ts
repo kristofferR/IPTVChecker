@@ -49,6 +49,54 @@ export interface SyncFromPlaylistOptions {
   buildCommitPatch?: (state: AppStore) => Partial<AppStore>;
 }
 
+/**
+ * Coordinates async reset + guarded commit + versioned duplicate detection so a
+ * losing sync (`shouldApply() === false`) never advances `duplicateVersionRef`
+ * and cannot cancel a winning sync's in-flight duplicate scan.
+ */
+export async function runGuardedPlaylistSync({
+  reset,
+  shouldApply,
+  duplicateVersionRef,
+  onCommit,
+  computeDuplicates,
+  onDuplicatesReady,
+}: {
+  reset: () => Promise<void>;
+  shouldApply: () => boolean;
+  duplicateVersionRef: { current: number };
+  onCommit: () => Channel[];
+  computeDuplicates: (
+    channels: Channel[],
+    shouldCancel: () => boolean,
+  ) => Promise<Set<number> | null>;
+  onDuplicatesReady: (duplicates: Set<number>) => void;
+}): Promise<boolean> {
+  await reset().catch(() => {});
+  if (!shouldApply()) {
+    return false;
+  }
+
+  // Advance duplicate version ONLY after `shouldApply()` passes, right before
+  // committing the new rows, so superseded syncs never cancel a winner's scan.
+  const duplicateVersion = duplicateVersionRef.current + 1;
+  duplicateVersionRef.current = duplicateVersion;
+
+  const effectiveChannels = onCommit();
+
+  void computeDuplicates(
+    effectiveChannels,
+    () => duplicateVersionRef.current !== duplicateVersion,
+  ).then((duplicates) => {
+    if (duplicates == null || duplicateVersionRef.current !== duplicateVersion) {
+      return;
+    }
+    onDuplicatesReady(duplicates);
+  });
+
+  return true;
+}
+
 /** Number of recent completions used for rolling throughput average. */
 const SLIDING_WINDOW_SIZE = 20;
 /** Minimum completions before showing speed/ETA (avoids noisy early values). */
@@ -722,93 +770,91 @@ export function useScan() {
       options?: SyncFromPlaylistOptions,
     ) => {
       const syncStartedAt = performance.now();
-      const duplicateVersion = duplicateComputeVersion.current + 1;
-      duplicateComputeVersion.current = duplicateVersion;
+      const duplicateStartedAt = { current: 0 };
 
-      // Cancel any running scan and reset backend state before touching store.
-      await resetScan().catch(() => {});
-      if (!shouldApply()) {
-        return false;
-      }
-      archiveUpdatesRef.current?.clear();
+      return runGuardedPlaylistSync({
+        reset: resetScan,
+        shouldApply,
+        duplicateVersionRef: duplicateComputeVersion,
+        onCommit: () => {
+          archiveUpdatesRef.current?.clear();
 
-      const effectiveChannels = options?.resolveChannels ? options.resolveChannels() : channels;
-      const prevCollections = getCollections();
-      const rebuildStartedAt = performance.now();
-      let rebuilt = buildResultCollectionsFrom(
-        effectiveChannels,
-        (channel) => {
-          if (preserveExistingResults) {
-            const existing = resultAtIndex(prevCollections, channel.index);
-            if (existing) {
-              return mergeChannelIntoResult(channel, existing);
+          const effectiveChannels = options?.resolveChannels ? options.resolveChannels() : channels;
+          const prevCollections = getCollections();
+          const rebuildStartedAt = performance.now();
+          let rebuilt = buildResultCollectionsFrom(
+            effectiveChannels,
+            (channel) => {
+              if (preserveExistingResults) {
+                const existing = resultAtIndex(prevCollections, channel.index);
+                if (existing) {
+                  return mergeChannelIntoResult(channel, existing);
+                }
+              }
+              return toPendingChannelResult(channel);
+            },
+            (prevCollections.version ?? 0) + 1,
+          );
+          if (options?.extraRows) {
+            const extra = options.extraRows(rebuilt);
+            if (extra.length > 0) {
+              rebuilt = applyResultUpdates(rebuilt, extra);
             }
           }
-          return toPendingChannelResult(channel);
+          const rebuildMs = performance.now() - rebuildStartedAt;
+
+          logger.debug(
+            `[useScan] syncFromPlaylist: ${effectiveChannels.length} channels, preserveExistingResults=${preserveExistingResults}, rebuild=${rebuildMs.toFixed(1)}ms`,
+          );
+          if (rafId.current !== null) {
+            cancelAnimationFrame(rafId.current);
+            rafId.current = null;
+          }
+          pendingResults.current = [];
+          pendingProgress.current = null;
+          eventCount.current = 0;
+          activeRunId.current = null;
+          pendingScanError.current = null;
+          runClock.current = null;
+          if (completionRingRef.current) {
+            resetCompletionRingBuffer(completionRingRef.current);
+          }
+          lastTelemetryUpdateMs.current = 0;
+
+          commitFrame(
+            rebuilt,
+            {
+              duplicateIndices: new Set(),
+              progress: null,
+              summary: null,
+              scanError: null,
+              scanState: "idle",
+              telemetry: EMPTY_TELEMETRY,
+              screenshotsPaused: false,
+              networkPaused: false,
+              busyAccounts: [],
+            },
+            options?.buildCommitPatch,
+          );
+
+          duplicateStartedAt.current = performance.now();
+          logger.info(
+            `[useScan] playlist sync complete: ${effectiveChannels.length} channels ready in ${(performance.now() - syncStartedAt).toFixed(1)}ms`,
+          );
+          return effectiveChannels;
         },
-        (prevCollections.version ?? 0) + 1,
-      );
-      if (options?.extraRows) {
-        const extra = options.extraRows(rebuilt);
-        if (extra.length > 0) {
-          rebuilt = applyResultUpdates(rebuilt, extra);
-        }
-      }
-      const rebuildMs = performance.now() - rebuildStartedAt;
-
-      logger.debug(
-        `[useScan] syncFromPlaylist: ${effectiveChannels.length} channels, preserveExistingResults=${preserveExistingResults}, rebuild=${rebuildMs.toFixed(1)}ms`,
-      );
-      if (rafId.current !== null) {
-        cancelAnimationFrame(rafId.current);
-        rafId.current = null;
-      }
-      pendingResults.current = [];
-      pendingProgress.current = null;
-      eventCount.current = 0;
-      activeRunId.current = null;
-      pendingScanError.current = null;
-      runClock.current = null;
-      if (completionRingRef.current) {
-        resetCompletionRingBuffer(completionRingRef.current);
-      }
-      lastTelemetryUpdateMs.current = 0;
-
-      commitFrame(
-        rebuilt,
-        {
-          duplicateIndices: new Set(),
-          progress: null,
-          summary: null,
-          scanError: null,
-          scanState: "idle",
-          telemetry: EMPTY_TELEMETRY,
-          screenshotsPaused: false,
-          networkPaused: false,
-          busyAccounts: [],
+        computeDuplicates: (effectiveChannels, shouldCancel) =>
+          findDuplicateChannelIndicesChunked(effectiveChannels, {
+            batchSize: 2000,
+            shouldCancel,
+          }),
+        onDuplicatesReady: (duplicates) => {
+          getStore().applyScanRuntime({ duplicateIndices: duplicates });
+          logger.debug(
+            `[useScan] duplicate scan complete: ${duplicates.size} flagged indices in ${(performance.now() - duplicateStartedAt.current).toFixed(1)}ms`,
+          );
         },
-        options?.buildCommitPatch,
-      );
-
-      const duplicateStartedAt = performance.now();
-      void findDuplicateChannelIndicesChunked(effectiveChannels, {
-        batchSize: 2000,
-        shouldCancel: () => duplicateComputeVersion.current !== duplicateVersion,
-      }).then((duplicates) => {
-        if (duplicates == null || duplicateComputeVersion.current !== duplicateVersion) {
-          return;
-        }
-
-        getStore().applyScanRuntime({ duplicateIndices: duplicates });
-        logger.debug(
-          `[useScan] duplicate scan complete: ${duplicates.size} flagged indices in ${(performance.now() - duplicateStartedAt).toFixed(1)}ms`,
-        );
       });
-
-      logger.info(
-        `[useScan] playlist sync complete: ${effectiveChannels.length} channels ready in ${(performance.now() - syncStartedAt).toFixed(1)}ms`,
-      );
-      return true;
     },
     [commitFrame, getCollections],
   );

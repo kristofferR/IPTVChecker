@@ -370,51 +370,53 @@ export function usePlaylistSources({
 
   const commitLoadedPlaylist = useCallback(
     async (
-      preview: PlaylistPreview,
       cachedPreview: PlaylistPreview,
       descriptor: CurrentSourceDescriptor,
       mode: SourceLoadMode,
       appliedSourceFilter: string,
       shouldApply: () => boolean,
-    ): Promise<boolean> => {
+    ): Promise<PlaylistPreview | null> => {
       invalidatePendingArchivePlayback();
       await cancelArchiveProbes();
       if (!shouldApply()) {
-        return false;
+        return null;
       }
       await cancelEpgLoad().catch(() => {});
       if (!shouldApply()) {
-        return false;
+        return null;
       }
 
-      let latestPreview = preview;
+      let committedPreview: PlaylistPreview | null = null;
       const initStartedAt = performance.now();
-      logger.info(`[App] Preparing scan cache for ${preview.channels.length} visible channels`);
-      // Prepare rows, restore linked Dispatcharr rows on source-filter reapply,
-      // and publish the new playlist/filter/selection/Dispatcharr/archive state
-      // in a single atomic commit after all async cancellation awaits settle.
-      const initialized = await initFromPlaylist(preview.channels, shouldApply, {
+      // Build the visible preview ONCE inside `resolveChannels` (reading the
+      // latest `hide_vod_content`), restore linked Dispatcharr rows on
+      // source-filter reapply, and publish everything in one atomic commit.
+      const initialized = await initFromPlaylist([], shouldApply, {
         resolveChannels: () => {
-          latestPreview = buildVisiblePlaylistPreview(
+          committedPreview = buildVisiblePlaylistPreview(
             cachedPreview,
             appliedSourceFilter,
             getStore().settings.hide_vod_content,
           );
-          return latestPreview.channels;
+          logger.info(
+            `[App] Preparing scan cache for ${committedPreview.channels.length} visible channels`,
+          );
+          return committedPreview.channels;
         },
         extraRows:
           mode === "reapplySourceFilter"
             ? (base) => computeRestoredAddedRows(base, getStore().dispatcharrAddedRows)
             : undefined,
         buildCommitPatch: (state) => {
+          const preview = committedPreview!;
           committedSourceGenerationRef.current += 1;
           const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
-          const nextIdentity = latestPreview.source_identity ?? latestPreview.file_path;
+          const nextIdentity = preview.source_identity ?? preview.file_path;
           if (previousIdentity !== nextIdentity) {
             playbackTelemetry.clear();
           }
           return {
-            playlist: latestPreview,
+            playlist: preview,
             cachedSourcePreview: cachedPreview,
             currentSourceDescriptor: descriptor,
             lastAppliedSourceFilter: appliedSourceFilter,
@@ -438,7 +440,7 @@ export function usePlaylistSources({
               : {
                   // Re-applying a source filter keeps session edits: its
                   // cached preview predates them.
-                  groupFilter: resolvePreservedGroupFilter(state.groupFilter, latestPreview.groups),
+                  groupFilter: resolvePreservedGroupFilter(state.groupFilter, preview.groups),
                 }),
             selectedChannel: null,
             selectedChannelIndices: [],
@@ -452,12 +454,12 @@ export function usePlaylistSources({
           };
         },
       });
-      if (!initialized || !shouldApply()) {
-        return false;
+      if (!initialized || !shouldApply() || !committedPreview) {
+        return null;
       }
       logger.info(`[App] Scan cache ready in ${(performance.now() - initStartedAt).toFixed(1)}ms`);
 
-      return true;
+      return committedPreview;
     },
     [initFromPlaylist, invalidatePendingArchivePlayback],
   );
@@ -616,16 +618,14 @@ export function usePlaylistSources({
           );
         }
 
-        let preview = buildVisiblePreview(cachedPreview, normalizedSourceFilter);
-        const committed = await commitLoadedPlaylist(
-          preview,
+        let preview = await commitLoadedPlaylist(
           cachedPreview,
           descriptor,
           mode,
           normalizedSourceFilter,
           isCurrentLoad,
         );
-        if (!committed) {
+        if (!preview) {
           return supersededResult();
         }
         if (loadedPreview.source_identity) {

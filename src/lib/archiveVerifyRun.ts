@@ -148,6 +148,14 @@ export async function verifyArchives(
   const PROBE_FLUSH_MAX_BATCH = 32;
   const pendingProbeUpdates = new Map<number, ArchiveProbeEntry>();
   let lastFlushAt = performance.now();
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearFlushTimer = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  };
 
   const flushBatch = (verifyRun: ArchiveVerifyRun | null, force = false): boolean => {
     const now = performance.now();
@@ -158,11 +166,25 @@ export async function verifyArchives(
     ) {
       return false;
     }
+    clearFlushTimer();
     lastFlushAt = now;
     const batch = Array.from(pendingProbeUpdates.entries());
     pendingProbeUpdates.clear();
     useAppStore.getState().setArchiveProbesBatch(generation, batch, verifyRun);
     return true;
+  };
+
+  const scheduleFlushTimer = () => {
+    if (flushTimer !== null) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      if (
+        pendingProbeUpdates.size > 0 &&
+        useAppStore.getState().archiveProbeGeneration === generation
+      ) {
+        flushBatch({ ...run }, true);
+      }
+    }, PROBE_FLUSH_INTERVAL_MS);
   };
 
   const shouldCancel = () => {
@@ -192,7 +214,11 @@ export async function verifyArchives(
               .setActiveArchiveProbe(generation, target.index, update, { ...run });
             return;
           }
+          const wasEmpty = pendingProbeUpdates.size === 0;
           pendingProbeUpdates.set(target.index, update);
+          if (wasEmpty) {
+            scheduleFlushTimer();
+          }
         },
         shouldCancel,
         abortController.signal,
@@ -225,6 +251,7 @@ export async function verifyArchives(
       }
     }
   } finally {
+    clearFlushTimer();
     unsubscribeGeneration();
     if (pendingProbeUpdates.size > 0) {
       flushBatch(null, true);

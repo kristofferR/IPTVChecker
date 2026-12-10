@@ -444,13 +444,11 @@ export function ChannelTable({
     [dispatcharrView, sortField, sortDir, archiveTarget],
   );
 
-  // Only depend on `archiveProbes` when the active filter or sort reads probe
-  // verdicts; otherwise keep a stable empty object so probe batches never
-  // recreate the row view or invalidate virtualizer measurements.
+  // Only depend on `archiveProbes` when the active filter reads probe verdicts
+  // (catch-up sort uses advertised depth, not probes); otherwise keep a stable
+  // empty object so probe batches never recreate the row view.
   const relevantArchiveProbes =
-    statusFilter in CATCHUP_VERDICT_FILTERS || sortField === "catchup"
-      ? archiveProbes
-      : EMPTY_ARCHIVE_PROBES;
+    statusFilter in CATCHUP_VERDICT_FILTERS ? archiveProbes : EMPTY_ARCHIVE_PROBES;
 
   // Dispatcharr filtering & sorting are memoized independently of
   // `expandedChannels` so expanding/collapsing a channel never re-filters or

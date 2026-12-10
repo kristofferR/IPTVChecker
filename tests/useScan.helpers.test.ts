@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { runGuardedPlaylistSync } from "../src/hooks/useScan";
 import {
   applyResultUpdates,
   buildResultCollections,
@@ -343,5 +344,58 @@ describe("useScan chunked immutability and incremental statusCounts", () => {
       resultCount: 0,
       resultPositions: new Map(),
     });
+  });
+
+  it("does not let a superseded playlist sync cancel a winning sync's duplicate scan", async () => {
+    const duplicateVersionRef = { current: 0 };
+    const committedDuplicates: Set<number>[] = [];
+
+    let releaseLosingReset!: () => void;
+    const losingResetGate = new Promise<void>((resolve) => {
+      releaseLosingReset = resolve;
+    });
+    let releaseWinnerDupes!: () => void;
+    const winnerDupesGate = new Promise<void>((resolve) => {
+      releaseWinnerDupes = resolve;
+    });
+
+    // Start a losing sync (e.g. Hide VOD) that awaits resetScan.
+    const losingSync = runGuardedPlaylistSync({
+      reset: () => losingResetGate,
+      shouldApply: () => false,
+      duplicateVersionRef,
+      onCommit: () => {
+        throw new Error("losing sync must not commit");
+      },
+      computeDuplicates: async () => new Set([999]),
+      onDuplicatesReady: (d) => committedDuplicates.push(d),
+    });
+
+    // Start a winning sync (e.g. fresh playlist open) that commits and kicks off
+    // an async duplicate scan while the losing sync is still awaiting resetScan.
+    const winningSync = runGuardedPlaylistSync({
+      reset: async () => {},
+      shouldApply: () => true,
+      duplicateVersionRef,
+      onCommit: () => [],
+      computeDuplicates: async (_channels, shouldCancel) => {
+        await winnerDupesGate;
+        return shouldCancel() ? null : new Set([1, 2]);
+      },
+      onDuplicatesReady: (d) => committedDuplicates.push(d),
+    });
+
+    expect(await winningSync).toBe(true);
+    expect(duplicateVersionRef.current).toBe(1);
+
+    // Losing sync finishes resetScan and bails out without bumping duplicateVersionRef.
+    releaseLosingReset();
+    expect(await losingSync).toBe(false);
+    expect(duplicateVersionRef.current).toBe(1);
+
+    // Winning sync's duplicate scan finishes and is NOT discarded.
+    releaseWinnerDupes();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(committedDuplicates).toEqual([new Set([1, 2])]);
   });
 });
