@@ -2,10 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::Manager;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -54,6 +55,7 @@ fn epg_cache_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
         .join("epg")
 }
 
+#[derive(Debug)]
 struct LoadedEpgBatch {
     index: EpgIndex,
     sources_loaded: usize,
@@ -69,14 +71,13 @@ struct EpgLoadContext {
     accept_invalid_certs: bool,
     force_refresh: bool,
     cancel: CancellationToken,
+    any_downloaded_fresh: AtomicBool,
 }
 
 async fn load_one_epg_source(
     source: String,
     ctx: Arc<EpgLoadContext>,
-    path_lock: Arc<Mutex<()>>,
-) -> Result<(EpgIndex, PathBuf, bool), AppError> {
-    let _path_guard = path_lock.lock().await;
+) -> Result<EpgIndex, AppError> {
     if ctx.cancel.is_cancelled() {
         return Err(superseded_error());
     }
@@ -89,6 +90,9 @@ async fn load_one_epg_source(
         &ctx.cancel,
     )
     .await?;
+    if downloaded_fresh {
+        ctx.any_downloaded_fresh.store(true, Ordering::Release);
+    }
     let source_identity = source;
     let parse_path = path.clone();
     let parse_cancel = ctx.cancel.clone();
@@ -118,30 +122,29 @@ async fn load_one_epg_source(
     if parse_result.is_err() {
         let _ = tokio::fs::remove_file(&path).await;
     }
-    parse_result.map(|partial| (partial, path, downloaded_fresh))
+    parse_result
 }
 
-type SourceOutcome = Result<(EpgIndex, PathBuf, bool), AppError>;
-type SourceLoadResult = (usize, String, SourceOutcome);
+type SourceOutcome = Result<EpgIndex, AppError>;
+type SourceGroupResult = Vec<(usize, String, SourceOutcome)>;
 
-fn spawn_next_epg_source(
-    join_set: &mut JoinSet<SourceLoadResult>,
-    pending: &mut std::iter::Enumerate<std::vec::IntoIter<String>>,
-    path_locks: &mut HashMap<PathBuf, Arc<Mutex<()>>>,
+fn spawn_next_epg_group(
+    join_set: &mut JoinSet<SourceGroupResult>,
+    pending_groups: &mut std::vec::IntoIter<Vec<(usize, String)>>,
     ctx: &Arc<EpgLoadContext>,
 ) {
-    if let Some((idx, source)) = pending.next() {
-        let cache_path = epg::cache_path_for(&ctx.cache_dir, &source);
-        let path_lock = Arc::clone(
-            path_locks
-                .entry(cache_path)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        );
+    if let Some(group) = pending_groups.next() {
         let ctx = Arc::clone(ctx);
-        let task_source = source.clone();
         join_set.spawn(async move {
-            let outcome = load_one_epg_source(task_source, ctx, path_lock).await;
-            (idx, source, outcome)
+            let mut results = Vec::with_capacity(group.len());
+            for (idx, source) in group {
+                if ctx.cancel.is_cancelled() {
+                    break;
+                }
+                let outcome = load_one_epg_source(source.clone(), Arc::clone(&ctx)).await;
+                results.push((idx, source, outcome));
+            }
+            results
         });
     }
 }
@@ -153,6 +156,27 @@ async fn load_epg_sources(
     accept_invalid_certs: bool,
     force_refresh: bool,
     cancel: CancellationToken,
+) -> Result<LoadedEpgBatch, AppError> {
+    load_epg_sources_with_cache_limit(
+        sources,
+        wanted,
+        cache_dir,
+        accept_invalid_certs,
+        force_refresh,
+        cancel,
+        epg::EPG_CACHE_MAX_BYTES_LIMIT,
+    )
+    .await
+}
+
+async fn load_epg_sources_with_cache_limit(
+    sources: Vec<String>,
+    wanted: Arc<HashSet<String>>,
+    cache_dir: PathBuf,
+    accept_invalid_certs: bool,
+    force_refresh: bool,
+    cancel: CancellationToken,
+    max_cache_bytes: u64,
 ) -> Result<LoadedEpgBatch, AppError> {
     let mut index = EpgIndex::default();
     let mut failed_sources = Vec::new();
@@ -200,48 +224,73 @@ async fn load_epg_sources(
         accept_invalid_certs,
         force_refresh,
         cancel: cancel.clone(),
+        any_downloaded_fresh: AtomicBool::new(false),
     });
-    let mut path_locks: HashMap<PathBuf, Arc<Mutex<()>>> = HashMap::new();
+
+    // Group sources sharing the same cache path so repeated URLs run strictly
+    // in request order while distinct cache paths load concurrently.
     let total = sources.len();
-    let mut pending = sources.into_iter().enumerate();
+    let mut groups: Vec<Vec<(usize, String)>> = Vec::new();
+    let mut group_indices: HashMap<PathBuf, usize> = HashMap::new();
+    for (idx, source) in sources.into_iter().enumerate() {
+        let cache_path = epg::cache_path_for(&cache_dir, &source);
+        if let Some(&group_idx) = group_indices.get(&cache_path) {
+            groups[group_idx].push((idx, source));
+        } else {
+            let group_idx = groups.len();
+            group_indices.insert(cache_path, group_idx);
+            groups.push(vec![(idx, source)]);
+        }
+    }
+
+    let initial_concurrency = EPG_LOAD_CONCURRENCY.min(groups.len());
+    let mut pending_groups = groups.into_iter();
     let mut outcomes: Vec<Option<(String, SourceOutcome)>> = (0..total).map(|_| None).collect();
     let mut join_set = JoinSet::new();
 
-    for _ in 0..EPG_LOAD_CONCURRENCY.min(total) {
-        spawn_next_epg_source(&mut join_set, &mut pending, &mut path_locks, &ctx);
+    for _ in 0..initial_concurrency {
+        spawn_next_epg_group(&mut join_set, &mut pending_groups, &ctx);
     }
 
+    let mut join_error: Option<AppError> = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok((idx, source, outcome)) => {
-                outcomes[idx] = Some((source, outcome));
+            Ok(group_results) => {
+                for (idx, source, outcome) in group_results {
+                    outcomes[idx] = Some((source, outcome));
+                }
             }
             Err(error) => {
-                return Err(AppError::Other(format!("EPG load task failed: {error}")));
+                if join_error.is_none() {
+                    join_error = Some(AppError::Other(format!("EPG load task failed: {error}")));
+                }
             }
         }
-        if !cancel.is_cancelled() {
-            spawn_next_epg_source(&mut join_set, &mut pending, &mut path_locks, &ctx);
+        if !cancel.is_cancelled() && join_error.is_none() {
+            spawn_next_epg_group(&mut join_set, &mut pending_groups, &ctx);
         }
+    }
+
+    // All spawned readers have finished; enforce the cache cap even if the
+    // batch was cancelled or failed after committing fresh downloads.
+    if ctx.any_downloaded_fresh.load(Ordering::Acquire) {
+        epg::prune_epg_cache_async_with_limit(&cache_dir, None, max_cache_bytes).await;
+    }
+
+    if let Some(error) = join_error {
+        return Err(error);
     }
 
     if cancel.is_cancelled() {
         return Err(superseded_error());
     }
 
-    let mut keep_paths = HashSet::new();
-    let mut any_downloaded_fresh = false;
-
     for (source, outcome) in outcomes.into_iter().flatten() {
         match outcome {
-            Ok((partial, path, downloaded_fresh)) => {
+            Ok(partial) => {
                 index.merge(partial);
                 loaded_source_ids.insert(source);
                 sources_loaded += 1;
-                if downloaded_fresh {
-                    any_downloaded_fresh = true;
-                }
-                keep_paths.insert(path);
             }
             Err(error) => {
                 failed_source_ids.insert(source.clone());
@@ -250,10 +299,6 @@ async fn load_epg_sources(
                 failed_sources.push(redacted_source);
             }
         }
-    }
-
-    if any_downloaded_fresh {
-        epg::prune_epg_cache_async(&cache_dir, keep_paths).await;
     }
 
     Ok(LoadedEpgBatch {
@@ -414,19 +459,36 @@ mod tests {
 
     #[tokio::test]
     async fn loads_multiple_sources_concurrently_with_deterministic_order() {
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+        use tokio::sync::Barrier;
 
-        let listener = TcpListener::bind("127.0.0.1:0")
+        let content_listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("bind test server");
-        let addr = listener.local_addr().expect("local addr");
+            .expect("bind content server");
+        let content_addr = content_listener.local_addr().expect("content addr");
 
-        let server = tokio::spawn(async move {
+        // Two distinct failing listeners so their redacted failure labels differ.
+        let fail_a_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fail_a server");
+        let fail_a_addr = fail_a_listener.local_addr().expect("fail_a addr");
+        let fail_b_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fail_b server");
+        let fail_b_addr = fail_b_listener.local_addr().expect("fail_b addr");
+
+        // Both /s1.xml and /s2.xml block on a 2-party barrier, proving real
+        // concurrent overlap (a sequential loader would time out here).
+        let overlap_barrier = Arc::new(Barrier::new(2));
+        let barrier_clone = Arc::clone(&overlap_barrier);
+        let content_server = tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
+                let Ok((mut socket, _)) = content_listener.accept().await else {
                     break;
                 };
+                let barrier = Arc::clone(&barrier_clone);
                 tokio::spawn(async move {
                     let mut req = vec![0u8; 1024];
                     let n = socket.read(&mut req).await.unwrap_or(0);
@@ -436,12 +498,16 @@ mod tests {
                         .next()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/");
+                    if path == "/s1.xml" || path == "/s2.xml" {
+                        tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                            .await
+                            .expect("concurrent EPG requests must overlap at barrier");
+                    }
                     let (status, body) = match path {
                         "/s1.xml" => (
                             "200 OK",
                             "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>Source 1</title></programme></tv>",
                         ),
-                        "/fail.xml" => ("500 Internal Server Error", "oops"),
                         "/s2.xml" => (
                             "200 OK",
                             "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>Source 2</title></programme></tv>",
@@ -457,6 +523,28 @@ mod tests {
             }
         });
 
+        // fail_a responds slower than fail_b so completion order is reversed,
+        // while failed_sources must still preserve original input order.
+        let fail_a_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = fail_a_listener.accept().await {
+                let mut req = vec![0u8; 512];
+                let _ = socket.read(&mut req).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops")
+                    .await;
+            }
+        });
+        let fail_b_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = fail_b_listener.accept().await {
+                let mut req = vec![0u8; 512];
+                let _ = socket.read(&mut req).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing")
+                    .await;
+            }
+        });
+
         let dir = std::env::temp_dir().join(format!(
             "iptv-epg-concurrent-test-{}",
             std::time::SystemTime::now()
@@ -464,20 +552,14 @@ mod tests {
                 .expect("clock")
                 .as_nanos()
         ));
-        let s1 = format!("http://{addr}/s1.xml");
-        let fail = format!("http://{addr}/fail.xml");
-        let s2 = format!("http://{addr}/s2.xml");
-        let missing = format!("http://{addr}/missing.xml");
+        let s1 = format!("http://{content_addr}/s1.xml");
+        let fail_a = format!("http://{fail_a_addr}/fail-a.xml");
+        let s2 = format!("http://{content_addr}/s2.xml");
+        let fail_b = format!("http://{fail_b_addr}/fail-b.xml");
         let wanted = Arc::new(HashSet::from(["ch1".to_string()]));
 
         let batch = load_epg_sources(
-            vec![
-                s1.clone(),
-                fail.clone(),
-                s2.clone(),
-                s1.clone(),
-                missing.clone(),
-            ],
+            vec![s1.clone(), fail_a.clone(), s2.clone(), fail_b.clone()],
             wanted,
             dir.clone(),
             false,
@@ -487,13 +569,22 @@ mod tests {
         .await
         .expect("batch load should complete");
 
-        server.abort();
+        content_server.abort();
+        fail_a_server.abort();
+        fail_b_server.abort();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(batch.sources_loaded, 3);
-        assert_eq!(batch.failed_sources.len(), 2);
-        assert!(batch.failed_source_ids.contains(&fail));
-        assert!(batch.failed_source_ids.contains(&missing));
+        assert_eq!(batch.sources_loaded, 2);
+        assert_eq!(
+            batch.failed_sources,
+            vec![
+                epg::redact_epg_source(&fail_a),
+                epg::redact_epg_source(&fail_b),
+            ],
+            "failed_sources must preserve input order even when later source fails first"
+        );
+        assert!(batch.failed_source_ids.contains(&fail_a));
+        assert!(batch.failed_source_ids.contains(&fail_b));
         assert_eq!(
             batch
                 .index
@@ -508,5 +599,250 @@ mod tests {
                 .title,
             "Source 2"
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_url_with_force_refresh_preserves_request_order() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dup server");
+        let addr = listener.local_addr().expect("dup addr");
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&request_count);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seq = count_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req = vec![0u8; 512];
+                    let _ = socket.read(&mut req).await;
+                    let body = if seq == 0 {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>First Response</title></programme></tv>"
+                    } else {
+                        "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>Second Response</title></programme></tv>"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "iptv-epg-dup-order-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let dup_url = format!("http://{addr}/dup.xml");
+        let wanted = Arc::new(HashSet::from(["ch1".to_string()]));
+
+        let batch = load_epg_sources(
+            vec![dup_url.clone(), dup_url.clone()],
+            wanted,
+            dir.clone(),
+            false,
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("duplicate URL load should succeed");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 2);
+        assert_eq!(batch.sources_loaded, 2);
+        let programmes = batch
+            .index
+            .programmes_for_sources(&[dup_url], "ch1", 0, i64::MAX);
+        assert_eq!(programmes.len(), 1);
+        assert_eq!(
+            programmes[0].title, "First Response",
+            "index 0 must receive the first forced-refresh response in request order"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforces_cache_cap_across_multi_source_batch_and_cancelled_downloads() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        fn cached_bin_bytes(dir: &std::path::Path) -> u64 {
+            std::fs::read_dir(dir)
+                .expect("read cache dir")
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let name = path.file_name()?.to_str()?;
+                    if name.starts_with("epg-") && name.ends_with(".bin") {
+                        Some(entry.metadata().ok()?.len())
+                    } else {
+                        None
+                    }
+                })
+                .sum()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cache cap server");
+        let addr = listener.local_addr().expect("cache cap addr");
+        let (slow_started_tx, slow_started_rx) = tokio::sync::oneshot::channel();
+        let slow_started_tx = Arc::new(tokio::sync::Mutex::new(Some(slow_started_tx)));
+        let slow_started_clone = Arc::clone(&slow_started_tx);
+
+        let body_template = |n: usize| {
+            format!(
+                "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>Source {n}</title><desc>{}</desc></programme></tv>",
+                "x".repeat(80)
+            )
+        };
+        let single_body_len = body_template(1).len() as u64;
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let slow_tx = Arc::clone(&slow_started_clone);
+                tokio::spawn(async move {
+                    let mut req = vec![0u8; 512];
+                    let n = socket.read(&mut req).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req[..n]);
+                    let path = req_str
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/slow.xml" {
+                        if let Some(tx) = slow_tx.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    }
+                    let idx = match path {
+                        "/c1.xml" => 1,
+                        "/c2.xml" => 2,
+                        "/c3.xml" => 3,
+                        _ => 4,
+                    };
+                    let body = body_template(idx);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "iptv-epg-cache-cap-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let cap = single_body_len + 20;
+        let wanted = Arc::new(HashSet::from(["ch1".to_string()]));
+
+        // 1. Multi-source batch whose combined downloads exceed `cap` must prune down to `<= cap`.
+        let batch = load_epg_sources_with_cache_limit(
+            vec![
+                format!("http://{addr}/c1.xml"),
+                format!("http://{addr}/c2.xml"),
+                format!("http://{addr}/c3.xml"),
+            ],
+            Arc::clone(&wanted),
+            dir.clone(),
+            false,
+            true,
+            CancellationToken::new(),
+            cap,
+        )
+        .await
+        .expect("multi-source batch should load");
+        assert_eq!(batch.sources_loaded, 3);
+        let bytes_after_batch = cached_bin_bytes(&dir);
+        assert!(
+            bytes_after_batch <= cap,
+            "cache bytes {bytes_after_batch} must not exceed cap {cap}"
+        );
+
+        // 2. Cancelled batch that already committed one download must still prune before returning.
+        let dir_cancel = dir.join("cancel-case");
+        std::fs::create_dir_all(&dir_cancel).expect("create cancel cache dir");
+        let old_cached = dir_cancel.join("epg-old.bin");
+        std::fs::write(&old_cached, vec![b'a'; (single_body_len as usize) + 50])
+            .expect("write old cache file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old_cached)
+            .expect("open old cache file")
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .expect("age old cache file");
+
+        let fast_url = format!("http://{addr}/c4.xml");
+        let slow_url = format!("http://{addr}/slow.xml");
+        let fast_cache_path = epg::cache_path_for(&dir_cancel, &fast_url);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let fast_path_wait = fast_cache_path.clone();
+
+        let trigger_task = tokio::spawn(async move {
+            let _ = slow_started_rx.await;
+            for _ in 0..200 {
+                if fast_path_wait.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                fast_path_wait.exists(),
+                "fast source should commit before cancel"
+            );
+            cancel_trigger.cancel();
+        });
+
+        let err = load_epg_sources_with_cache_limit(
+            vec![fast_url, slow_url],
+            wanted,
+            dir_cancel.clone(),
+            false,
+            true,
+            cancel,
+            cap,
+        )
+        .await
+        .expect_err("cancelled batch must return superseded error");
+        trigger_task.await.expect("trigger task");
+        assert!(err.to_string().contains("superseded"));
+        assert!(
+            !old_cached.exists(),
+            "old cache entry must be evicted when a cancelled batch committed a download"
+        );
+        let bytes_after_cancel = cached_bin_bytes(&dir_cancel);
+        assert!(
+            bytes_after_cancel <= cap,
+            "cancelled batch cache bytes {bytes_after_cancel} must not exceed cap {cap}"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

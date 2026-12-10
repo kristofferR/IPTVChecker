@@ -5,14 +5,16 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use quick_xml::encoding::{DecodingReader, DetectedEncoding, detect_encoding};
 use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesRef, Event};
+use quick_xml::name::QName;
 use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,6 +41,9 @@ const EPG_READ_BUF_CAPACITY: usize = 128 * 1024;
 const EPG_WRITE_BUF_CAPACITY: usize = 256 * 1024;
 /// Initial bytes inspected to detect UTF-8 vs non-UTF-8 encodings before parsing.
 const ENCODING_PREFIX_PROBE_LEN: usize = 256;
+/// Upper bound on an XML declaration (`<?xml ...?>`) read upfront so long non-UTF-8
+/// declarations never hit `DecodingReader::set_encoding`'s 64-byte prefix panic.
+const MAX_XML_DECL_PROBE_LEN: usize = 4096;
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -669,24 +674,41 @@ impl ChannelRunState {
     }
 }
 
-struct XmltvFinders<'a> {
-    end_programme: memchr::memmem::Finder<'a>,
-    open_programme: memchr::memmem::Finder<'a>,
-    end_channel: memchr::memmem::Finder<'a>,
-    open_channel: memchr::memmem::Finder<'a>,
-    cdata_end: memchr::memmem::Finder<'a>,
-    comment_end: memchr::memmem::Finder<'a>,
+#[derive(Default)]
+struct TagStack {
+    names: Vec<u8>,
+    starts: Vec<usize>,
 }
 
-impl XmltvFinders<'static> {
-    fn new() -> Self {
-        Self {
-            end_programme: memchr::memmem::Finder::new(b"</programme"),
-            open_programme: memchr::memmem::Finder::new(b"<programme"),
-            end_channel: memchr::memmem::Finder::new(b"</channel"),
-            open_channel: memchr::memmem::Finder::new(b"<channel"),
-            cdata_end: memchr::memmem::Finder::new(b"]]>"),
-            comment_end: memchr::memmem::Finder::new(b"-->"),
+impl TagStack {
+    #[inline]
+    fn clear(&mut self) {
+        self.names.clear();
+        self.starts.clear();
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, name: &[u8]) {
+        self.starts.push(self.names.len());
+        self.names.extend_from_slice(name);
+    }
+
+    #[inline]
+    fn pop_matching(&mut self, name: &[u8]) -> bool {
+        let Some(&start) = self.starts.last() else {
+            return false;
+        };
+        if &self.names[start..] == name {
+            self.starts.pop();
+            self.names.truncate(start);
+            true
+        } else {
+            false
         }
     }
 }
@@ -703,14 +725,33 @@ enum DetectedXmlEncoding {
     /// ASCII-compatible non-UTF-8 declared in `<?xml ... encoding="..."?>` (e.g. windows-1252).
     /// Carries the byte range of the declaration inside `prefix`.
     NonUtf8AsciiCompat(usize, usize),
-    /// Unknown/unparsed declaration — fall back to `DecodingReader` auto-detection.
-    Fallback,
+    /// Unclosed or oversized `<?xml` declaration — fail cleanly instead of panicking.
+    DeclTooLongOrUnclosed,
+}
+
+fn xml_decl_start_in_prefix(prefix: &[u8]) -> Option<usize> {
+    let bom_len = if prefix.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let after_bom = &prefix[bom_len..];
+    let trimmed_start = after_bom
+        .iter()
+        .position(|&b| !is_xml_ws(b))
+        .unwrap_or(after_bom.len());
+    let decl_start = bom_len + trimmed_start;
+    let rest = &prefix[decl_start..];
+    if rest.starts_with(b"<?xml") && (rest.len() == 5 || is_xml_ws(rest[5]) || rest[5] == b'?') {
+        Some(decl_start)
+    } else {
+        None
+    }
 }
 
 /// Decide from the initial bytes whether this XMLTV stream can safely bypass
 /// `DecodingReader` and be read directly as UTF-8. Non-UTF-8 encodings
-/// (windows-1252, UTF-16, ISO-8859-1, etc.) or overly long/truncated XML
-/// declarations fall back to `DecodingReader`.
+/// (windows-1252, UTF-16, ISO-8859-1, etc.) fall back to `DecodingReader`.
 fn detect_xml_prefix_encoding(prefix: &[u8]) -> DetectedXmlEncoding {
     if prefix.is_empty() {
         return DetectedXmlEncoding::Utf8;
@@ -729,23 +770,15 @@ fn detect_xml_prefix_encoding(prefix: &[u8]) -> DetectedXmlEncoding {
     if prefix.iter().take(4).any(|&b| b == 0) {
         return DetectedXmlEncoding::Utf16;
     }
-    let bom_len = if prefix.starts_with(UTF8_BOM) {
-        UTF8_BOM.len()
-    } else {
-        0
-    };
-    let after_bom = &prefix[bom_len..];
-    let trimmed_start = after_bom
-        .iter()
-        .position(|&b| !is_xml_ws(b))
-        .unwrap_or(after_bom.len());
-    let decl_start = bom_len + trimmed_start;
-    let rest = &prefix[decl_start..];
-    if rest.starts_with(b"<?xml") && (rest.len() == 5 || is_xml_ws(rest[5]) || rest[5] == b'?') {
+    if let Some(decl_start) = xml_decl_start_in_prefix(prefix) {
+        let rest = &prefix[decl_start..];
         let Some(rel_end) = rest[2..].windows(2).position(|window| window == b"?>") else {
-            return DetectedXmlEncoding::Fallback;
+            return DetectedXmlEncoding::DeclTooLongOrUnclosed;
         };
         let decl_end = decl_start + rel_end + 4;
+        if decl_end > MAX_XML_DECL_PROBE_LEN {
+            return DetectedXmlEncoding::DeclTooLongOrUnclosed;
+        }
         let decl_slice = &prefix[decl_start..decl_end];
         let mut decl_reader = Reader::from_reader(decl_slice);
         let mut tmp_buf = Vec::new();
@@ -755,7 +788,7 @@ fn detect_xml_prefix_encoding(prefix: &[u8]) -> DetectedXmlEncoding {
                 Some(encoding) if encoding.name() == "UTF-8" => DetectedXmlEncoding::Utf8,
                 Some(_) => DetectedXmlEncoding::NonUtf8AsciiCompat(decl_start, decl_end),
             },
-            _ => DetectedXmlEncoding::Fallback,
+            _ => DetectedXmlEncoding::DeclTooLongOrUnclosed,
         };
     }
     DetectedXmlEncoding::Utf8
@@ -781,94 +814,21 @@ fn push_xml10_text(out: &mut String, text: &str) {
     out.push_str(&text[start..]);
 }
 
-/// Validate and append UTF-8 bytes to `out` with XML 1.0 `\r\n`/`\r` normalization.
-/// When `allow_incomplete_tail` is true, any trailing incomplete multi-byte UTF-8
-/// sequence (or trailing `\r` that might pair with a following `\n`) is left unconsumed
-/// so the caller can refill the buffer before decoding it.
-fn push_valid_utf8_prefix(
-    out: &mut String,
-    chunk: &[u8],
-    allow_incomplete_tail: bool,
-) -> Result<usize, AppError> {
-    if chunk.is_empty() {
-        return Ok(0);
-    }
-    let valid = match std::str::from_utf8(chunk) {
-        Ok(s) => s,
-        Err(error) => {
-            if allow_incomplete_tail && error.error_len().is_none() {
-                let valid_len = error.valid_up_to();
-                if valid_len == 0 {
-                    return Ok(0);
-                }
-                std::str::from_utf8(&chunk[..valid_len])
-                    .map_err(|e| AppError::Other(format!("Failed to parse XMLTV: {e}")))?
-            } else {
-                return Err(AppError::Other(format!("Failed to parse XMLTV: {error}")));
-            }
-        }
-    };
-    let emit = if allow_incomplete_tail && valid.ends_with('\r') {
-        &valid[..valid.len() - 1]
-    } else {
-        valid
-    };
-    push_xml10_text(out, emit);
-    Ok(emit.len())
-}
-
+/// Normalize an XML 1.0 attribute value, using a zero-alloc fast path when no
+/// `&` or control whitespace is present and delegating to `quick_xml` otherwise
+/// so entity errors and whitespace normalization match `quick_xml` identically.
 fn decode_attr_value(raw: &[u8]) -> Result<Cow<'_, str>, AppError> {
-    if memchr::memchr3(b'&', b'\r', b'\n', raw).is_none() && memchr::memchr(b'\t', raw).is_none() {
-        return std::str::from_utf8(raw)
-            .map(Cow::Borrowed)
-            .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")));
-    }
     let s = std::str::from_utf8(raw)
         .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                out.push(' ');
-                i += 1;
-                if bytes.get(i) == Some(&b'\n') {
-                    i += 1;
-                }
-            }
-            b'\n' | b'\t' => {
-                out.push(' ');
-                i += 1;
-            }
-            b'&' => {
-                if let Some(rel_semi) = memchr::memchr(b';', &bytes[i + 1..]) {
-                    let ent = &s[i + 1..i + 1 + rel_semi];
-                    if let Ok(Some(ch)) = BytesRef::new(ent).resolve_char_ref() {
-                        out.push(ch);
-                        i += rel_semi + 2;
-                        continue;
-                    }
-                    if let Some(val) = resolve_predefined_entity(ent) {
-                        out.push_str(val);
-                        i += rel_semi + 2;
-                        continue;
-                    }
-                }
-                out.push('&');
-                i += 1;
-            }
-            _ => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && !matches!(bytes[i], b'&' | b'\r' | b'\n' | b'\t') {
-                    i += 1;
-                }
-                out.push_str(&s[start..i]);
-            }
-        }
+    if memchr::memchr3(b'&', b'\r', b'\n', raw).is_none() && memchr::memchr(b'\t', raw).is_none() {
+        return Ok(Cow::Borrowed(s));
     }
-    Ok(Cow::Owned(out))
+    Ok(Attribute {
+        key: QName(""),
+        value: Cow::Borrowed(s),
+    }
+    .normalized_value(XmlVersion::Implicit1_0)
+    .unwrap_or_default())
 }
 
 /// Replays the initial encoding-probe bytes ahead of `inner` when falling back
@@ -893,13 +853,16 @@ impl<R: Read> Read for PrefixChainReader<R> {
 }
 
 /// Streaming zero-copy UTF-8 XMLTV scanner operating directly on a 128 KiB
-/// sliding buffer. Keeps all `EPG_MAX_DECOMPRESSED_BYTES` (`LimitedReader`) and
-/// `CancellableReader` checks on every buffer refill while avoiding per-event
-/// copies, double UTF-8 validation, and tag-stack allocations.
+/// sliding buffer. Validates every byte as UTF-8 on read (carrying incomplete
+/// multi-byte code points across refills), enforces full open/close tag stack
+/// matching even inside skipped subtrees, and delegates DOCTYPE and attribute
+/// normalization edge cases to `quick_xml`.
 struct FastXmltvScanner<R> {
     inner: R,
     buf: Vec<u8>,
     pos: usize,
+    /// End of validated UTF-8 bytes in `buf` (`pos <= validated_end <= len`).
+    validated_end: usize,
     len: usize,
     eof: bool,
 }
@@ -920,10 +883,34 @@ impl<R: Read> FastXmltvScanner<R> {
                 Err(error) => return Err(error),
             }
         }
+        // If an XML declaration starts in the prefix without closing `?>`, keep
+        // probing up to MAX_XML_DECL_PROBE_LEN so long non-UTF-8 declarations are
+        // resolved before DecodingReader starts.
+        while !eof && len < MAX_XML_DECL_PROBE_LEN {
+            let Some(decl_start) = xml_decl_start_in_prefix(&buf[..len]) else {
+                break;
+            };
+            if buf[decl_start + 2..len]
+                .windows(2)
+                .any(|window| window == b"?>")
+            {
+                break;
+            }
+            match inner.read(&mut buf[len..MAX_XML_DECL_PROBE_LEN]) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => len += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
         Ok(Self {
             inner,
             buf,
             pos: 0,
+            validated_end: 0,
             len,
             eof,
         })
@@ -942,41 +929,74 @@ impl<R: Read> FastXmltvScanner<R> {
         }
     }
 
-    fn refill(&mut self) -> Result<usize, AppError> {
-        if self.eof {
-            return Ok(0);
+    fn validate_utf8_tail(&mut self) -> std::io::Result<()> {
+        if self.validated_end >= self.len {
+            return Ok(());
         }
-        let rem = self.len - self.pos;
-        if rem > 0 && self.pos > 0 {
-            self.buf.copy_within(self.pos..self.len, 0);
+        match std::str::from_utf8(&self.buf[self.validated_end..self.len]) {
+            Ok(_) => {
+                self.validated_end = self.len;
+                Ok(())
+            }
+            Err(error) if error.error_len().is_none() && !self.eof => {
+                // Leave trailing 1..3 bytes of an incomplete multi-byte UTF-8
+                // code point for the next read to complete.
+                self.validated_end += error.valid_up_to();
+                Ok(())
+            }
+            Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
         }
-        self.pos = 0;
-        self.len = rem;
-        if self.len == self.buf.len() {
-            let new_cap = self.buf.len().saturating_mul(2);
-            self.buf.resize(new_cap, 0);
-        }
+    }
+
+    fn refill_io(&mut self) -> std::io::Result<usize> {
+        let prev_avail = self.validated_end - self.pos;
         loop {
-            match self.inner.read(&mut self.buf[self.len..]) {
-                Ok(0) => {
-                    self.eof = true;
-                    return Ok(0);
+            if self.eof {
+                self.validate_utf8_tail()?;
+                return Ok(0);
+            }
+            let rem = self.len - self.pos;
+            if rem > 0 && self.pos > 0 {
+                self.buf.copy_within(self.pos..self.len, 0);
+            }
+            self.validated_end -= self.pos;
+            self.pos = 0;
+            self.len = rem;
+            if self.len == self.buf.len() {
+                let new_cap = self.buf.len().saturating_mul(2);
+                self.buf.resize(new_cap, 0);
+            }
+            loop {
+                match self.inner.read(&mut self.buf[self.len..]) {
+                    Ok(0) => {
+                        self.eof = true;
+                        self.validate_utf8_tail()?;
+                        return Ok((self.validated_end - self.pos).saturating_sub(prev_avail));
+                    }
+                    Ok(n) => {
+                        self.len += n;
+                        self.validate_utf8_tail()?;
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
                 }
-                Ok(n) => {
-                    self.len += n;
-                    return Ok(n);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    return Err(AppError::Other(format!("Failed to parse XMLTV: {error}")));
-                }
+            }
+            let new_avail = self.validated_end - self.pos;
+            if new_avail > prev_avail {
+                return Ok(new_avail - prev_avail);
             }
         }
     }
 
+    fn refill(&mut self) -> Result<usize, AppError> {
+        self.refill_io()
+            .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))
+    }
+
     #[inline]
     fn ensure(&mut self, needed: usize) -> Result<bool, AppError> {
-        while self.len - self.pos < needed {
+        while self.validated_end - self.pos < needed {
             if self.refill()? == 0 {
                 return Ok(false);
             }
@@ -989,11 +1009,11 @@ impl<R: Read> FastXmltvScanner<R> {
     #[inline]
     fn skip_to_next_lt(&mut self) -> Result<bool, AppError> {
         loop {
-            if let Some(rel) = memchr::memchr(b'<', &self.buf[self.pos..self.len]) {
+            if let Some(rel) = memchr::memchr(b'<', &self.buf[self.pos..self.validated_end]) {
                 self.pos += rel;
                 return Ok(true);
             }
-            self.pos = self.len;
+            self.pos = self.validated_end;
             if self.refill()? == 0 {
                 return Ok(false);
             }
@@ -1001,11 +1021,10 @@ impl<R: Read> FastXmltvScanner<R> {
     }
 
     /// Skip bytes until `first` followed immediately by `end` (e.g. `?>`).
-    /// Returns `Ok(true)` if found, `Ok(false)` on EOF.
     fn skip_until_2(&mut self, first: u8, end: u8) -> Result<bool, AppError> {
         let mut prev_was_first = false;
         loop {
-            let slice = &self.buf[self.pos..self.len];
+            let slice = &self.buf[self.pos..self.validated_end];
             if !slice.is_empty() {
                 match memchr::memchr(end, slice) {
                     Some(i) => {
@@ -1023,7 +1042,7 @@ impl<R: Read> FastXmltvScanner<R> {
                     }
                     None => {
                         prev_was_first = slice[slice.len() - 1] == first;
-                        self.pos = self.len;
+                        self.pos = self.validated_end;
                     }
                 }
             }
@@ -1034,11 +1053,10 @@ impl<R: Read> FastXmltvScanner<R> {
     }
 
     /// Skip bytes until two consecutive `rep` bytes followed by `end` (e.g. `-->` or `]]>`).
-    /// Returns `Ok(true)` if found, `Ok(false)` on EOF.
     fn skip_until_3(&mut self, rep: u8, end: u8) -> Result<bool, AppError> {
         let mut rep_run = 0usize;
         loop {
-            let slice = &self.buf[self.pos..self.len];
+            let slice = &self.buf[self.pos..self.validated_end];
             if !slice.is_empty() {
                 match memchr::memchr(end, slice) {
                     Some(i) => {
@@ -1063,7 +1081,7 @@ impl<R: Read> FastXmltvScanner<R> {
                         } else {
                             0
                         };
-                        self.pos = self.len;
+                        self.pos = self.validated_end;
                     }
                 }
             }
@@ -1075,13 +1093,11 @@ impl<R: Read> FastXmltvScanner<R> {
 
     /// Skip through the next unquoted `>`, respecting `'...'` and `"..."` quotes.
     /// Returns `Ok(Some(self_closing))` if `>` was found, or `Ok(None)` on EOF.
-    fn skip_tag_end_with_quote(
-        &mut self,
-        mut quote: Option<u8>,
-        mut prev_byte: u8,
-    ) -> Result<Option<bool>, AppError> {
+    fn skip_tag_end(&mut self) -> Result<Option<bool>, AppError> {
+        let mut quote: Option<u8> = None;
+        let mut prev_byte = 0u8;
         loop {
-            let slice = &self.buf[self.pos..self.len];
+            let slice = &self.buf[self.pos..self.validated_end];
             if !slice.is_empty() {
                 if let Some(q) = quote {
                     match memchr::memchr(q, slice) {
@@ -1093,7 +1109,7 @@ impl<R: Read> FastXmltvScanner<R> {
                         }
                         None => {
                             prev_byte = slice[slice.len() - 1];
-                            self.pos = self.len;
+                            self.pos = self.validated_end;
                         }
                     }
                 } else {
@@ -1111,7 +1127,7 @@ impl<R: Read> FastXmltvScanner<R> {
                         }
                         None => {
                             prev_byte = slice[slice.len() - 1];
-                            self.pos = self.len;
+                            self.pos = self.validated_end;
                         }
                     }
                 }
@@ -1122,90 +1138,51 @@ impl<R: Read> FastXmltvScanner<R> {
         }
     }
 
-    #[inline]
-    fn skip_tag_end(&mut self) -> Result<Option<bool>, AppError> {
-        self.skip_tag_end_with_quote(None, 0)
-    }
-
-    /// Skip `<!-- ... -->`, `<![CDATA[ ... ]]>`, or `<!DOCTYPE ...>` after `<!` has been consumed.
-    fn skip_bang_markup(&mut self) -> Result<bool, AppError> {
+    /// Skip `<!-- ... -->` or `<![CDATA[ ... ]]>` inside an element after `<!` has been consumed.
+    fn skip_bang_in_element(&mut self) -> Result<bool, AppError> {
         if !self.ensure(1)? {
             return Ok(false);
         }
-        match self.buf[self.pos] {
+        let first = self.buf[self.pos];
+        match first {
             b'-' => {
-                if self.ensure(2)? && self.buf[self.pos + 1] == b'-' {
-                    self.pos += 2;
-                    return self.skip_until_3(b'-', b'>');
+                if !self.ensure(2)? {
+                    return Ok(false);
                 }
-                Ok(self.skip_tag_end()?.is_some())
+                if self.buf[self.pos + 1] != b'-' {
+                    return Err(AppError::Other(
+                        "Failed to parse XMLTV: unexpected markup declaration".to_string(),
+                    ));
+                }
+                self.pos += 2;
+                self.skip_until_3(b'-', b'>')
             }
             b'[' => {
-                if self.ensure(7)? && &self.buf[self.pos..self.pos + 7] == b"[CDATA[" {
-                    self.pos += 7;
-                    return self.skip_until_3(b']', b'>');
+                if !self.ensure(7)? {
+                    return Ok(false);
                 }
-                Ok(self.skip_tag_end()?.is_some())
-            }
-            _ => {
-                // DOCTYPE or other declaration; handle optional internal subset `[ ... ]`.
-                let mut quote: Option<u8> = None;
-                let mut bracket_depth = 0usize;
-                loop {
-                    if self.pos >= self.len && self.refill()? == 0 {
-                        return Ok(false);
-                    }
-                    let slice = &self.buf[self.pos..self.len];
-                    if let Some(q) = quote {
-                        match memchr::memchr(q, slice) {
-                            Some(i) => {
-                                self.pos += i + 1;
-                                quote = None;
-                            }
-                            None => self.pos = self.len,
-                        }
-                    } else {
-                        let mut i = 0usize;
-                        while i < slice.len() {
-                            match slice[i] {
-                                b'"' | b'\'' => {
-                                    quote = Some(slice[i]);
-                                    self.pos += i + 1;
-                                    break;
-                                }
-                                b'[' => {
-                                    bracket_depth += 1;
-                                    i += 1;
-                                }
-                                b']' => {
-                                    bracket_depth = bracket_depth.saturating_sub(1);
-                                    i += 1;
-                                }
-                                b'>' if bracket_depth == 0 => {
-                                    self.pos += i + 1;
-                                    return Ok(true);
-                                }
-                                _ => i += 1,
-                            }
-                        }
-                        if quote.is_none() {
-                            self.pos = self.len;
-                        }
-                    }
+                if &self.buf[self.pos..self.pos + 7] != b"[CDATA[" {
+                    return Err(AppError::Other(
+                        "Failed to parse XMLTV: unexpected markup declaration".to_string(),
+                    ));
                 }
+                self.pos += 7;
+                self.skip_until_3(b']', b'>')
             }
+            _ => Err(AppError::Other(
+                "Failed to parse XMLTV: unexpected markup declaration".to_string(),
+            )),
         }
     }
 
     /// Ensure the complete tag starting at `self.pos` (`self.buf[self.pos] == b'<'`)
     /// is contiguous in `self.buf`, returning `(start, end)` where `buf[end] == b'>'`.
-    /// Does not advance `self.pos`; caller advances past `end + 1` after inspecting.
     fn read_tag_bounds(&mut self) -> Result<(usize, usize), AppError> {
-        let mut scan_rel = 1usize; // relative to `self.pos`
+        let mut scan_rel = 1usize;
         let mut quote: Option<u8> = None;
         loop {
             let start = self.pos;
-            let slice = &self.buf[start + scan_rel..self.len];
+            let slice = &self.buf[start + scan_rel..self.validated_end];
             if !slice.is_empty() {
                 if let Some(q) = quote {
                     match memchr::memchr(q, slice) {
@@ -1244,21 +1221,18 @@ impl<R: Read> FastXmltvScanner<R> {
         }
     }
 
-    /// Skip the entire body of an open `tag_name` element including its matching
-    /// `</tag_name...>` closing tag. Operates directly on the 128 KiB slice in
-    /// registers without per-tag refills or event copies.
-    fn skip_element(&mut self, tag_name: &[u8]) -> Result<bool, AppError> {
-        debug_assert!(!tag_name.is_empty());
-        let first_tag_byte = tag_name[0];
-        let tag_len = tag_name.len();
-        let mut depth = 1usize;
+    /// Skip the entire body of an open `root_tag` element including its matching
+    /// `</root_tag...>` closing tag while validating every nested open/close tag
+    /// pair against `stack`.
+    fn skip_element(&mut self, root_tag: &[u8], stack: &mut TagStack) -> Result<bool, AppError> {
+        stack.clear();
 
         loop {
-            let len = self.len;
+            let len = self.validated_end;
             let mut p = self.pos;
             let mut need_refill = false;
 
-            'in_buf: loop {
+            loop {
                 let slice = &self.buf[..len];
                 let Some(rel) = memchr::memchr(b'<', &slice[p..len]) else {
                     self.pos = len;
@@ -1273,51 +1247,48 @@ impl<R: Read> FastXmltvScanner<R> {
                 }
                 match slice[p + 1] {
                     b'/' => {
-                        let name_end = p + 2 + tag_len;
-                        if name_end >= len {
+                        let name_start = p + 2;
+                        let mut q = name_start;
+                        while q < len && slice[q] != b'>' && !is_xml_ws(slice[q]) {
+                            q += 1;
+                        }
+                        if q >= len {
                             self.pos = p;
                             need_refill = true;
                             break;
                         }
-                        if &slice[p + 2..name_end] == tag_name
-                            && (slice[name_end] == b'>' || is_xml_ws(slice[name_end]))
-                        {
-                            if slice[name_end] == b'>' {
-                                p = name_end + 1;
-                                depth -= 1;
-                                if depth == 0 {
-                                    self.pos = p;
-                                    return Ok(true);
-                                }
-                            } else {
-                                self.pos = name_end + 1;
-                                if self.skip_tag_end()?.is_none() {
-                                    return Ok(false);
-                                }
-                                depth -= 1;
-                                if depth == 0 {
-                                    return Ok(true);
-                                }
-                                break;
+                        let name = &slice[name_start..q];
+                        if stack.is_empty() {
+                            if name != root_tag {
+                                return Err(AppError::Other(
+                                    "Failed to parse XMLTV: mismatched end tag".to_string(),
+                                ));
                             }
+                            if slice[q] == b'>' {
+                                self.pos = q + 1;
+                                return Ok(true);
+                            }
+                            self.pos = q + 1;
+                            return Ok(self.skip_tag_end()?.is_some());
+                        }
+                        if !stack.pop_matching(name) {
+                            return Err(AppError::Other(
+                                "Failed to parse XMLTV: mismatched end tag".to_string(),
+                            ));
+                        }
+                        if slice[q] == b'>' {
+                            p = q + 1;
                         } else {
-                            match memchr::memchr3(b'>', b'"', b'\'', &slice[p + 2..len]) {
-                                Some(i) if slice[p + 2 + i] == b'>' => {
-                                    p = p + 2 + i + 1;
-                                }
-                                _ => {
-                                    self.pos = p + 2;
-                                    if self.skip_tag_end()?.is_none() {
-                                        return Ok(false);
-                                    }
-                                    break;
-                                }
+                            self.pos = q + 1;
+                            if self.skip_tag_end()?.is_none() {
+                                return Ok(false);
                             }
+                            break;
                         }
                     }
                     b'!' => {
                         self.pos = p + 2;
-                        if !self.skip_bang_markup()? {
+                        if !self.skip_bang_in_element()? {
                             return Ok(false);
                         }
                         break;
@@ -1329,94 +1300,117 @@ impl<R: Read> FastXmltvScanner<R> {
                         }
                         break;
                     }
-                    other if other != first_tag_byte => {
-                        p += 1;
-                        let mut quote = 0u8;
-                        loop {
-                            if quote == 0 {
-                                match memchr::memchr3(b'>', b'"', b'\'', &slice[p..len]) {
-                                    Some(i) => {
-                                        let found = slice[p + i];
-                                        p += i + 1;
-                                        if found == b'>' {
-                                            break;
-                                        }
-                                        quote = found;
-                                    }
-                                    None => {
-                                        self.pos = len;
-                                        if self.skip_tag_end_with_quote(None, 0)?.is_none() {
-                                            return Ok(false);
-                                        }
-                                        break 'in_buf;
-                                    }
-                                }
-                            } else {
-                                match memchr::memchr(quote, &slice[p..len]) {
-                                    Some(i) => {
-                                        p += i + 1;
-                                        quote = 0;
-                                    }
-                                    None => {
-                                        self.pos = len;
-                                        if self
-                                            .skip_tag_end_with_quote(Some(quote), quote)?
-                                            .is_none()
-                                        {
-                                            return Ok(false);
-                                        }
-                                        break 'in_buf;
-                                    }
-                                }
-                            }
-                        }
-                    }
                     _ => {
-                        let name_end = p + 1 + tag_len;
-                        if name_end >= len {
+                        let name_start = p + 1;
+                        let mut q = name_start;
+                        while q < len
+                            && !matches!(slice[q], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+                        {
+                            q += 1;
+                        }
+                        if q >= len {
                             self.pos = p;
                             need_refill = true;
                             break;
                         }
-                        let is_same = &slice[p + 1..name_end] == tag_name
-                            && matches!(
-                                slice[name_end],
-                                b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'
-                            );
-                        self.pos = p + 1;
-                        let Some(self_closing) = self.skip_tag_end()? else {
-                            return Ok(false);
-                        };
-                        if is_same && !self_closing {
-                            depth += 1;
+                        if q == name_start {
+                            return Err(AppError::Other(
+                                "Failed to parse XMLTV: empty tag name".to_string(),
+                            ));
                         }
-                        break;
+                        match slice[q] {
+                            b'>' => {
+                                stack.push(&slice[name_start..q]);
+                                p = q + 1;
+                            }
+                            b'/' => {
+                                if q + 1 >= len {
+                                    self.pos = p;
+                                    need_refill = true;
+                                    break;
+                                }
+                                if slice[q + 1] != b'>' {
+                                    return Err(AppError::Other(
+                                        "Failed to parse XMLTV: malformed empty tag".to_string(),
+                                    ));
+                                }
+                                p = q + 2;
+                            }
+                            _ => {
+                                let mut gt = q + 1;
+                                let mut quote = 0u8;
+                                let mut found_gt = false;
+                                while gt < len {
+                                    let b = slice[gt];
+                                    if quote == 0 {
+                                        if b == b'>' {
+                                            found_gt = true;
+                                            break;
+                                        }
+                                        if b == b'"' || b == b'\'' {
+                                            quote = b;
+                                        }
+                                        gt += 1;
+                                    } else if let Some(rel_q) =
+                                        memchr::memchr(quote, &slice[gt..len])
+                                    {
+                                        gt += rel_q + 1;
+                                        quote = 0;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if !found_gt {
+                                    self.pos = p;
+                                    need_refill = true;
+                                    break;
+                                }
+                                if slice[gt - 1] != b'/' {
+                                    stack.push(&slice[name_start..q]);
+                                }
+                                p = gt + 1;
+                            }
+                        }
                     }
                 }
             }
 
             if need_refill && self.refill()? == 0 {
-                self.pos = self.len;
+                self.pos = self.validated_end;
                 return Ok(false);
             }
         }
     }
 
     /// Read a `<![CDATA[ ... ]]>` body (after `<![CDATA[` has been consumed)
-    /// into `out`, validating UTF-8 and normalizing `\r\n`/`\r` to `\n`.
+    /// into `out`, normalizing `\r\n`/`\r` to `\n`.
     fn read_cdata_into(&mut self, out: &mut String) -> Result<bool, AppError> {
         loop {
-            let slice = &self.buf[self.pos..self.len];
+            let slice = &self.buf[self.pos..self.validated_end];
             if let Some(rel) = memchr::memmem::find(slice, b"]]>") {
-                push_valid_utf8_prefix(out, &slice[..rel], false)?;
+                let text = std::str::from_utf8(&slice[..rel])
+                    .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
+                push_xml10_text(out, text);
                 self.pos += rel + 3;
                 return Ok(true);
             }
-            // Leave trailing 2 bytes in case `]]>` straddles a refill boundary.
+            // Leave trailing bytes in case `]]>` or `\r\n` straddles a refill boundary
+            // (backing up to a UTF-8 char boundary if needed).
             if slice.len() > 2 {
-                let safe = slice.len() - 2;
-                let consumed = push_valid_utf8_prefix(out, &slice[..safe], true)?;
-                self.pos += consumed;
+                let mut safe = slice.len() - 2;
+                while safe > 0 && (slice[safe] & 0b1100_0000) == 0b1000_0000 {
+                    safe -= 1;
+                }
+                if safe > 0 && slice[safe - 1] == b'\r' {
+                    safe -= 1;
+                }
+                if safe > 0 {
+                    let text = std::str::from_utf8(&slice[..safe]).map_err(|error| {
+                        AppError::Other(format!("Failed to parse XMLTV: {error}"))
+                    })?;
+                    push_xml10_text(out, text);
+                    self.pos += safe;
+                }
             }
             if self.refill()? == 0 {
                 return Ok(false);
@@ -1425,15 +1419,19 @@ impl<R: Read> FastXmltvScanner<R> {
     }
 
     /// Read text, CDATA, and entity references inside an open `<title ...>` until
-    /// its matching `</title>` into `out`. Preserves bare `&`, predefined/numeric
-    /// entities, undeclared entities, and spaces around entities identically to
-    /// `quick_xml` with `allow_dangling_amp = true` and `trim_text(false)`.
-    fn read_title_into(&mut self, out: &mut String) -> Result<bool, AppError> {
+    /// its matching `</title>` into `out`, validating nested open/close tags and
+    /// resolving arbitrary-length numeric character references in O(n) time.
+    fn read_title_into(
+        &mut self,
+        out: &mut String,
+        ref_buf: &mut Vec<u8>,
+        stack: &mut TagStack,
+    ) -> Result<bool, AppError> {
         out.clear();
-        let mut depth = 1usize;
+        stack.clear();
 
         loop {
-            let slice = &self.buf[self.pos..self.len];
+            let slice = &self.buf[self.pos..self.validated_end];
             if slice.is_empty() {
                 if self.refill()? == 0 {
                     return Ok(false);
@@ -1442,48 +1440,114 @@ impl<R: Read> FastXmltvScanner<R> {
             }
             match memchr::memchr2(b'<', b'&', slice) {
                 None => {
-                    let consumed = push_valid_utf8_prefix(out, slice, true)?;
-                    self.pos += consumed;
+                    // Leave a trailing `\r` in case `\r\n` straddles the refill boundary.
+                    let emit_len = if slice.last() == Some(&b'\r') && !self.eof {
+                        slice.len() - 1
+                    } else {
+                        slice.len()
+                    };
+                    if emit_len > 0 {
+                        let text = std::str::from_utf8(&slice[..emit_len]).map_err(|error| {
+                            AppError::Other(format!("Failed to parse XMLTV: {error}"))
+                        })?;
+                        push_xml10_text(out, text);
+                        self.pos += emit_len;
+                    }
                     if self.refill()? == 0 {
-                        // Validate any trailing bytes left by an incomplete UTF-8 char or `\r`.
-                        let rem = &self.buf[self.pos..self.len];
+                        let rem = &self.buf[self.pos..self.validated_end];
                         if !rem.is_empty() {
-                            push_valid_utf8_prefix(out, rem, false)?;
-                            self.pos = self.len;
+                            let text = std::str::from_utf8(rem).map_err(|error| {
+                                AppError::Other(format!("Failed to parse XMLTV: {error}"))
+                            })?;
+                            push_xml10_text(out, text);
+                            self.pos = self.validated_end;
                         }
                         return Ok(false);
                     }
                 }
                 Some(rel) => {
                     if rel > 0 {
-                        push_valid_utf8_prefix(out, &slice[..rel], false)?;
+                        let text = std::str::from_utf8(&slice[..rel]).map_err(|error| {
+                            AppError::Other(format!("Failed to parse XMLTV: {error}"))
+                        })?;
+                        push_xml10_text(out, text);
                         self.pos += rel;
                     }
                     if self.buf[self.pos] == b'&' {
-                        // Any predefined entity or numeric character reference is short;
-                        // undeclared references stay literal (`&name;`), which matches
-                        // emitting `&` and scanning the remaining bytes as text.
-                        let _ = self.ensure(65)?;
-                        let avail = &self.buf[self.pos + 1..self.len.min(self.pos + 65)];
-                        if let Some(i) = memchr::memchr3(b';', b'&', b'<', avail)
-                            && avail[i] == b';'
-                        {
-                            let ent_bytes = &avail[..i];
-                            if let Ok(ent) = std::str::from_utf8(ent_bytes) {
-                                if let Ok(Some(ch)) = BytesRef::new(ent).resolve_char_ref() {
-                                    out.push(ch);
-                                    self.pos += i + 2;
-                                    continue;
+                        // Scan forward once through `;`, `&`, `<`, or EOF (linear O(n)
+                        // even on repeated bare `&`, supporting arbitrary-length numeric refs).
+                        self.pos += 1;
+                        ref_buf.clear();
+                        let mut closed_semi = false;
+                        loop {
+                            let avail = &self.buf[self.pos..self.validated_end];
+                            if avail.is_empty() {
+                                if self.refill()? == 0 {
+                                    break;
                                 }
-                                if let Some(val) = resolve_predefined_entity(ent) {
-                                    out.push_str(val);
-                                    self.pos += i + 2;
-                                    continue;
+                                continue;
+                            }
+                            match memchr::memchr3(b';', b'&', b'<', avail) {
+                                Some(i) => {
+                                    let delim = avail[i];
+                                    if ref_buf.is_empty() && delim == b';' {
+                                        let ent =
+                                            std::str::from_utf8(&avail[..i]).map_err(|error| {
+                                                AppError::Other(format!(
+                                                    "Failed to parse XMLTV: {error}"
+                                                ))
+                                            })?;
+                                        if let Ok(Some(ch)) = BytesRef::new(ent).resolve_char_ref()
+                                        {
+                                            out.push(ch);
+                                        } else if let Some(val) = resolve_predefined_entity(ent) {
+                                            out.push_str(val);
+                                        } else {
+                                            out.push('&');
+                                            push_xml10_text(out, ent);
+                                            out.push(';');
+                                        }
+                                        self.pos += i + 1;
+                                        closed_semi = true;
+                                        break;
+                                    }
+                                    ref_buf.extend_from_slice(&avail[..i]);
+                                    if delim == b';' {
+                                        self.pos += i + 1;
+                                        closed_semi = true;
+                                    } else {
+                                        self.pos += i;
+                                    }
+                                    break;
+                                }
+                                None => {
+                                    ref_buf.extend_from_slice(avail);
+                                    self.pos = self.validated_end;
+                                    if self.refill()? == 0 {
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        out.push('&');
-                        self.pos += 1;
+                        if !ref_buf.is_empty() || !closed_semi {
+                            let ent = std::str::from_utf8(ref_buf).map_err(|error| {
+                                AppError::Other(format!("Failed to parse XMLTV: {error}"))
+                            })?;
+                            if closed_semi {
+                                if let Ok(Some(ch)) = BytesRef::new(ent).resolve_char_ref() {
+                                    out.push(ch);
+                                } else if let Some(val) = resolve_predefined_entity(ent) {
+                                    out.push_str(val);
+                                } else {
+                                    out.push('&');
+                                    push_xml10_text(out, ent);
+                                    out.push(';');
+                                }
+                            } else {
+                                out.push('&');
+                                push_xml10_text(out, ent);
+                            }
+                        }
                     } else {
                         // Positioned at `<`.
                         if !self.ensure(2)? {
@@ -1497,14 +1561,22 @@ impl<R: Read> FastXmltvScanner<R> {
                                     .iter()
                                     .position(|&b| is_xml_ws(b))
                                     .unwrap_or(inner.len());
-                                let is_title = &inner[..name_end] == b"title";
-                                self.pos = end + 1;
-                                if is_title {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        return Ok(true);
+                                let name = &inner[..name_end];
+                                if stack.is_empty() {
+                                    if name != b"title" {
+                                        return Err(AppError::Other(
+                                            "Failed to parse XMLTV: mismatched end tag".to_string(),
+                                        ));
                                     }
+                                    self.pos = end + 1;
+                                    return Ok(true);
                                 }
+                                if !stack.pop_matching(name) {
+                                    return Err(AppError::Other(
+                                        "Failed to parse XMLTV: mismatched end tag".to_string(),
+                                    ));
+                                }
+                                self.pos = end + 1;
                             }
                             b'!' => {
                                 self.pos += 2;
@@ -1515,7 +1587,7 @@ impl<R: Read> FastXmltvScanner<R> {
                                     if !self.read_cdata_into(out)? {
                                         return Ok(false);
                                     }
-                                } else if !self.skip_bang_markup()? {
+                                } else if !self.skip_bang_in_element()? {
                                     return Ok(false);
                                 }
                             }
@@ -1534,144 +1606,23 @@ impl<R: Read> FastXmltvScanner<R> {
                                     .iter()
                                     .position(|&b| is_xml_ws(b))
                                     .unwrap_or(inner.len());
-                                let is_title = &inner[..name_end] == b"title";
-                                self.pos = end + 1;
-                                if is_title && !self_closing {
-                                    depth += 1;
+                                if !self_closing {
+                                    stack.push(&inner[..name_end]);
                                 }
+                                self.pos = end + 1;
                             }
                         }
                     }
                 }
             }
-        }
-    }
-
-    /// Fast SIMD-accelerated element skipper for `</programme` and `</channel`.
-    /// Jumps straight to the matching closing tag in one `memmem` pass when the
-    /// skipped body has no unclosed comment/CDATA/PI or nested same-name open
-    /// tag, and falls back to `skip_element` on buffer boundaries or nesting.
-    fn skip_element_fast(
-        &mut self,
-        tag_name: &[u8],
-        end_finder: &memchr::memmem::Finder<'_>,
-        open_finder: &memchr::memmem::Finder<'_>,
-        finders: &XmltvFinders<'_>,
-    ) -> Result<bool, AppError> {
-        let close_prefix_len = 2 + tag_name.len();
-
-        loop {
-            let p = self.pos;
-            let len = self.len;
-            let slice = &self.buf[..len];
-
-            let Some(cand_rel) = end_finder.find(&slice[p..len]) else {
-                return self.skip_element(tag_name);
-            };
-            let cand = p + cand_rel;
-            let after = cand + close_prefix_len;
-            if after >= len {
-                return self.skip_element(tag_name);
-            }
-            let delim = slice[after];
-            if delim != b'>' && !is_xml_ws(delim) {
-                // False prefix match like `</programmes>`; continue past it only if safe.
-                return self.skip_element(tag_name);
-            }
-
-            enum SkipCheck {
-                Done,
-                JumpComment(usize),
-                JumpCdata(usize),
-                JumpPi(usize),
-                Fallback,
-            }
-
-            let action = {
-                let span = &slice[p..cand];
-                let mut scan = 0usize;
-                let mut result = SkipCheck::Done;
-                while let Some(rel) = memchr::memchr2(b'!', b'?', &span[scan..]) {
-                    let i = scan + rel;
-                    if i == 0 || span[i - 1] != b'<' {
-                        scan = i + 1;
-                        continue;
-                    }
-                    if span[i] == b'!' {
-                        if span[i..].starts_with(b"!--") {
-                            if let Some(ce) = finders.comment_end.find(&span[i + 3..]) {
-                                scan = i + 3 + ce + 3;
-                            } else {
-                                result = SkipCheck::JumpComment(p + i + 3);
-                                break;
-                            }
-                        } else if span[i..].starts_with(b"![CDATA[") {
-                            if let Some(ce) = finders.cdata_end.find(&span[i + 8..]) {
-                                scan = i + 8 + ce + 3;
-                            } else {
-                                result = SkipCheck::JumpCdata(p + i + 8);
-                                break;
-                            }
-                        } else {
-                            result = SkipCheck::Fallback;
-                            break;
-                        }
-                    } else if let Some(pe) = span[i + 1..].windows(2).position(|w| w == b"?>") {
-                        scan = i + 1 + pe + 2;
-                    } else {
-                        result = SkipCheck::JumpPi(p + i + 1);
-                        break;
-                    }
-                }
-                if matches!(result, SkipCheck::Done) && open_finder.find(span).is_some() {
-                    result = SkipCheck::Fallback;
-                }
-                result
-            };
-
-            match action {
-                SkipCheck::Done => {}
-                SkipCheck::JumpComment(next_pos) => {
-                    self.pos = next_pos;
-                    if !self.skip_until_3(b'-', b'>')? {
-                        return Ok(false);
-                    }
-                    continue;
-                }
-                SkipCheck::JumpCdata(next_pos) => {
-                    self.pos = next_pos;
-                    if !self.skip_until_3(b']', b'>')? {
-                        return Ok(false);
-                    }
-                    continue;
-                }
-                SkipCheck::JumpPi(next_pos) => {
-                    self.pos = next_pos;
-                    if !self.skip_until_2(b'?', b'>')? {
-                        return Ok(false);
-                    }
-                    continue;
-                }
-                SkipCheck::Fallback => {
-                    return self.skip_element(tag_name);
-                }
-            }
-
-            if delim == b'>' {
-                self.pos = after + 1;
-                return Ok(true);
-            }
-            self.pos = after + 1;
-            return Ok(self.skip_tag_end()?.is_some());
         }
     }
 
     /// Single-pass fast parser for `<programme ...>` when the full opening tag
-    /// lies inside the current 128 KiB buffer. Returns `None` on buffer boundary
-    /// or unusual syntax so the caller falls back to `read_tag_bounds`.
+    /// lies inside the current validated buffer.
     #[inline]
     fn try_parse_programme_tag_fast(&self) -> Option<ProgrammeTagAttrs> {
-        let len = self.len;
+        let len = self.validated_end;
         let start = self.pos;
         if start + 11 > len {
             return None;
@@ -1757,10 +1708,12 @@ impl<R: Read> FastXmltvScanner<R> {
     fn read_programme_title(
         &mut self,
         title_buf: &mut String,
-        finders: &XmltvFinders<'_>,
+        ref_buf: &mut Vec<u8>,
+        stack: &mut TagStack,
+        cdata_end: &memchr::memmem::Finder<'_>,
     ) -> Result<Option<Option<String>>, AppError> {
         // Fast path: `<title ...>plain or CDATA</title>` immediately after `<programme ...>`.
-        let len = self.len;
+        let len = self.validated_end;
         let mut p = self.pos;
         while p < len && is_xml_ws(self.buf[p]) {
             p += 1;
@@ -1769,7 +1722,6 @@ impl<R: Read> FastXmltvScanner<R> {
             && &self.buf[p..p + 6] == b"<title"
             && (self.buf[p + 6] == b'>' || is_xml_ws(self.buf[p + 6]))
         {
-            // Find the closing `>` of `<title ...>`.
             let mut tag_p = p + 6;
             let mut title_open_end = None;
             let mut quote = 0u8;
@@ -1792,7 +1744,6 @@ impl<R: Read> FastXmltvScanner<R> {
             {
                 let content_start = open_end + 1;
                 let content_slice = &self.buf[content_start..len];
-                // Case 1: plain text title with no entities, no `\r`, followed by `</title>`.
                 if let Some(rel) = memchr::memchr2(b'<', b'&', content_slice) {
                     if rel > 0
                         && content_slice[rel..].starts_with(b"</title>")
@@ -1806,43 +1757,31 @@ impl<R: Read> FastXmltvScanner<R> {
                         self.pos = content_start + rel + 8;
                         if !trimmed.is_empty() {
                             let title = trimmed.to_string();
-                            if !self.skip_element_fast(
-                                b"programme",
-                                &finders.end_programme,
-                                &finders.open_programme,
-                                finders,
-                            )? {
+                            if !self.skip_element(b"programme", stack)? {
                                 return Ok(None);
                             }
                             return Ok(Some(Some(title)));
                         }
-                    } else if rel == 0 && content_slice.starts_with(b"<![CDATA[") {
-                        // Case 2: single CDATA title followed directly by `</title>`.
-                        if let Some(cdata_rel) = finders.cdata_end.find(&content_slice[9..]) {
-                            let after_cdata = 9 + cdata_rel + 3;
-                            if content_slice[after_cdata..].starts_with(b"</title>")
-                                && memchr::memchr(b'\r', &content_slice[9..9 + cdata_rel]).is_none()
-                            {
-                                let raw_title = std::str::from_utf8(
-                                    &content_slice[9..9 + cdata_rel],
-                                )
+                    } else if rel == 0
+                        && content_slice.starts_with(b"<![CDATA[")
+                        && let Some(cdata_rel) = cdata_end.find(&content_slice[9..])
+                    {
+                        let after_cdata = 9 + cdata_rel + 3;
+                        if content_slice[after_cdata..].starts_with(b"</title>")
+                            && memchr::memchr(b'\r', &content_slice[9..9 + cdata_rel]).is_none()
+                        {
+                            let raw_title = std::str::from_utf8(&content_slice[9..9 + cdata_rel])
                                 .map_err(|error| {
-                                    AppError::Other(format!("Failed to parse XMLTV: {error}"))
-                                })?;
-                                let trimmed = raw_title.trim();
-                                self.pos = content_start + after_cdata + 8;
-                                if !trimmed.is_empty() {
-                                    let title = trimmed.to_string();
-                                    if !self.skip_element_fast(
-                                        b"programme",
-                                        &finders.end_programme,
-                                        &finders.open_programme,
-                                        finders,
-                                    )? {
-                                        return Ok(None);
-                                    }
-                                    return Ok(Some(Some(title)));
+                                AppError::Other(format!("Failed to parse XMLTV: {error}"))
+                            })?;
+                            let trimmed = raw_title.trim();
+                            self.pos = content_start + after_cdata + 8;
+                            if !trimmed.is_empty() {
+                                let title = trimmed.to_string();
+                                if !self.skip_element(b"programme", stack)? {
+                                    return Ok(None);
                                 }
+                                return Ok(Some(Some(title)));
                             }
                         }
                     }
@@ -1868,15 +1807,17 @@ impl<R: Read> FastXmltvScanner<R> {
                         .iter()
                         .position(|&b| is_xml_ws(b))
                         .unwrap_or(inner.len());
-                    let is_programme = &inner[..name_end] == b"programme";
-                    self.pos = end + 1;
-                    if is_programme {
-                        return Ok(Some(current_title));
+                    if &inner[..name_end] != b"programme" {
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: mismatched end tag".to_string(),
+                        ));
                     }
+                    self.pos = end + 1;
+                    return Ok(Some(current_title));
                 }
                 b'!' => {
                     self.pos += 2;
-                    if !self.skip_bang_markup()? {
+                    if !self.skip_bang_in_element()? {
                         return Ok(None);
                     }
                 }
@@ -1906,26 +1847,19 @@ impl<R: Read> FastXmltvScanner<R> {
                         continue;
                     }
                     if is_title {
-                        if !self.read_title_into(title_buf)? {
+                        if !self.read_title_into(title_buf, ref_buf, stack)? {
                             return Ok(None);
                         }
                         let trimmed = title_buf.trim();
                         if !trimmed.is_empty() {
                             current_title = Some(trimmed.to_string());
-                            // First non-empty title captured; skip all remaining siblings
-                            // (`<desc>`, `<category>`, `<icon>`, etc.) through `</programme>`.
-                            if !self.skip_element_fast(
-                                b"programme",
-                                &finders.end_programme,
-                                &finders.open_programme,
-                                finders,
-                            )? {
+                            if !self.skip_element(b"programme", stack)? {
                                 return Ok(None);
                             }
                             return Ok(Some(current_title));
                         }
                     } else if !child_name_scratch.is_empty()
-                        && !self.skip_element(&child_name_scratch)?
+                        && !self.skip_element(&child_name_scratch, stack)?
                     {
                         return Ok(None);
                     }
@@ -1939,10 +1873,13 @@ impl<R: Read> FastXmltvScanner<R> {
         kept: Option<(i64, Option<i64>)>,
         run: &mut ChannelRunState,
         title_buf: &mut String,
-        finders: &XmltvFinders<'_>,
+        ref_buf: &mut Vec<u8>,
+        stack: &mut TagStack,
+        cdata_end: &memchr::memmem::Finder<'_>,
     ) -> Result<bool, AppError> {
         if let Some((start_ts, stop_ts)) = kept {
-            let Some(title) = self.read_programme_title(title_buf, finders)? else {
+            let Some(title) = self.read_programme_title(title_buf, ref_buf, stack, cdata_end)?
+            else {
                 return Ok(false);
             };
             run.pending_items.push(EpgProgramme {
@@ -1954,12 +1891,7 @@ impl<R: Read> FastXmltvScanner<R> {
             });
             Ok(true)
         } else {
-            self.skip_element_fast(
-                b"programme",
-                &finders.end_programme,
-                &finders.open_programme,
-                finders,
-            )
+            self.skip_element(b"programme", stack)
         }
     }
 
@@ -1972,10 +1904,15 @@ impl<R: Read> FastXmltvScanner<R> {
         if self.buffered().starts_with(UTF8_BOM) {
             self.pos += UTF8_BOM.len();
         }
+        self.validated_end = self.pos;
+        self.validate_utf8_tail()
+            .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
 
-        let finders = XmltvFinders::new();
+        let cdata_end = memchr::memmem::Finder::new(b"]]>");
         let mut run = ChannelRunState::default();
+        let mut stack = TagStack::default();
         let mut title_buf = String::with_capacity(128);
+        let mut ref_buf: Vec<u8> = Vec::with_capacity(64);
         let mut child_name_scratch: Vec<u8> = Vec::new();
         let mut saw_xmltv_root = false;
         let mut closed_xmltv_root = false;
@@ -1997,7 +1934,14 @@ impl<R: Read> FastXmltvScanner<R> {
                     wanted,
                 )?;
                 self.pos = attrs.end + 1;
-                if !self.consume_programme_body(kept, &mut run, &mut title_buf, &finders)? {
+                if !self.consume_programme_body(
+                    kept,
+                    &mut run,
+                    &mut title_buf,
+                    &mut ref_buf,
+                    &mut stack,
+                    &cdata_end,
+                )? {
                     break;
                 }
                 continue;
@@ -2010,11 +1954,39 @@ impl<R: Read> FastXmltvScanner<R> {
             }
             match self.buf[self.pos + 1] {
                 b'!' => {
-                    self.pos += 2;
-                    if !self.skip_bang_markup()? {
-                        return Err(AppError::Other(
-                            "Failed to parse XMLTV: unclosed markup".to_string(),
-                        ));
+                    if self.ensure(4)? && &self.buf[self.pos..self.pos + 4] == b"<!--" {
+                        self.pos += 4;
+                        if !self.skip_until_3(b'-', b'>')? {
+                            return Err(AppError::Other(
+                                "Failed to parse XMLTV: unclosed comment".to_string(),
+                            ));
+                        }
+                    } else if !saw_xmltv_root {
+                        // Delegate DOCTYPE parsing (including internal subsets, comments,
+                        // and PIs with quotes or brackets) directly to quick_xml.
+                        let mut dtd_reader = Reader::from_reader(&mut *self);
+                        let mut dtd_buf = Vec::new();
+                        match dtd_reader.read_event_into(&mut dtd_buf) {
+                            Ok(Event::DocType(_)) => {}
+                            Ok(_) => {
+                                return Err(AppError::Other(
+                                    "Failed to parse XMLTV: invalid DOCTYPE declaration"
+                                        .to_string(),
+                                ));
+                            }
+                            Err(error) => {
+                                return Err(AppError::Other(format!(
+                                    "Failed to parse XMLTV: {error}"
+                                )));
+                            }
+                        }
+                    } else {
+                        self.pos += 2;
+                        if !self.skip_bang_in_element()? {
+                            return Err(AppError::Other(
+                                "Failed to parse XMLTV: unclosed markup".to_string(),
+                            ));
+                        }
                     }
                 }
                 b'?' => {
@@ -2034,11 +2006,14 @@ impl<R: Read> FastXmltvScanner<R> {
                         .unwrap_or(inner.len());
                     let is_tv = &inner[..name_end] == b"tv";
                     self.pos = end + 1;
-                    if is_tv && tv_depth > 0 {
-                        tv_depth -= 1;
-                        if tv_depth == 0 {
-                            closed_xmltv_root = true;
-                        }
+                    if !is_tv || tv_depth == 0 {
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: mismatched end tag".to_string(),
+                        ));
+                    }
+                    tv_depth -= 1;
+                    if tv_depth == 0 {
+                        closed_xmltv_root = true;
                     }
                 }
                 _ => {
@@ -2077,19 +2052,19 @@ impl<R: Read> FastXmltvScanner<R> {
                         let kept =
                             run.evaluate_programme(attrs.channel, attrs.start, attrs.stop, wanted)?;
                         self.pos = end + 1;
-                        if !self.consume_programme_body(kept, &mut run, &mut title_buf, &finders)? {
+                        if !self.consume_programme_body(
+                            kept,
+                            &mut run,
+                            &mut title_buf,
+                            &mut ref_buf,
+                            &mut stack,
+                            &cdata_end,
+                        )? {
                             break;
                         }
                     } else if tv_depth == 1 && tag_name == b"channel" {
                         self.pos = end + 1;
-                        if !self_closing
-                            && !self.skip_element_fast(
-                                b"channel",
-                                &finders.end_channel,
-                                &finders.open_channel,
-                                &finders,
-                            )?
-                        {
+                        if !self_closing && !self.skip_element(b"channel", &mut stack)? {
                             break;
                         }
                     } else if tag_name == b"tv" {
@@ -2103,7 +2078,7 @@ impl<R: Read> FastXmltvScanner<R> {
                         self.pos = end + 1;
                         if !self_closing
                             && !child_name_scratch.is_empty()
-                            && !self.skip_element(&child_name_scratch)?
+                            && !self.skip_element(&child_name_scratch, &mut stack)?
                         {
                             break;
                         }
@@ -2136,6 +2111,36 @@ impl<R: Read> FastXmltvScanner<R> {
             }
         }
         Ok(())
+    }
+}
+
+impl<R: Read> Read for FastXmltvScanner<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: Read> BufRead for FastXmltvScanner<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.pos >= self.validated_end {
+            if self.eof {
+                self.validate_utf8_tail()?;
+                return Ok(&[]);
+            }
+            self.refill_io()?;
+        }
+        Ok(&self.buf[self.pos..self.validated_end])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos += amt;
     }
 }
 
@@ -2224,26 +2229,18 @@ pub fn parse_xmltv_into_with_source<R: Read>(
 ) -> Result<(), AppError> {
     let mut scanner = FastXmltvScanner::new(source)
         .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
-    let detected = detect_xml_prefix_encoding(scanner.buffered());
-    match detected {
+    match detect_xml_prefix_encoding(scanner.buffered()) {
         DetectedXmlEncoding::Utf8 => scanner.parse(wanted, source_identity, index),
-        DetectedXmlEncoding::Utf16 | DetectedXmlEncoding::Fallback => {
-            // DecodingReader transcodes non-UTF-8 guides (e.g. windows-1252, UTF-16) to UTF-8.
+        DetectedXmlEncoding::Utf16 => {
+            // DecodingReader auto-detects UTF-16 LE/BE from the BOM or byte pattern.
             let chained = scanner.into_prefix_reader();
             let buffered = BufReader::with_capacity(EPG_READ_BUF_CAPACITY, chained);
             let mut reader = Reader::from_reader(DecodingReader::new(buffered));
-            let allow_decl_override = matches!(detected, DetectedXmlEncoding::Fallback);
-            parse_xmltv_with_decoding_reader(
-                &mut reader,
-                allow_decl_override,
-                wanted,
-                source_identity,
-                index,
-            )
+            parse_xmltv_with_decoding_reader(&mut reader, wanted, source_identity, index)
         }
         DetectedXmlEncoding::NonUtf8AsciiCompat(decl_start, decl_end) => {
             // Pre-apply the declared ASCII-compatible encoding before any reads so
-            // declarations longer than DecodingReader's 64-byte prefix never panic.
+            // long or short-chunked declarations never panic in `set_encoding()`.
             let decl_bytes = scanner.buffered()[decl_start..decl_end].to_vec();
             let chained = scanner.into_prefix_reader();
             let buffered = BufReader::with_capacity(EPG_READ_BUF_CAPACITY, chained);
@@ -2256,14 +2253,16 @@ pub fn parse_xmltv_into_with_source<R: Read>(
                 decoding.set_encoding(encoding);
             }
             let mut reader = Reader::from_reader(decoding);
-            parse_xmltv_with_decoding_reader(&mut reader, false, wanted, source_identity, index)
+            parse_xmltv_with_decoding_reader(&mut reader, wanted, source_identity, index)
         }
+        DetectedXmlEncoding::DeclTooLongOrUnclosed => Err(AppError::Other(
+            "Failed to parse XMLTV: unclosed or oversized XML declaration".to_string(),
+        )),
     }
 }
 
 fn parse_xmltv_with_decoding_reader<R: Read>(
     reader: &mut Reader<DecodingReader<BufReader<R>>>,
-    allow_decl_override: bool,
     wanted: &HashSet<String>,
     source_identity: &str,
     index: &mut EpgIndex,
@@ -2285,15 +2284,8 @@ fn parse_xmltv_with_decoding_reader<R: Read>(
     loop {
         buffer.clear();
         match reader.read_event_into(&mut buffer) {
-            Ok(Event::Decl(declaration)) => {
-                // Never override a BOM-detected UTF-16 encoding (e.g. `encoding="UTF-16"`
-                // maps to UTF-16LE in encoding_rs and would corrupt or panic on UTF-16BE).
-                if allow_decl_override
-                    && !reader.get_ref().encoding().name().starts_with("UTF-16")
-                    && let Some(encoding) = declaration.encoder()
-                {
-                    reader.get_mut().set_encoding(encoding);
-                }
+            Ok(Event::Decl(_)) => {
+                // Encoding was already detected and configured before reading started.
             }
             Ok(Event::Start(element)) => {
                 let tag_name = element.name();
@@ -2571,7 +2563,9 @@ pub async fn prepare_epg_cache_dir(cache_dir: &Path) -> Result<(), AppError> {
     .map_err(|error| AppError::Other(format!("EPG cache setup task failed: {error}")))?
 }
 
-fn prune_epg_cache_keeping(cache_dir: &Path, keep: &HashSet<PathBuf>, max_bytes: u64) {
+pub(crate) const EPG_CACHE_MAX_BYTES_LIMIT: u64 = EPG_CACHE_MAX_BYTES;
+
+fn prune_epg_cache_with_limit(cache_dir: &Path, keep: Option<&Path>, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(cache_dir) else {
         return;
     };
@@ -2580,7 +2574,10 @@ fn prune_epg_cache_keeping(cache_dir: &Path, keep: &HashSet<PathBuf>, max_bytes:
         .filter_map(|entry| {
             let path = entry.path();
             let name = path.file_name()?.to_str()?;
-            if keep.contains(&path) || !name.starts_with("epg-") || !name.ends_with(".bin") {
+            if keep.is_some_and(|k| path == k)
+                || !name.starts_with("epg-")
+                || !name.ends_with(".bin")
+            {
                 return None;
             }
             let metadata = entry.metadata().ok()?;
@@ -2594,7 +2591,7 @@ fn prune_epg_cache_keeping(cache_dir: &Path, keep: &HashSet<PathBuf>, max_bytes:
         })
         .collect::<Vec<_>>();
     let mut total_bytes = cached.iter().map(|(_, size, _)| size).sum::<u64>();
-    for kept in keep {
+    if let Some(kept) = keep {
         total_bytes += std::fs::metadata(kept)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
@@ -2614,14 +2611,17 @@ fn prune_epg_cache_keeping(cache_dir: &Path, keep: &HashSet<PathBuf>, max_bytes:
 
 #[cfg(test)]
 fn prune_epg_cache(cache_dir: &Path, keep: &Path, max_bytes: u64) {
-    let keep_set = HashSet::from([keep.to_path_buf()]);
-    prune_epg_cache_keeping(cache_dir, &keep_set, max_bytes);
+    prune_epg_cache_with_limit(cache_dir, Some(keep), max_bytes);
 }
 
-pub async fn prune_epg_cache_async(cache_dir: &Path, keep: HashSet<PathBuf>) {
+pub(crate) async fn prune_epg_cache_async_with_limit(
+    cache_dir: &Path,
+    keep: Option<PathBuf>,
+    max_bytes: u64,
+) {
     let dir = cache_dir.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || {
-        prune_epg_cache_keeping(&dir, &keep, EPG_CACHE_MAX_BYTES);
+        prune_epg_cache_with_limit(&dir, keep.as_deref(), max_bytes);
     })
     .await;
 }
@@ -2738,8 +2738,8 @@ pub async fn download_epg_source(
     )
     .await?;
     if downloaded_fresh {
-        let keep = HashSet::from([target.clone()]);
-        prune_epg_cache_async(cache_dir, keep).await;
+        prune_epg_cache_async_with_limit(cache_dir, Some(target.clone()), EPG_CACHE_MAX_BYTES)
+            .await;
     }
     Ok(target)
 }
@@ -3511,5 +3511,208 @@ mod tests {
         )
         .expect_err("cancelled stream must fail");
         assert!(error.to_string().contains("superseded"));
+    }
+
+    #[test]
+    fn rejects_mismatched_and_unclosed_nested_tags_while_skipping() {
+        let wanted = HashSet::from(["ch1".to_string()]);
+        let cases = [
+            // Unclosed <desc> after <title> inside wanted <programme>
+            r#"<tv><programme start="20260828200000" stop="20260828210000" channel="ch1"><title>OK</title><desc>unclosed</programme></tv>"#,
+            // Mismatched nested tags inside skipped unwanted <programme>
+            r#"<tv><programme start="20260828200000" stop="20260828210000" channel="skip"><desc><a></b></desc></programme></tv>"#,
+            // Unclosed child tag inside skipped <channel>
+            r#"<tv><channel id="1"><display-name>unclosed</channel></tv>"#,
+            // Unclosed nested tag inside <title>
+            r#"<tv><programme start="20260828200000" stop="20260828210000" channel="ch1"><title>A<b>B</title></programme></tv>"#,
+        ];
+        for (i, xml) in cases.iter().enumerate() {
+            let mut index = EpgIndex::default();
+            parse_xmltv_into(xml.as_bytes(), &wanted, &mut index)
+                .expect_err(&format!("case {i} must reject malformed nested tags"));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_in_skipped_subtrees_and_handles_split_multibyte_utf8() {
+        let wanted = HashSet::from(["ch1".to_string()]);
+
+        // Invalid UTF-8 inside skipped <desc> of unwanted programme.
+        let mut bad_desc = Vec::new();
+        bad_desc.extend_from_slice(
+            br#"<tv><programme start="20260828200000" stop="20260828210000" channel="skip"><desc>bad"#,
+        );
+        bad_desc.push(0xFF);
+        bad_desc.extend_from_slice(b"</desc></programme></tv>");
+        let mut index = EpgIndex::default();
+        parse_xmltv_into(bad_desc.as_slice(), &wanted, &mut index)
+            .expect_err("invalid UTF-8 in skipped <desc> must fail");
+
+        // Invalid UTF-8 inside skipped <channel>.
+        let mut bad_channel = Vec::new();
+        bad_channel.extend_from_slice(br#"<tv><channel id="1"><display-name>"#);
+        bad_channel.push(0xFE);
+        bad_channel.extend_from_slice(b"</display-name></channel></tv>");
+        let mut index = EpgIndex::default();
+        parse_xmltv_into(bad_channel.as_slice(), &wanted, &mut index)
+            .expect_err("invalid UTF-8 in skipped <channel> must fail");
+
+        // Truncated trailing UTF-8 sequence at EOF.
+        let mut truncated_eof = b"<tv></tv>".to_vec();
+        truncated_eof.push(0xC3);
+        let mut index = EpgIndex::default();
+        parse_xmltv_into(truncated_eof.as_slice(), &wanted, &mut index)
+            .expect_err("truncated UTF-8 at EOF must fail");
+
+        // Valid 2-, 3-, and 4-byte UTF-8 characters split 1 byte at a time.
+        let valid = concat!(
+            "<tv>",
+            "<programme start=\"20260828190000\" stop=\"20260828200000\" channel=\"skip\">",
+            "<desc>Café €10 🎬</desc></programme>",
+            "<programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\">",
+            "<title>Café €10 🎬</title><desc>Ignored 📺</desc></programme>",
+            "</tv>"
+        );
+        let mut index = EpgIndex::default();
+        parse_xmltv_into(
+            ChunkedReader {
+                data: valid.as_bytes(),
+                pos: 0,
+                chunk_size: 1,
+            },
+            &wanted,
+            &mut index,
+        )
+        .expect("split multi-byte UTF-8 must parse");
+        assert_eq!(
+            index.programmes_for("ch1", 0, i64::MAX)[0].title,
+            "Café €10 🎬"
+        );
+    }
+
+    #[test]
+    fn accepts_doctype_with_apostrophe_and_brackets_in_comments_and_pis() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!DOCTYPE tv [\n",
+            "  <!-- don't [ break on comment brackets or quotes -->\n",
+            "  <?pi [ ' ?>\n",
+            "  <!ELEMENT tv ANY>\n",
+            "]>\n",
+            "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\">",
+            "<title>After DOCTYPE</title></programme></tv>"
+        );
+        let wanted = HashSet::from(["ch1".to_string()]);
+        for chunk_size in [1usize, 13, xml.len()] {
+            let mut index = EpgIndex::default();
+            parse_xmltv_into(
+                ChunkedReader {
+                    data: xml.as_bytes(),
+                    pos: 0,
+                    chunk_size,
+                },
+                &wanted,
+                &mut index,
+            )
+            .unwrap_or_else(|e| panic!("DOCTYPE failed at chunk_size={chunk_size}: {e}"));
+            assert_eq!(
+                index.programmes_for("ch1", 0, i64::MAX)[0].title,
+                "After DOCTYPE"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_channel_attribute_matches_quick_xml_and_avoids_quadratic_stall() {
+        let malformed = r#"<tv><programme start="20260828200000" stop="20260828210000" channel="A&B"><title>Bad Attr</title></programme></tv>"#;
+        let mut index = EpgIndex::default();
+        parse_xmltv_into(
+            malformed.as_bytes(),
+            &HashSet::from(["A&B".to_string()]),
+            &mut index,
+        )
+        .expect("malformed attribute should parse cleanly");
+        assert_eq!(
+            index.programme_count(),
+            0,
+            "quick_xml normalizes malformed attribute to empty string, not literal A&B"
+        );
+
+        let mut unfiltered = EpgIndex::default();
+        parse_xmltv_into(malformed.as_bytes(), &HashSet::new(), &mut unfiltered)
+            .expect("unfiltered parse should match quick_xml fallback");
+        assert_eq!(unfiltered.programmes_for("", 0, i64::MAX).len(), 1);
+
+        // Many bare ampersands in an attribute must finish linearly without stalling.
+        let many_amps = format!(
+            "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"{}\"><title>Amp</title></programme></tv>",
+            "&".repeat(20_000)
+        );
+        let mut amp_index = EpgIndex::default();
+        parse_xmltv_into(
+            many_amps.as_bytes(),
+            &HashSet::from(["other".to_string()]),
+            &mut amp_index,
+        )
+        .expect("many bare ampersands should parse linearly");
+        assert_eq!(amp_index.programme_count(), 0);
+    }
+
+    #[test]
+    fn handles_long_chunked_windows_1252_decl_and_rejects_oversized_decl() {
+        let mut long_decl = b"<?xml version=\"1.0\"".to_vec();
+        long_decl.extend(std::iter::repeat_n(b' ', 340));
+        long_decl.extend_from_slice(
+            b"encoding=\"windows-1252\"?><tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"caf\xe9\"><title>Caf\xe9 Chunked</title></programme></tv>",
+        );
+        let wanted = HashSet::from(["café".to_string()]);
+        let mut index = EpgIndex::default();
+        parse_xmltv_into(
+            ChunkedReader {
+                data: &long_decl,
+                pos: 0,
+                chunk_size: 1,
+            },
+            &wanted,
+            &mut index,
+        )
+        .expect("long 1-byte-chunked windows-1252 declaration must parse without panicking");
+        assert_eq!(
+            index.programmes_for("café", 0, i64::MAX)[0].title,
+            "Café Chunked"
+        );
+
+        // Oversized (> MAX_XML_DECL_PROBE_LEN) declaration must return a clean error, not panic.
+        let mut oversized = b"<?xml version=\"1.0\"".to_vec();
+        oversized.extend(std::iter::repeat_n(b' ', MAX_XML_DECL_PROBE_LEN + 64));
+        oversized.extend_from_slice(b"encoding=\"windows-1252\"?><tv/>");
+        let mut oversized_index = EpgIndex::default();
+        let err = parse_xmltv_into(oversized.as_slice(), &wanted, &mut oversized_index)
+            .expect_err("oversized declaration must fail cleanly");
+        assert!(err.to_string().contains("XML declaration"));
+    }
+
+    #[test]
+    fn resolves_long_zero_padded_numeric_char_refs_in_titles() {
+        let xml = format!(
+            "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>&#{}65; &#x{}42;</title></programme></tv>",
+            "0".repeat(80),
+            "0".repeat(80),
+        );
+        let wanted = HashSet::from(["ch1".to_string()]);
+        for chunk_size in [1usize, 17, xml.len()] {
+            let mut index = EpgIndex::default();
+            parse_xmltv_into(
+                ChunkedReader {
+                    data: xml.as_bytes(),
+                    pos: 0,
+                    chunk_size,
+                },
+                &wanted,
+                &mut index,
+            )
+            .unwrap_or_else(|e| panic!("long char ref failed at chunk_size={chunk_size}: {e}"));
+            assert_eq!(index.programmes_for("ch1", 0, i64::MAX)[0].title, "A B");
+        }
     }
 }
