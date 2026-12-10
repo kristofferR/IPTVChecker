@@ -1,7 +1,8 @@
 import { FolderOpen, Loader2 } from "lucide-react";
 import { useMemo } from "react";
-import { formatCount, getFormatLocale, type MessageKey, t, tRich } from "../i18n";
+import { formatCount, type MessageKey, t, tRich } from "../i18n";
 import { translateReason } from "../i18n/reasons";
+import { formatNumber } from "../lib/format";
 import { recentTitle, recentValueLabel } from "../lib/recentPlaylists";
 import { savedPlaylistSecondaryLabel } from "../lib/savedPlaylists";
 import type { PlaylistLoadProgress, RecentPlaylistEntry, SavedPlaylistEntry } from "../lib/types";
@@ -18,10 +19,10 @@ const LOAD_STAGE_KEYS = {
 } as const satisfies Record<PlaylistLoadProgress["stage"], MessageKey>;
 
 function formatMegabytes(bytes: number): string {
-  return new Intl.NumberFormat(getFormatLocale(), {
+  return formatNumber(bytes / (1024 * 1024), {
     minimumFractionDigits: 1,
     maximumFractionDigits: 1,
-  }).format(bytes / (1024 * 1024));
+  });
 }
 
 interface StartScreenProps {

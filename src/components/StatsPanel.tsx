@@ -1,5 +1,5 @@
 import { memo, type ReactNode, startTransition, useDeferredValue, useMemo } from "react";
-import { formatCount, getFormatLocale, t } from "../i18n";
+import { formatCount, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
 import { archiveVerdict } from "../lib/archiveVerification";
 import { computeCatchupScore, withCatchupScore } from "../lib/catchupScore";
@@ -10,6 +10,7 @@ import {
   matchesDispatcharrChannel,
 } from "../lib/dispatcharr";
 import { filterResultsShared, isCatchupStatusFilter } from "../lib/filters";
+import { formatNumber } from "../lib/format";
 import type { Channel } from "../lib/types";
 import { useAppStore } from "../store";
 import {
@@ -146,7 +147,7 @@ export const StatsPanel = memo(function StatsPanel() {
       summary.playlist_score,
       computeCatchupScore(resultChunks, archiveProbes),
     );
-  }, [summary?.playlist_score, resultChunks, archiveProbes]);
+  }, [summary, resultChunks, archiveProbes]);
 
   // Dispatcharr channels count once, matching the status filter's counts.
   const catchupChannels = useMemo(
@@ -156,13 +157,61 @@ export const StatsPanel = memo(function StatsPanel() {
       ) ?? null,
     [dispatcharrView, archiveProbes],
   );
-  const catchupCount = useMemo(
-    () => catchupChannels?.length ?? channels.filter(hasArchive).length,
-    [catchupChannels, channels],
-  );
+  const catchupCount = catchupChannels ? catchupChannels.length : statusCounts.catchup;
+
+  const verdictTally = useMemo(() => {
+    if (catchupChannels) {
+      let real = 0;
+      let shallower = 0;
+      let fake = 0;
+      let untested = 0;
+      for (let i = 0; i < catchupChannels.length; i += 1) {
+        const channel = catchupChannels[i];
+        if (matchesDispatcharrChannel(channel, "catchup_real", archiveProbes)) {
+          real += 1;
+        } else if (matchesDispatcharrChannel(channel, "catchup_shallower", archiveProbes)) {
+          shallower += 1;
+        } else if (matchesDispatcharrChannel(channel, "catchup_fake", archiveProbes)) {
+          fake += 1;
+        } else if (matchesDispatcharrChannel(channel, "catchup_untested", archiveProbes)) {
+          untested += 1;
+        }
+      }
+      return { real, shallower, fake, untested, tested: real + shallower + fake };
+    }
+    if (statusCounts.catchup === 0) {
+      return { real: 0, shallower: 0, fake: 0, untested: 0, tested: 0 };
+    }
+    let hasProbeKeys = false;
+    for (const _key in archiveProbes) {
+      hasProbeKeys = true;
+      break;
+    }
+    if (!hasProbeKeys) {
+      return { real: 0, shallower: 0, fake: 0, untested: statusCounts.catchup, tested: 0 };
+    }
+    let real = 0;
+    let shallower = 0;
+    let fake = 0;
+    let untested = 0;
+    for (let i = 0; i < channels.length; i += 1) {
+      const channel = channels[i];
+      if (!hasArchive(channel)) continue;
+      const verdict = archiveVerdict(channel, archiveProbes[channel.index]);
+      if (verdict === "verified") real += 1;
+      else if (verdict === "shallower") shallower += 1;
+      else if (verdict === "fake") fake += 1;
+      else untested += 1;
+    }
+    return { real, shallower, fake, untested, tested: real + shallower + fake };
+  }, [catchupChannels, channels, archiveProbes, statusCounts.catchup]);
+
   const visibleCatchupCount = useMemo(() => {
+    if (catchupCount === 0 || verdictTally.tested > 0) {
+      return 0;
+    }
     if (dispatcharrView) {
-      return filterDispatcharrPrimaries(
+      const primaries = filterDispatcharrPrimaries(
         dispatcharrView,
         search,
         groupFilter,
@@ -170,10 +219,15 @@ export const StatsPanel = memo(function StatsPanel() {
         duplicateIndices,
         separatePlaceholder,
         archiveProbes,
-      ).filter((primary) => {
-        const channel = dispatcharrView.byPrimaryIndex.get(primary.index);
-        return channel != null && matchesDispatcharrChannel(channel, "catchup", archiveProbes);
-      }).length;
+      );
+      let visible = 0;
+      for (let i = 0; i < primaries.length; i += 1) {
+        const channel = dispatcharrView.byPrimaryIndex.get(primaries[i].index);
+        if (channel != null && matchesDispatcharrChannel(channel, "catchup", archiveProbes)) {
+          visible += 1;
+        }
+      }
+      return visible;
     }
     if (
       search.trim().length === 0 &&
@@ -182,7 +236,7 @@ export const StatsPanel = memo(function StatsPanel() {
     ) {
       return statusCounts.catchup;
     }
-    return filterResultsShared(
+    const filtered = filterResultsShared(
       resultChunks,
       search,
       groupFilter,
@@ -190,8 +244,15 @@ export const StatsPanel = memo(function StatsPanel() {
       duplicateIndices,
       separatePlaceholder,
       archiveProbes,
-    ).filter(hasArchive).length;
+    );
+    let visible = 0;
+    for (let i = 0; i < filtered.length; i += 1) {
+      if (hasArchive(filtered[i])) visible += 1;
+    }
+    return visible;
   }, [
+    catchupCount,
+    verdictTally.tested,
     dispatcharrView,
     resultChunks,
     statusCounts.catchup,
@@ -202,32 +263,6 @@ export const StatsPanel = memo(function StatsPanel() {
     separatePlaceholder,
     archiveProbes,
   ]);
-  const verdictTally = useMemo(() => {
-    if (catchupChannels) {
-      const count = (filter: string) =>
-        catchupChannels.filter((channel) =>
-          matchesDispatcharrChannel(channel, filter, archiveProbes),
-        ).length;
-      const real = count("catchup_real");
-      const shallower = count("catchup_shallower");
-      const fake = count("catchup_fake");
-      const untested = count("catchup_untested");
-      return { real, shallower, fake, untested, tested: real + shallower + fake };
-    }
-    let real = 0;
-    let shallower = 0;
-    let fake = 0;
-    let untested = 0;
-    for (const channel of channels) {
-      if (!hasArchive(channel)) continue;
-      const verdict = archiveVerdict(channel, archiveProbes[channel.index]);
-      if (verdict === "verified") real += 1;
-      else if (verdict === "shallower") shallower += 1;
-      else if (verdict === "fake") fake += 1;
-      else untested += 1;
-    }
-    return { real, shallower, fake, untested, tested: real + shallower + fake };
-  }, [catchupChannels, channels, archiveProbes]);
 
   const selectedCatchupCount = useMemo(() => {
     if (selectedChannelIndices.length < 2) return 0;
@@ -256,6 +291,14 @@ export const StatsPanel = memo(function StatsPanel() {
             visible: formatCount(visibleCatchupCount),
             count: catchupCount,
           });
+  function handleStatusChange(value: string) {
+    startTransition(() => setStatusFilter(value));
+  }
+
+  function toggleFilter(value: string) {
+    handleStatusChange(statusFilter === value ? "all" : value);
+  }
+
   // Before verification the pill toggles the catch-up filter; after it, clicks
   // cycle through the real and fake verdicts.
   const cycleCatchupFilter = () => {
@@ -279,14 +322,6 @@ export const StatsPanel = memo(function StatsPanel() {
     effectiveMislabeledCount > 0 ||
     duplicateCount > 0 ||
     showSelectionInfo;
-
-  function handleStatusChange(value: string) {
-    startTransition(() => setStatusFilter(value));
-  }
-
-  function toggleFilter(value: string) {
-    handleStatusChange(statusFilter === value ? "all" : value);
-  }
 
   return (
     <div className="flex items-center gap-2 px-4 py-1.5 border-t border-border-app bg-panel-subtle glass-material select-none">
@@ -395,7 +430,7 @@ export const StatsPanel = memo(function StatsPanel() {
         <Pill
           icon={null}
           label={t("stats.score", {
-            score: displayScore.overall.toLocaleString(getFormatLocale(), {
+            score: formatNumber(displayScore.overall, {
               minimumFractionDigits: 1,
               maximumFractionDigits: 1,
             }),

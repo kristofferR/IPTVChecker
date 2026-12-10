@@ -2,7 +2,7 @@ import { CircleAlert, Download, ExternalLink, Info, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import type { ResultChunks } from "../hooks/useScan.helpers";
 import { dismissUpdateNotice } from "../hooks/useUpdateCheck";
-import { formatCount, getFormatLocale, isolateLtr, t } from "../i18n";
+import { formatCount, isolateLtr, t } from "../i18n";
 import { type ArchiveDownload, cancelArchiveDownload } from "../lib/archiveDownload";
 import {
   type DownAccount,
@@ -13,7 +13,7 @@ import {
   saveAccountServers,
 } from "../lib/dispatcharr";
 import { errorToString } from "../lib/errors";
-import { formatBytes } from "../lib/format";
+import { formatBytes, formatNumber } from "../lib/format";
 import { logger } from "../lib/logger";
 import { normalizeXtreamServer } from "../lib/savedPlaylists";
 import { isScanActive } from "../lib/scanState";
@@ -138,13 +138,16 @@ function xtreamAccountMessage(account: XtreamAccountInfo): string | null {
  *  the source is opened again. */
 function XtreamAccountBanner() {
   const account = useAppStore((s) => s.playlist?.xtream_account_info ?? null);
-  const resultChunks = useAppStore((s) => s.resultChunks);
-  const scanning = useAppStore((s) => isScanActive(s.scanState));
-  const [dismissed, setDismissed] = useState<XtreamAccountInfo | null>(null);
   const unusable = account != null && isUnusableAccount(account.state);
+  // Gate resultChunks subscription while scanning or when account is usable
+  // so scan flushes never re-render this banner unnecessarily.
+  const resultChunks = useAppStore((s) =>
+    unusable && !isScanActive(s.scanState) ? s.resultChunks : null,
+  );
+  const [dismissed, setDismissed] = useState<XtreamAccountInfo | null>(null);
   const refusals = useMemo(
-    () => (unusable && !scanning ? countRefusedChannels(resultChunks) : null),
-    [unusable, scanning, resultChunks],
+    () => (unusable && resultChunks ? countRefusedChannels(resultChunks) : null),
+    [unusable, resultChunks],
   );
   const message = account && dismissed !== account ? xtreamAccountMessage(account) : null;
   if (!account || !message) return null;
@@ -372,16 +375,20 @@ function DispatcharrProviderDownBanners({
   onRescan: (indices: number[]) => void;
   onReload: () => void;
 }) {
-  const resultChunks = useAppStore((s) => s.resultChunks);
-  const orders = useAppStore((s) => s.dispatcharrOrders);
-  const scanning = useAppStore((s) => isScanActive(s.scanState));
-  const view = useMemo(() => getDispatcharrView(resultChunks, orders), [resultChunks, orders]);
+  // Gate resultChunks/orders subscriptions while scanning: this banner renders
+  // null during scans, so subscribing unconditionally would recompute on every flush.
+  const resultChunks = useAppStore((s) => (isScanActive(s.scanState) ? null : s.resultChunks));
+  const orders = useAppStore((s) => (isScanActive(s.scanState) ? null : s.dispatcharrOrders));
+  const view = useMemo(
+    () => (resultChunks && orders ? getDispatcharrView(resultChunks, orders) : null),
+    [resultChunks, orders],
+  );
   // Dismissed for this set of results; a new scan brings a notice back.
   const [dismissed, setDismissed] = useState<{ results: ResultChunks | null; ids: number[] }>({
     results: null,
     ids: [],
   });
-  if (scanning || !view) return null;
+  if (!resultChunks || !view) return null;
   const hidden = dismissed.results === resultChunks ? dismissed.ids : [];
   return view.downAccounts
     .filter((account) => !hidden.includes(account.accountId))
@@ -439,8 +446,7 @@ function ArchiveDownloadBanner({ download }: { download: ArchiveDownload }) {
           <div className="h-full bg-violet-400 rounded-full" style={{ width: `${percent}%` }} />
         </div>
         <span className="tabular-nums shrink-0 text-violet-200">
-          {new Intl.NumberFormat(getFormatLocale(), { style: "percent" }).format(percent / 100)} ·{" "}
-          {formatBytes(download.bytes)}
+          {formatNumber(percent / 100, { style: "percent" })} · {formatBytes(download.bytes)}
         </span>
         <button
           onClick={() => void cancelArchiveDownload(download.id)}

@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from "react";
-import { formatCount, getFormatLocale, t } from "../i18n";
+import { formatCount, t } from "../i18n";
 import { cancelArchiveVerification } from "../lib/archiveVerifyRun";
+import { formatNumber } from "../lib/format";
 import { useAppStore } from "../store";
 
 function formatEta(seconds: number): string {
@@ -16,10 +17,10 @@ function formatEta(seconds: number): string {
 
 function formatRate(perMinute: number): string {
   const digits = perMinute >= 10 ? 0 : 1;
-  return new Intl.NumberFormat(getFormatLocale(), {
+  return formatNumber(perMinute, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
-  }).format(perMinute);
+  });
 }
 
 /** Progress row for a catch-up verification run, in the scan bar's slot. */
@@ -45,9 +46,7 @@ export const ArchiveVerifyBar = memo(function ArchiveVerifyBar() {
           rate: formatRate(perMinute),
           eta: formatEta(etaS ?? 0),
         });
-  const percentLabel = new Intl.NumberFormat(getFormatLocale(), { style: "percent" }).format(
-    percent / 100,
-  );
+  const percentLabel = formatNumber(percent / 100, { style: "percent" });
 
   return (
     <div className="px-4 py-2 border-t border-border-app bg-panel-subtle glass-material">

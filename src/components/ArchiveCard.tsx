@@ -2,7 +2,7 @@ import { ChevronRight, CircleCheck, CircleX, LoaderCircle, Play } from "lucide-r
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useDisclosure } from "../hooks/useDisclosure";
 import type { ArchivePlayOptions, ArchiveSession } from "../hooks/useStreamPlayer";
-import { formatCount, getFormatLocale, t } from "../i18n";
+import { formatCount, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
 import { archivePickerDefault, archiveTitle, hasArchive, MAX_CATCHUP_DAYS } from "../lib/archive";
 import type { ArchiveProbeOutcome } from "../lib/archiveProbe";
@@ -16,7 +16,7 @@ import { ensureEpgLoaded, epgSourcesFor } from "../lib/epgLoader";
 import { isSingleConnectionPlaylist } from "../lib/playback";
 import { isScanActive } from "../lib/scanState";
 import { getEpgProgrammes } from "../lib/tauri";
-import { dayLabel } from "../lib/timeFormat";
+import { dayLabel, timeLabel } from "../lib/timeFormat";
 import type { ChannelResult, EpgProgramme } from "../lib/types";
 import { useAppStore } from "../store";
 
@@ -31,13 +31,6 @@ interface ArchiveCardProps {
 // catch-up channel's card opens, once per playlist, sources, and indexed IDs.
 
 const MAX_RENDERED_PROGRAMMES = 2_000;
-
-function timeLabel(epochS: number): string {
-  return new Date(epochS * 1000).toLocaleTimeString(getFormatLocale(), {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 /** Probe point name; derived from depth so the stored label stays a stable key. */
 function outcomePointLabel(outcome: ArchiveProbeOutcome): string {
@@ -300,6 +293,7 @@ export function ArchiveCard({
     const nowEpochS = Math.floor(now.getTime() / 1000);
     const retentionStartEpochS = nowEpochS - depthDays * 86_400;
     const groups: Array<{ label: string; entries: EpgProgramme[] }> = [];
+    const groupsByLabel = new Map<string, { label: string; entries: EpgProgramme[] }>();
     const visibleProgrammes = programmes
       .filter(
         (programme) => programme.start >= retentionStartEpochS && programme.start <= nowEpochS,
@@ -308,11 +302,13 @@ export function ArchiveCard({
     // Newest day first, programmes within a day in airing order.
     for (const programme of visibleProgrammes) {
       const label = dayLabel(programme.start, now);
-      const group = groups.find((candidate) => candidate.label === label);
+      let group = groupsByLabel.get(label);
       if (group) {
         group.entries.push(programme);
       } else {
-        groups.push({ label, entries: [programme] });
+        group = { label, entries: [programme] };
+        groupsByLabel.set(label, group);
+        groups.push(group);
       }
     }
     groups.reverse();
