@@ -2941,12 +2941,10 @@ mod tests {
     async fn fetch_streams_by_ids_avoids_head_of_line_blocking_and_fails_fast() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let chunk9_started = Arc::new(tokio::sync::Notify::new());
+        let chunk9_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let release_chunk1 = Arc::new(tokio::sync::Notify::new());
-        let chunk10_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let chunk9_started_srv = Arc::clone(&chunk9_started);
         let release_chunk1_srv = Arc::clone(&release_chunk1);
-        let chunk10_seen_srv = Arc::clone(&chunk10_seen);
 
         let server = tokio::spawn(async move {
             loop {
@@ -2955,7 +2953,6 @@ mod tests {
                 };
                 let chunk9_started = Arc::clone(&chunk9_started_srv);
                 let release_chunk1 = Arc::clone(&release_chunk1_srv);
-                let chunk10_seen = Arc::clone(&chunk10_seen_srv);
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -3008,13 +3005,15 @@ mod tests {
                     }
                     if first_id == 4001 {
                         // Chunk 9 (index 8): only starts if chunk 1 didn't head-of-line block.
-                        chunk9_started.notify_one();
-                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+                        chunk9_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let body = "chunk-9-missing-bulk-endpoint";
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
                         let _ = socket.write_all(resp.as_bytes()).await;
                         return;
-                    }
-                    if first_id == 4501 {
-                        chunk10_seen.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     let items: Vec<Value> = ids
                         .into_iter()
@@ -3050,10 +3049,16 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(3), client.fetch_streams_by_ids(&ids))
                 .await
                 .expect("error on chunk 9 must return promptly while chunk 1 is still pending");
-        assert!(result.is_err());
+        let err = result.expect_err("chunk 9 404 must fail the bulk lookup");
+        assert!(
+            chunk9_started.load(std::sync::atomic::Ordering::SeqCst),
+            "chunk 9 must have started while chunk 1 remained blocked"
+        );
+        assert!(
+            err.to_string().contains("chunk-9-missing-bulk-endpoint"),
+            "expected chunk 9's unique 404 response body in error, got: {err}"
+        );
         release_chunk1.notify_waiters();
         server.abort();
-        // Chunk 9 ran (otherwise fetch would have timed out waiting on chunk 1).
-        let _ = chunk10_seen;
     }
 }
