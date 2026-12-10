@@ -9,6 +9,7 @@ import {
   archiveVerdict,
   verifyChannelArchive,
 } from "./archiveVerification";
+import { hasPendingExternalLaunch } from "./externalPlayback";
 import { isSingleConnectionPlaylist } from "./playbackMeta";
 import { isScanActive } from "./scanState";
 import type { ChannelResult } from "./types";
@@ -108,7 +109,8 @@ export async function verifyArchives(
     (isArchiveDownloadRunning(initialState.archiveDownloads) && singleConnection) ||
     ((initialState.playIntentActive ||
       initialState.castActive ||
-      initialState.sampleCaptureActive) &&
+      initialState.sampleCaptureActive ||
+      hasPendingExternalLaunch()) &&
       singleConnection)
   ) {
     return;

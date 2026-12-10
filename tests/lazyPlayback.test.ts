@@ -20,7 +20,7 @@ import {
   isDispatcharrPlaceholderFast,
   resolveDispatcharrLinkedForScan,
 } from "../src/lib/dispatcharrMeta";
-import { openExternalWithGuards } from "../src/lib/externalPlayback";
+import { hasPendingExternalLaunch, openExternalWithGuards } from "../src/lib/externalPlayback";
 import {
   ensureNativeCastStoppedIfUnknown,
   LazyCastActionQueue,
@@ -888,7 +888,7 @@ describe("S5: Retryable lazy chunk recovery & reload fallback", () => {
     });
   });
 
-  test("handleVitePreloadError reloads once per chunk signature and guards against reload loops", () => {
+  test("handleVitePreloadError enforces global cooldown across alternating chunks and fails closed without storage", () => {
     const store = new Map<string, string>();
     const storage = {
       getItem: (key: string) => store.get(key) ?? null,
@@ -898,6 +898,17 @@ describe("S5: Retryable lazy chunk recovery & reload fallback", () => {
     };
     const reload = mock(() => {});
     let now = 1_000;
+
+    // Missing storage fails closed without reloading.
+    const noStoragePrevent = mock(() => {});
+    expect(
+      handleVitePreloadError(
+        { preventDefault: noStoragePrevent, payload: new Error("Failed to load chunk A") },
+        { storage: null, reload, now: () => now },
+      ),
+    ).toBe(false);
+    expect(noStoragePrevent).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
 
     const firstPrevent = mock(() => {});
     expect(
@@ -909,16 +920,18 @@ describe("S5: Retryable lazy chunk recovery & reload fallback", () => {
     expect(firstPrevent).toHaveBeenCalledTimes(1);
     expect(reload).toHaveBeenCalledTimes(1);
 
-    // Immediate repeat with the same signature is suppressed (no infinite loop).
-    const repeatPrevent = mock(() => {});
-    now += 5_000;
-    expect(
-      handleVitePreloadError(
-        { preventDefault: repeatPrevent, payload: new Error("Failed to load chunk A") },
-        { storage, reload, now: () => now },
-      ),
-    ).toBe(false);
-    expect(repeatPrevent).not.toHaveBeenCalled();
+    // Alternating chunk signatures (B -> A -> B) within the same cooldown are all suppressed.
+    for (const chunkName of ["chunk B", "chunk A", "chunk B"]) {
+      const repeatPrevent = mock(() => {});
+      now += 2_000;
+      expect(
+        handleVitePreloadError(
+          { preventDefault: repeatPrevent, payload: new Error(`Failed to load ${chunkName}`) },
+          { storage, reload, now: () => now },
+        ),
+      ).toBe(false);
+      expect(repeatPrevent).not.toHaveBeenCalled();
+    }
     expect(reload).toHaveBeenCalledTimes(1);
 
     // After the cooldown expires, recovery can trigger again.
@@ -1329,7 +1342,60 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
     });
   });
 
-  test("S14: delayed null probe reply cannot overwrite a newer markActive() observation", async () => {
+  test("S10: stop after live handle sync cancels still-queued play before microtask drain", async () => {
+    await withMinimalDom(async (container) => {
+      const getCastStatus = mock(async () => null);
+      const stopCast = mock(async () => {});
+      const { player, calls } = makeMockPlayer();
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "source-A",
+            options: { getCastStatus, stopCast },
+            onHandle: (h) => {
+              handle = h;
+            },
+          }),
+        );
+      });
+
+      // Queue a play while runtime is not yet synced.
+      await act(async () => {
+        handle.streamPlayer.play(makeChannel(1));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Runtime publishes live handle (as in useLayoutEffect), then user clicks Stop BEFORE drain runs.
+      handle.syncRuntime({
+        streamPlayer: player,
+        chromecast: {
+          devices: [],
+          discovering: false,
+          session: null,
+          error: null,
+          statusSynced: true,
+          refreshDevices: async () => {},
+          cast: async () => {},
+          stop: async () => {},
+        },
+      });
+      handle.streamPlayer.stop();
+      // Now microtask drain fires: the cancelled queued play must NOT execute after stop!
+      handle.drainQueuedCommands();
+
+      expect(calls).toEqual([{ method: "stop", args: [undefined] }]);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  test("S14: delayed null probe reply cannot overwrite markActive() and consumers inspect live readiness", async () => {
     const controller = new NativeCastReadinessController();
     const delayedProbe = makeDeferred<CastSession | null>();
     const pending = controller.probe(() => delayedProbe.promise);
@@ -1343,6 +1409,77 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
     const result = await pending;
     expect(result).toEqual({ status: "active" });
     expect(controller.state).toBe("active");
+
+    // Consumer case: probe resolves null ("stopped"), then markActive() fires before consumer resumes.
+    const controller2 = new NativeCastReadinessController();
+    const raceProbe = makeDeferred<CastSession | null>();
+    const stopCast = mock(async () => {});
+    const checkPromise = controller2.checkActiveForConnection({
+      getCastStatus: () => raceProbe.promise,
+      isStillCurrent: () => true,
+    });
+    const ensurePromise = controller2.ensureStoppedForAction({
+      getCastStatus: () => raceProbe.promise,
+      stopCast,
+      isStillCurrent: () => true,
+    });
+    raceProbe.resolve(null);
+    // Queue markActive() right after probe's .then() runs and before consumers resume.
+    await raceProbe.promise;
+    controller2.markActive();
+
+    expect(await checkPromise).toEqual({ kind: "active" });
+    expect(await ensurePromise).toEqual({ kind: "ready" });
+    expect(stopCast).toHaveBeenCalledTimes(1);
+  });
+
+  test("S14: useChromecast ignores delayed initial null getCastStatus after a newer cast() succeeds", async () => {
+    await withMinimalDom(async (container) => {
+      const initialProbe = makeDeferred<CastSession | null>();
+      const device: ChromecastDevice = { id: "d1", name: "TV", host: "127.0.0.1", port: 8009 };
+      const req: CastMediaRequest = {
+        originalUrl: "https://example.com/live.m3u8",
+        channelName: "Live 1",
+        channelLogo: null,
+        streamKind: "hls",
+        isFinite: false,
+      };
+      let observed!: UseChromecastResult;
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          React.createElement(ChromecastProbe, {
+            deps: {
+              getCastStatus: () => initialProbe.promise,
+              castToDevice: async () => activeCast,
+              listen: (async () => () => {}) as unknown as UseChromecastDeps["listen"],
+            },
+            onResult: (r) => {
+              observed = r;
+            },
+          }),
+        );
+      });
+
+      // Succeed a new cast while initial getCastStatus() is still in flight.
+      await act(async () => {
+        await observed.cast(device, req);
+      });
+      expect(observed.session).toEqual(activeCast);
+      expect(observed.statusSynced).toBe(true);
+
+      // Delayed initial null arrives later: must NOT overwrite the active cast session.
+      await act(async () => {
+        initialProbe.resolve(null);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(observed.session).toEqual(activeCast);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
   });
 
   test("(f) active cast where stopCast rejects aborts playback, keeps readiness active, and reports error", async () => {
@@ -1390,7 +1527,7 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
     });
   });
 
-  test("S13: openExternalWithGuards reserves externalPlaybackActive before IPC and releases on rejection", async () => {
+  test("S13: openExternalWithGuards tracks pending launches separately and clears cleanly when overlapping opens fail", async () => {
     const playlist = {
       file_path: "/tmp/ext.m3u",
       file_name: "ext.m3u",
@@ -1407,7 +1544,8 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
     store.setPlaybackError(null);
     store.applyScanRuntime({ scanState: "idle" });
 
-    // Case 1: Active while openChannelInPlayer IPC is in flight, stays active on resolve.
+    // Case 1: Pending launch is tracked separately while IPC is in flight, and
+    // confirmed externalPlaybackActive only becomes true after IPC resolves.
     const launchOk = makeDeferred<void>();
     const launchPromise = openExternalWithGuards({
       result: makeChannel(0),
@@ -1420,33 +1558,49 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
     });
     await Promise.resolve();
     await Promise.resolve();
-    expect(useAppStore.getState().externalPlaybackActive).toBe(true);
+    expect(hasPendingExternalLaunch()).toBe(true);
+    expect(useAppStore.getState().externalPlaybackActive).toBe(false);
     launchOk.resolve();
     expect(await launchPromise).toBe(true);
+    expect(hasPendingExternalLaunch()).toBe(false);
     expect(useAppStore.getState().externalPlaybackActive).toBe(true);
 
-    // Case 2: Active while pending, released to false when openChannelInPlayer rejects.
+    // Case 2: Two overlapping launches that both fail leave neither pending nor active.
     useAppStore.getState().setExternalPlaybackActive(false);
-    const launchFail = makeDeferred<void>();
+    const launchFail1 = makeDeferred<void>();
+    const launchFail2 = makeDeferred<void>();
     const prevError = console.error;
     console.error = () => {};
     try {
-      const failPromise = openExternalWithGuards({
+      const failPromise1 = openExternalWithGuards({
         result: makeChannel(0),
         handleStopPlayer: () => {},
         prepareExternalPlayback: async () => ({
           outcome: { kind: "ready" },
           isStillCurrent: () => true,
         }),
-        openPlayer: () => launchFail.promise,
+        openPlayer: () => launchFail1.promise,
+      });
+      const failPromise2 = openExternalWithGuards({
+        result: makeChannel(0),
+        handleStopPlayer: () => {},
+        prepareExternalPlayback: async () => ({
+          outcome: { kind: "ready" },
+          isStillCurrent: () => true,
+        }),
+        openPlayer: () => launchFail2.promise,
       });
       await Promise.resolve();
       await Promise.resolve();
-      expect(useAppStore.getState().externalPlaybackActive).toBe(true);
-      launchFail.reject(new Error("External player not installed"));
-      expect(await failPromise).toBe(false);
+      expect(hasPendingExternalLaunch()).toBe(true);
       expect(useAppStore.getState().externalPlaybackActive).toBe(false);
-      expect(useAppStore.getState().playbackError).toContain("External player not installed");
+      launchFail1.reject(new Error("External player failed 1"));
+      launchFail2.reject(new Error("External player failed 2"));
+      expect(await failPromise1).toBe(false);
+      expect(await failPromise2).toBe(false);
+      expect(hasPendingExternalLaunch()).toBe(false);
+      expect(useAppStore.getState().externalPlaybackActive).toBe(false);
+      expect(useAppStore.getState().playbackError).toContain("External player failed");
     } finally {
       console.error = prevError;
       useAppStore.getState().setPlaylist(null);

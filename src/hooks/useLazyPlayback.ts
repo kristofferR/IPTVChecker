@@ -287,6 +287,9 @@ export function useLazyPlayback(
     playActionTokenRef.current += 1;
     const live = runtimeRef.current?.streamPlayer;
     if (live) {
+      // Drop any queued playback starts not yet drained by the microtask so
+      // `stop()` can never be followed by a stale queued `play()`.
+      playbackQueueRef.current?.cancelPendingStarts();
       live.stop(stopOptions);
       return;
     }
