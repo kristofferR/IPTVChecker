@@ -2287,4 +2287,67 @@ http://example.com/series/one.mkv
             ContentType::Live
         );
     }
+
+    #[test]
+    fn test_for_each_line_bytes_matches_read_line_across_small_buffers() {
+        use std::io::{BufReader, Cursor};
+
+        let cases: &[&str] = &[
+            // Empty input and blank lines
+            "",
+            "\n",
+            "\r\n",
+            "\r\n\r\n\n",
+            // Final line without trailing newline (short and multi-buffer)
+            "tail",
+            "tail-without-newline-crossing-multiple-small-buffers-0123456789",
+            // Trailing CR without LF (both short and multi-buffer)
+            "abc\r",
+            "long-line-ending-with-bare-carriage-return-0123456789\r",
+            // CRLF split right across a 5-byte boundary (`\r` at byte 4, `\n` at byte 5)
+            "abcd\r\nefgh\r\n",
+            // Multiple buffer crossings + CRLF + LF + empty lines + multi-byte UTF-8 split across boundaries
+            concat!(
+                "#EXTM3U\r\n",
+                "\n",
+                "#EXTINF:-1 tvg-name=\"Chaîne Café 📺 日本語\" group-title=\"Émissions\",Long Title Crossing Several Buffers 0123456789\r\n",
+                "http://example.com/live/stream.ts\n",
+                "\r\n",
+                "#EXTINF:-1,Final UTF-8 🎬 without newline"
+            ),
+        ];
+
+        for &input in cases {
+            let mut expected = Vec::new();
+            let mut std_reader = Cursor::new(input.as_bytes());
+            let mut line_buf = String::new();
+            loop {
+                line_buf.clear();
+                let read = std_reader
+                    .read_line(&mut line_buf)
+                    .expect("read_line should succeed");
+                if read == 0 {
+                    break;
+                }
+                let stripped = line_buf.strip_suffix('\n').unwrap_or(&line_buf);
+                let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
+                expected.push(stripped.as_bytes().to_vec());
+            }
+
+            for cap in [1usize, 2, 3, 5, 7, 13] {
+                let reader = BufReader::with_capacity(cap, Cursor::new(input.as_bytes()));
+                let mut actual = Vec::new();
+                for_each_line_bytes(reader, |line| {
+                    actual.push(line.to_vec());
+                    Ok(())
+                })
+                .expect("for_each_line_bytes should succeed");
+
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for capacity={cap} on input={input:?}"
+                );
+            }
+        }
+    }
 }
