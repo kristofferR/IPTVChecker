@@ -779,13 +779,12 @@ async fn probe_in_parallel(
 
     let run_bitrate = ffprobe_ok && profile_bitrate_flag && ffmpeg_ok;
     let use_combined_ffmpeg = ffmpeg_ok && (run_bitrate || sample_clip_secs.is_some());
-    let combined_diag_timeout = if run_bitrate {
-        ffmpeg_bitrate_timeout_secs
-    } else if want_screenshot {
-        ffprobe_timeout_secs.max(MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS)
-    } else {
-        ffprobe_timeout_secs
-    };
+    let combined_diag_timeout = resolve_combined_diag_timeout(
+        run_bitrate,
+        want_screenshot,
+        ffmpeg_bitrate_timeout_secs,
+        ffprobe_timeout_secs,
+    );
     let run_combined_once = || async {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
@@ -1039,6 +1038,27 @@ async fn probe_in_parallel(
 
     drop(diagnostics_permit);
     format_bitrate_kbps
+}
+
+/// Combined ffmpeg diagnostics timeout: use `ffmpeg_bitrate_timeout_secs` when
+/// profiling bitrate (otherwise `ffprobe_timeout_secs`), always honoring
+/// `MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS` whenever a screenshot is requested.
+fn resolve_combined_diag_timeout(
+    run_bitrate: bool,
+    want_screenshot: bool,
+    ffmpeg_bitrate_timeout_secs: f64,
+    ffprobe_timeout_secs: f64,
+) -> f64 {
+    let base = if run_bitrate {
+        ffmpeg_bitrate_timeout_secs
+    } else {
+        ffprobe_timeout_secs
+    };
+    if want_screenshot {
+        base.max(MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS)
+    } else {
+        base
+    }
 }
 
 /// Check one stream URL: liveness first, then (for alive streams) metadata,
@@ -5166,5 +5186,20 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn combined_diag_timeout_preserves_screenshot_floor_when_bitrate_timeout_is_low() {
+        assert_eq!(
+            resolve_combined_diag_timeout(true, true, 5.0, 8.0),
+            MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS
+        );
+        assert_eq!(resolve_combined_diag_timeout(true, true, 30.0, 8.0), 30.0);
+        assert_eq!(resolve_combined_diag_timeout(true, false, 5.0, 8.0), 5.0);
+        assert_eq!(
+            resolve_combined_diag_timeout(false, true, 5.0, 8.0),
+            MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS
+        );
+        assert_eq!(resolve_combined_diag_timeout(false, false, 5.0, 8.0), 8.0);
     }
 }

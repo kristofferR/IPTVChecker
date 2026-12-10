@@ -769,7 +769,7 @@ pub(crate) fn is_output_name_for_base(file_stem: &str, base: &str) -> bool {
 /// Whether `file_stem` is a name [`unique_screenshot_output_path`] gives
 /// `stem`: the base itself or a `-N` collision variant, including the
 /// shortened base long names get.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn is_output_name_for_stem(file_stem: &str, stem: &str) -> bool {
     let base = output_base(stem);
     is_output_name_for_base(file_stem, &base)

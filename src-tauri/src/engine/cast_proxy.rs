@@ -1020,6 +1020,12 @@ fn parse_probe_codecs_csv(stdout: &str) -> (Option<String>, Option<String>) {
     (video, audio)
 }
 
+fn is_https_url(url: &str) -> bool {
+    url.as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
 async fn probe_codecs(
     ffprobe_bin: &str,
     upstream_url: &str,
@@ -1037,10 +1043,7 @@ async fn probe_codecs(
 
     cmd.arg("-hide_banner").arg("-v").arg("error");
     cmd.arg("-user_agent").arg(user_agent);
-    if accept_invalid_certs
-        && upstream_url.len() >= 8
-        && upstream_url[..8].eq_ignore_ascii_case("https://")
-    {
+    if accept_invalid_certs && is_https_url(upstream_url) {
         cmd.arg("-tls_verify").arg("0");
     }
     cmd.arg("-show_entries").arg("stream=codec_type,codec_name");
@@ -2311,5 +2314,24 @@ seg-1.ts
         assert_eq!(&full[split..], data.as_slice());
 
         let _ = std::fs::remove_dir_all(&tmpdir);
+    }
+
+    #[tokio::test]
+    async fn probe_codecs_handles_multibyte_unicode_urls_without_panicking() {
+        // Byte index 8 lands inside the 2-byte UTF-8 character `é` (bytes 7..9).
+        let unicode_http = "http://é.example/live.ts";
+        assert!(!is_https_url(unicode_http));
+        assert!(is_https_url("HTTPS://é.example/live.ts"));
+        assert!(!is_https_url("http://"));
+
+        // Must not panic when building the ffprobe command with accept_invalid_certs = true.
+        let (video, audio) = probe_codecs(
+            "/nonexistent-ffprobe-binary-for-unit-test",
+            unicode_http,
+            "IPTVCheckerTests/1.0",
+            true,
+        )
+        .await;
+        assert_eq!((video, audio), (None, None));
     }
 }
