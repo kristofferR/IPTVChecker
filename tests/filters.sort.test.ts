@@ -198,5 +198,26 @@ describe("sortResults bitrate/audio determinism", () => {
       "Mike",
       "Zulu",
     ]);
+
+    // Same length and indices, but a row's static sort value changed (e.g. checkpoint resume) -> invalidates.
+    const renamed: ChannelResult[] = [
+      { ...flush1[0], name: "Alpha" },
+      { ...flush1[1], name: "Zulu" },
+      { ...flush1[2], name: "Charlie" },
+    ];
+    expect(sortResultsWithStaticCache(renamed, "name", "asc", owner).map((r) => r.name)).toEqual([
+      "Alpha",
+      "Charlie",
+      "Zulu",
+    ]);
+  });
+
+  it("places unrecognized and inherited resolution keys into the Unknown bucket", () => {
+    const rows: ChannelResult[] = [
+      { ...makeResult(0, null, null), resolution: "constructor" },
+      { ...makeResult(1, null, null), resolution: "720p" },
+      { ...makeResult(2, null, null), resolution: "1080p" },
+    ];
+    expect(sortResults(rows, "resolution", "asc").map((r) => r.index)).toEqual([2, 1, 0]);
   });
 });

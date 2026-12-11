@@ -727,17 +727,19 @@ export function useScan() {
     // don't burst into the UI while the backend drains (issue #81).
     cancelling.current = true;
     pendingResults.current = [];
+    const lastProgress = pendingProgress.current;
     pendingProgress.current = null;
     if (rafId.current !== null) {
       cancelAnimationFrame(rafId.current);
       rafId.current = null;
     }
     // Reflect stopped state in the UI immediately (issue #148).
-    // The backend scan://cancelled event will still arrive later to
-    // deliver the summary and clean up activeRunId.
+    // Preserve any accepted progress queued before Stop so the bar doesn't
+    // lag behind the last completed channel while the backend drains.
     getStore().applyScanRuntime({
       scanState: "cancelling",
       telemetry: EMPTY_TELEMETRY,
+      ...(lastProgress ? { progress: lastProgress } : {}),
     });
     try {
       await cancelScan();

@@ -398,4 +398,17 @@ describe("useScan chunked immutability and incremental statusCounts", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(committedDuplicates).toEqual([new Set([1, 2])]);
   });
+
+  it("keeps appended positions local to the returned collection", () => {
+    const empty = emptyResultCollections();
+    const first = applyResultUpdates(empty, [buildResult(7, { status: "alive" })]);
+    expect(empty.positions.size).toBe(0);
+    expect(first.positions.get(7)).toBe(0);
+
+    // Re-applying index 7 against the original empty collection must succeed without throwing.
+    const second = applyResultUpdates(empty, [buildResult(7, { status: "dead" })]);
+    expect(second.flatResults).toHaveLength(1);
+    expect(second.flatResults[0].status).toBe("dead");
+    expect(first.flatResults[0].status).toBe("alive");
+  });
 });

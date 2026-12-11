@@ -261,8 +261,14 @@ export function parseDispatcharrIds(extinfLine: string): DispatcharrStreamRef | 
 
     let value: string;
     let nextPos: number;
-    const firstBackslash = extinfLine.indexOf("\\", valueStart);
-    if (firstBackslash === -1 || firstBackslash > firstQuote) {
+    let hasBackslash = false;
+    for (let b = valueStart; b < firstQuote; b += 1) {
+      if (extinfLine.charCodeAt(b) === 92) {
+        hasBackslash = true;
+        break;
+      }
+    }
+    if (!hasBackslash) {
       value = extinfLine.slice(valueStart, firstQuote);
       nextPos = firstQuote + 1;
     } else {
@@ -516,7 +522,7 @@ export function failureCause(result: ChannelResult): string | null {
   const errMessage = result.error_message;
   if (!errReason && !errMessage) return null;
   const reason =
-    errReason && errMessage ? `${errReason} ${errMessage}` : (errReason ?? errMessage ?? "");
+    errReason && errMessage ? `${errReason} ${errMessage}` : errReason || errMessage || "";
   const http = HTTP_STATUS_RE.exec(reason);
   if (http) return `HTTP ${http[1]}`;
   if (TIMEOUT_RE.test(reason)) return "timeouts";

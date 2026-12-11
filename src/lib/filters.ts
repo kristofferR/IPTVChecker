@@ -602,12 +602,10 @@ export function sortResults(
     case "codec":
       return sortByCodec(results, dir);
     case "resolution":
-      return countingSortStable(
-        results,
-        RES_BUCKET_COUNT,
-        dir,
-        (r) => RES_ORDER[r.resolution ?? "Unknown"] ?? 4,
-      );
+      return countingSortStable(results, RES_BUCKET_COUNT, dir, (r) => {
+        const key = r.resolution ?? "Unknown";
+        return Object.hasOwn(RES_ORDER, key) ? RES_ORDER[key] : 4;
+      });
     case "status":
       return countingSortStable(results, STATUS_BUCKET_COUNT, dir, (r) => STATUS_BUCKET[r.status]);
     case "error":
@@ -636,6 +634,7 @@ interface StaticSortPermEntry {
   firstValue: string;
   lastValue: string;
   indices: Int32Array;
+  values: string[];
   perm: Int32Array;
 }
 
@@ -677,9 +676,11 @@ export function sortResultsWithStaticCache(
     cached.lastValue === lastValue
   ) {
     const indices = cached.indices;
+    const values = cached.values;
     let matches = true;
     for (let i = 0; i < n; i += 1) {
-      if (results[i].index !== indices[i]) {
+      const row = results[i];
+      if (row.index !== indices[i] || row[field] !== values[i]) {
         matches = false;
         break;
       }
@@ -697,11 +698,13 @@ export function sortResultsWithStaticCache(
   const dir: 1 | -1 = direction === "asc" ? 1 : -1;
   const order = new Array<number>(n);
   const indices = new Int32Array(n);
+  const values = new Array<string>(n);
   for (let i = 0; i < n; i += 1) {
     order[i] = i;
     indices[i] = results[i].index;
+    values[i] = results[i][field];
   }
-  order.sort((a, b) => results[a][field].localeCompare(results[b][field]) * dir);
+  order.sort((a, b) => values[a].localeCompare(values[b]) * dir);
 
   const perm = new Int32Array(n);
   const out = new Array<ChannelResult>(n);
@@ -716,6 +719,7 @@ export function sortResultsWithStaticCache(
     firstValue,
     lastValue,
     indices,
+    values,
     perm,
   });
   return out;

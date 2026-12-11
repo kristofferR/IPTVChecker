@@ -551,7 +551,8 @@ export function applyResultUpdates(
 
   const prevChunks = prevState.chunks;
   const prevChunkCount = prevChunks.length;
-  const positions = previous.positions;
+  const prevPositions = previous.positions;
+  let positions = prevPositions;
   const prevStatusCounts = previous.statusCounts ?? computeStatusCounts(prevChunks);
 
   let chunks = prevChunks;
@@ -577,6 +578,13 @@ export function applyResultUpdates(
       owned[chunkIndex] = prevChunks[chunkIndex].slice();
     }
     return owned[chunkIndex];
+  };
+
+  const ensureOwnPositions = (): Map<number, number> => {
+    if (positions === prevPositions) {
+      positions = new Map(prevPositions);
+    }
+    return positions;
   };
 
   const ensureOwnStatusCounts = (): ScanStatusCounts => {
@@ -642,7 +650,7 @@ export function applyResultUpdates(
       } else {
         ensureOwnChunk(chunkIndex).push(result);
       }
-      positions.set(result.index, nextPos);
+      ensureOwnPositions().set(result.index, nextPos);
       length += 1;
       recordPatch(nextPos, result);
       continue;

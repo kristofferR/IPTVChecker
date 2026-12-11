@@ -908,7 +908,8 @@ describe("dispatcharr helpers", () => {
     } as unknown as PlaylistPreview;
 
     const pushes: Array<{ target: DispatcharrTarget; scannedIndices: number[] }> = [];
-    const initialSettings = useAppStore.getState().settings;
+    const initialStore = useAppStore.getState();
+    const initialSettings = initialStore.settings;
     let collections = buildResultCollections(initialRows);
     useAppStore.setState({
       playlist: dispatcharrPreview,
@@ -973,13 +974,16 @@ describe("dispatcharr helpers", () => {
     } finally {
       unsubscribe();
       useAppStore.setState({
-        playlist: null,
-        scanState: "idle",
-        currentSourceDescriptor: null,
+        playlist: initialStore.playlist,
+        scanState: initialStore.scanState,
+        currentSourceDescriptor: initialStore.currentSourceDescriptor,
         settings: initialSettings,
-        resultChunks: [],
-        resultCount: 0,
-        resultPositions: new Map(),
+        resultChunks: initialStore.resultChunks,
+        resultCount: initialStore.resultCount,
+        resultsVersion: initialStore.resultsVersion,
+        resultPositions: initialStore.resultPositions,
+        uiMetrics: initialStore.uiMetrics,
+        statusCounts: initialStore.statusCounts,
       });
     }
   });

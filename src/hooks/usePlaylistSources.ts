@@ -709,6 +709,7 @@ export function usePlaylistSources({
   );
 
   const previousHideVodContentRef = useRef(hideVodContent);
+  const hideVodToggleGenerationRef = useRef(0);
 
   useEffect(() => {
     if (!settingsHydrated) {
@@ -722,10 +723,11 @@ export function usePlaylistSources({
     previousHideVodContentRef.current = hideVodContent;
 
     const committedGeneration = committedSourceGenerationRef.current;
+    const toggleGeneration = ++hideVodToggleGenerationRef.current;
     invalidatePendingArchivePlayback();
     void runHideVodUpdate({
       hideVodContent,
-      isCurrentHideVod: () => previousHideVodContentRef.current === hideVodContent,
+      isCurrentHideVod: () => hideVodToggleGenerationRef.current === toggleGeneration,
       isCurrentSourceLoad: () => committedSourceGenerationRef.current === committedGeneration,
       cancelProbes: cancelArchiveProbes,
       syncFromPlaylist,

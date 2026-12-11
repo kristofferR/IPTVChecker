@@ -34,11 +34,11 @@ function resolveFilteredEpgSources(
     };
   }
 
-  const epg_sources_by_playlist: Record<string, string[]> = {};
+  const retainedEntries: Array<[string, string[]]> = [];
   const representedEpgSources = new Set<string>();
   for (const [playlist, sources] of Object.entries(preview.epg_sources_by_playlist)) {
     if (!representedPlaylists.has(playlist)) continue;
-    epg_sources_by_playlist[playlist] = sources;
+    retainedEntries.push([playlist, sources]);
     for (let i = 0; i < sources.length; i += 1) {
       representedEpgSources.add(sources[i]);
     }
@@ -46,7 +46,7 @@ function resolveFilteredEpgSources(
 
   return {
     epg_sources: preview.epg_sources.filter((source) => representedEpgSources.has(source)),
-    epg_sources_by_playlist,
+    epg_sources_by_playlist: Object.fromEntries(retainedEntries),
   };
 }
 
