@@ -33,7 +33,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { useDispatcharrModule } from "../hooks/useDispatcharrModule";
+import { useDispatcharrModuleState } from "../hooks/useDispatcharrModule";
 import { flattenResultChunks, resultAtIndex } from "../hooks/useScan.helpers";
 import { formatCount, getLocale, localeDirection, type MessageKey, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
@@ -105,13 +105,18 @@ async function runVerifyArchives(
   targets: Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0],
   mode: ArchiveVerifyMode,
   expectedGeneration: number,
+  expectedScanToken: number,
 ): Promise<void> {
   try {
     const { verifyArchives } = await import("../lib/archiveVerifyRun");
-    if (useAppStore.getState().archiveProbeGeneration !== expectedGeneration) {
+    const state = useAppStore.getState();
+    if (
+      state.archiveProbeGeneration !== expectedGeneration ||
+      state.scanRunToken !== expectedScanToken
+    ) {
       return;
     }
-    await verifyArchives(targets, mode, expectedGeneration);
+    await verifyArchives(targets, mode, expectedGeneration, expectedScanToken);
   } catch (error) {
     console.warn("[Toolbar] Failed to load archive verification module:", error);
   }
@@ -132,7 +137,7 @@ export interface ToolbarProps {
   onOpenSettings: () => void;
   onToggleReport: () => void;
   searchInputRef?: RefObject<HTMLInputElement | null>;
-  pendingSearchFocusRef?: RefObject<boolean>;
+  pendingSearchFocusRef?: RefObject<number | null>;
 }
 
 const toolbarBtn =
@@ -224,8 +229,13 @@ const ToolbarFull = memo(function ToolbarFull({
   const [verifyScope, setVerifyScope] = useState<ExportScope>("all");
 
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
+  const playlistSourceGeneration = useAppStore((s) => s.playlistSourceGeneration);
   const hasDispatcharr = useAppStore((s) => hasDispatcharrSource(s.playlist, s.resultChunks));
-  const dispatcharrMod = useDispatcharrModule(hasDispatcharr);
+  const {
+    mod: dispatcharrMod,
+    error: dispatcharrError,
+    retry: retryDispatcharrMod,
+  } = useDispatcharrModuleState(hasDispatcharr);
   const dispatcharrView = useMemo(
     () =>
       dispatcharrMod ? dispatcharrMod.getDispatcharrView(resultChunks, dispatcharrOrders) : null,
@@ -409,13 +419,19 @@ const ToolbarFull = memo(function ToolbarFull({
   ]);
   const startVerification = () => {
     setVerifyMenuVisible(false);
-    const expectedGeneration = useAppStore.getState().archiveProbeGeneration;
+    const { archiveProbeGeneration: expectedGeneration, scanRunToken: expectedScanToken } =
+      useAppStore.getState();
     if (verifyScope === "all") {
-      void runVerifyArchives(resultChunks, verifyMode, expectedGeneration);
+      void runVerifyArchives(resultChunks, verifyMode, expectedGeneration, expectedScanToken);
       return;
     }
     if (verifyScope === "filtered") {
-      void runVerifyArchives(filteredExportResults ?? resultChunks, verifyMode, expectedGeneration);
+      void runVerifyArchives(
+        filteredExportResults ?? resultChunks,
+        verifyMode,
+        expectedGeneration,
+        expectedScanToken,
+      );
       return;
     }
     const selected = new Set(selectedIndices);
@@ -427,7 +443,7 @@ const ToolbarFull = memo(function ToolbarFull({
         if (selected.has(result.index)) targets.push(result);
       }
     }
-    void runVerifyArchives(targets, verifyMode, expectedGeneration);
+    void runVerifyArchives(targets, verifyMode, expectedGeneration, expectedScanToken);
   };
 
   // The table already expands a selected channel to its streams (and keeps a
@@ -435,6 +451,7 @@ const ToolbarFull = memo(function ToolbarFull({
   const exportSelectedIndices = selectedIndices;
   const exportContextRef = useRef({
     resultChunks,
+    hasDispatcharr,
     dispatcharrMod,
     dispatcharrView,
     visibleDispatcharrPrimaries,
@@ -452,6 +469,7 @@ const ToolbarFull = memo(function ToolbarFull({
   useEffect(() => {
     exportContextRef.current = {
       resultChunks,
+      hasDispatcharr,
       dispatcharrMod,
       dispatcharrView,
       visibleDispatcharrPrimaries,
@@ -467,6 +485,7 @@ const ToolbarFull = memo(function ToolbarFull({
     };
   }, [
     resultChunks,
+    hasDispatcharr,
     dispatcharrMod,
     dispatcharrView,
     visibleDispatcharrPrimaries,
@@ -558,6 +577,11 @@ const ToolbarFull = memo(function ToolbarFull({
 
   const resolveExportScopeResults = useCallback((scope: ExportScope): ChannelResult[] => {
     const context = exportContextRef.current;
+    // Never fall back to raw stream rows for a detected Dispatcharr source
+    // whose engine module has not loaded (or failed to load).
+    if (context.hasDispatcharr && (!context.dispatcharrView || !context.dispatcharrMod)) {
+      return [];
+    }
     // Dispatcharr exports follow the channels' current order and leave out
     // streams unlinked this session. Materialize lazily on explicit export.
     const materializeAll = () =>
@@ -675,9 +699,15 @@ const ToolbarFull = memo(function ToolbarFull({
   const paused = scanState === "paused";
   const cancelling = scanState === "cancelling";
   const inScanSession = scanning || paused || cancelling;
-  const hasResults = dispatcharrView
-    ? dispatcharrView.channels.some((channel) => channel.streams.length > 0)
+  const hasResults = hasDispatcharr
+    ? (dispatcharrView?.channels.some((channel) => channel.streams.length > 0) ?? false)
     : resultCount > 0;
+  const exportDisabledReason =
+    hasDispatcharr && !dispatcharrView
+      ? dispatcharrError
+        ? t("app.errorBoundary.title")
+        : t("common.loading")
+      : null;
   const scanLabel =
     selectedIndices.length > 0
       ? t("toolbar.scan.scanSelected", { count: selectedIndices.length })
@@ -713,14 +743,18 @@ const ToolbarFull = memo(function ToolbarFull({
     }
   }, [inScanSession, scanDisabledReason]);
 
-  // Honor Cmd/Ctrl+F pressed while lazy ToolbarFull was still loading.
+  // Honor Cmd/Ctrl+F pressed while lazy ToolbarFull was still loading,
+  // scoped strictly to the playlist generation that requested it.
   useEffect(() => {
-    if (hasPlaylist && pendingSearchFocusRef?.current && searchInputRef?.current) {
-      pendingSearchFocusRef.current = false;
+    if (!hasPlaylist || !pendingSearchFocusRef) return;
+    const requestedGen = pendingSearchFocusRef.current;
+    if (requestedGen === null) return;
+    pendingSearchFocusRef.current = null;
+    if (requestedGen === playlistSourceGeneration && searchInputRef?.current) {
       searchInputRef.current.focus();
       searchInputRef.current.select();
     }
-  }, [hasPlaylist, pendingSearchFocusRef, searchInputRef]);
+  }, [hasPlaylist, playlistSourceGeneration, pendingSearchFocusRef, searchInputRef]);
 
   // Platform-appropriate icons
   const IconOpen = isMac ? SFDocumentViewfinder : FolderOpen;
@@ -1293,6 +1327,7 @@ const ToolbarFull = memo(function ToolbarFull({
                 playlistPath,
                 sourceIdentity: playlistSourceIdentity,
                 disabled: !hasResults,
+                disabledReason: exportDisabledReason,
                 showButtonText,
                 menuRequest: menuExportRequest,
                 onConsumeMenuRequest: consumeMenuExportRequest,
@@ -1483,19 +1518,54 @@ const ToolbarFull = memo(function ToolbarFull({
               className="native-field h-7 w-full min-w-0 ps-7 pe-2 text-[12px] bg-input border border-border-app rounded-md text-text-primary placeholder:text-text-tertiary focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 disabled:cursor-not-allowed"
             />
           </div>
+          {hasDispatcharr && dispatcharrError !== null && !dispatcharrView && (
+            <div className="flex shrink-0 items-center gap-1.5 text-[12px] text-red-400">
+              <span>{t("app.errorBoundary.title")}</span>
+              <button
+                type="button"
+                onClick={retryDispatcharrMod}
+                className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+              >
+                {t("app.errorBoundary.tryAgain")}
+              </button>
+            </div>
+          )}
           {dispatcharrView && dispatcharrConnected && (
             <div className="flex shrink-0 items-center gap-2">
               <LazyFeature
+                key="DispatcharrFindButton"
                 loader={dispatcharrFindButtonLazy}
                 featureName="DispatcharrFindButton"
-                silent
+                errorFallback={(retry, _err, { attempt, reload }) => (
+                  <button
+                    type="button"
+                    onClick={attempt > 0 ? reload : retry}
+                    className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+                  >
+                    {attempt > 0
+                      ? t("banners.providerDown.reload")
+                      : t("app.errorBoundary.tryAgain")}
+                  </button>
+                )}
                 componentProps={{ view: dispatcharrView }}
               />
               {visibleDispatcharrPrimaries && (
                 <LazyFeature
+                  key="DispatcharrFixAll"
                   loader={dispatcharrFixAllLazy}
                   featureName="DispatcharrFixAll"
-                  silent
+                  errorFallback={(retry, _err, { attempt, reload }) => (
+                    <button
+                      type="button"
+                      onClick={attempt > 0 ? reload : retry}
+                      disabled={inScanSession}
+                      className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors disabled:opacity-40"
+                    >
+                      {attempt > 0
+                        ? t("banners.providerDown.reload")
+                        : t("app.errorBoundary.tryAgain")}
+                    </button>
+                  )}
                   componentProps={{
                     view: dispatcharrView,
                     visiblePrimaries: visibleDispatcharrPrimaries,

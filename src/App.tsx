@@ -205,20 +205,20 @@ async function sendScanCompleteNotification(
   title: string,
   body: string,
 ): Promise<void> {
-  const notifications = await import("@tauri-apps/plugin-notification");
-  if (requiresPermission) {
-    try {
-      const granted = await notifications.isPermissionGranted();
-      if (!granted) {
-        const permission = await notifications.requestPermission();
-        if (permission !== "granted") return;
-      }
-    } catch {
-      return;
-    }
-  }
-
   try {
+    const notifications = await import("@tauri-apps/plugin-notification");
+    if (requiresPermission) {
+      try {
+        const granted = await notifications.isPermissionGranted();
+        if (!granted) {
+          const permission = await notifications.requestPermission();
+          if (permission !== "granted") return;
+        }
+      } catch {
+        return;
+      }
+    }
+
     notifications.sendNotification({
       title,
       body,
@@ -486,11 +486,13 @@ export default function App() {
   const scanState = useAppStore((s) => s.scanState);
   const playIntentActive = useAppStore((s) => s.playIntentActive);
   const castActive = useAppStore((s) => s.castActive);
+  const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
   const verifyCatchupScanStartedRef = useRef(false);
   useDispatcharrStatsPush();
 
   // Opt-in "Scan + Verify Catch-up": run the verification pass once the scan
-  // finishes; a cancelled or reset scan drops the request.
+  // finishes; a cancelled or reset scan drops the request. Also re-check when
+  // sample capture releases a single-connection provider.
   useEffect(() => {
     if (!verifyCatchupAfterScan) {
       verifyCatchupScanStartedRef.current = false;
@@ -498,13 +500,25 @@ export default function App() {
     }
     if (!verifyCatchupScanStartedRef.current) return;
     if (scanState === "complete") {
-      if ((playIntentActive || castActive) && isSingleConnectionPlaylist(playlist)) return;
+      if (
+        (playIntentActive || castActive || sampleCaptureActive) &&
+        isSingleConnectionPlaylist(playlist)
+      ) {
+        return;
+      }
       const current = getStore();
       void runVerifyAllArchives(current.archiveProbeGeneration, current.scanRunToken);
     } else if (scanState === "idle" || scanState === "cancelled") {
       getStore().setVerifyCatchupAfterScan(false);
     }
-  }, [verifyCatchupAfterScan, scanState, playIntentActive, castActive, playlist]);
+  }, [
+    verifyCatchupAfterScan,
+    scanState,
+    playIntentActive,
+    castActive,
+    sampleCaptureActive,
+    playlist,
+  ]);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const showReportPanel = useAppStore((s) => s.showReportPanel);
   const dispatcharrFind = useAppStore((s) => s.dispatcharrFind);
@@ -522,7 +536,6 @@ export default function App() {
   >(null);
   const archiveProbeActive = useAppStore((state) => state.runningArchiveProbeCount > 0);
   const archiveVerifyRunActive = useAppStore((state) => state.archiveVerifyRun !== null);
-  const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
   const selectedChannelIndex = useAppStore((s) => s.selectedChannel?.index ?? null);
   const showHistory = useAppStore((s) => s.showHistory);
   const modKey = isMac ? "Cmd" : "Ctrl";
@@ -539,7 +552,7 @@ export default function App() {
     currentWidth: number;
   } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const pendingSearchFocusRef = useRef(false);
+  const pendingSearchFocusRef = useRef<number | null>(null);
   const pendingArchivePlaybackRef = useRef<ArchivePlayOptions | null>(null);
   const playlistSourceIdentity = playlist ? (playlist.source_identity ?? playlist.file_path) : null;
 
@@ -1062,10 +1075,10 @@ export default function App() {
         const castStatus = await checkNativeCastActiveForConnection();
         if (castStatus.kind === "aborted_stale") return false;
         if (castStatus.kind === "active") {
-          // Mount PlaybackRuntime so the live `cast://status` listener tracks
-          // receiver disconnect/stop and clears `castActive` automatically.
+          // Mount PlaybackRuntime so the live `cast://status` listener takes over
+          // and publishes `castActive`. Leave `castActive` unset until the listener
+          // mounts so a failed runtime import remains recoverable via fresh probe.
           activatePlayback();
-          getStore().setCastActive(true);
           getStore().setScanInputError(t("app.scan.stopPlaybackFirst"));
           return false;
         }
@@ -1129,6 +1142,7 @@ export default function App() {
           initialSourceIdentity,
           getState: getStore,
           isScanActive,
+          computeLinked: false,
         });
         if (resolved.kind === "stale") {
           return false;
@@ -1177,6 +1191,13 @@ export default function App() {
       }
 
       const { state: finalState, playlist: currentPlaylist, effectiveSelection } = finalized;
+      const finalSearchError = validateSourceFilterPattern(finalState.channelSearch);
+      if (finalSearchError) {
+        getStore().setScanInputError(
+          t("app.scan.invalidSourceFilter", { error: finalSearchError }),
+        );
+        return false;
+      }
       const currentChannelSearch = normalizeSourceFilter(finalState.channelSearch);
       const currentGroupFilter = finalState.groupFilter;
       const currentSettings = finalState.settings;
@@ -1814,7 +1835,7 @@ export default function App() {
           searchInputRef.current.select();
         } else if (getStore().playlist !== null) {
           e.preventDefault();
-          pendingSearchFocusRef.current = true;
+          pendingSearchFocusRef.current = getStore().playlistSourceGeneration;
         }
       }
       if (hasPrimaryModifier && !e.shiftKey && (e.key === "," || e.code === "Comma")) {
@@ -1909,6 +1930,7 @@ export default function App() {
     uiPerfEnabled() && (playlist?.channels.length ?? 0) <= TABLE_PROFILER_ROW_LIMIT;
   const channelTableElement = (
     <LazyFeature
+      key="ChannelTable"
       loader={channelTableLazy}
       featureName="ChannelTable"
       suspenseFallback={<div className="flex-1 min-h-0" />}
@@ -1955,6 +1977,7 @@ export default function App() {
       <ScanRuntimeEffects refreshHistory={refreshHistory} />
       {playbackActivated && (
         <LazyFeature
+          key="PlaybackRuntime"
           loader={playbackRuntimeLazy}
           featureName="PlaybackRuntime"
           silent
@@ -2022,6 +2045,7 @@ export default function App() {
           <div className="flex flex-1 min-h-0 bg-content">
             {selectedChannelIndex !== null && !sidebarHidden && (
               <LazyFeature
+                key="SelectedChannelSidebar"
                 loader={selectedChannelSidebarLazy}
                 featureName="SelectedChannelSidebar"
                 suspenseFallback={
@@ -2050,6 +2074,7 @@ export default function App() {
               {playlist ? (
                 viewMode === "guide" ? (
                   <LazyFeature
+                    key="GuideView"
                     loader={guideViewLazy}
                     featureName="GuideView"
                     suspenseFallback={<div className="flex-1 min-h-0" />}
@@ -2088,6 +2113,7 @@ export default function App() {
 
             {playlist && dispatcharrFind ? (
               <LazyFeature
+                key="DispatcharrFindPanel"
                 loader={dispatcharrFindPanelLazy}
                 featureName="DispatcharrFindPanel"
                 componentProps={EMPTY_COMPONENT_PROPS}
@@ -2096,6 +2122,7 @@ export default function App() {
               playlist &&
               showReportPanel && (
                 <LazyFeature
+                  key="PlaylistReportPanel"
                   loader={playlistReportPanelLazy}
                   featureName="PlaylistReportPanel"
                   componentProps={{
@@ -2112,6 +2139,7 @@ export default function App() {
           <StatsPanel />
           {archiveVerifyRunActive && (
             <LazyFeature
+              key="ArchiveVerifyBar"
               loader={archiveVerifyBarLazy}
               featureName="ArchiveVerifyBar"
               componentProps={EMPTY_COMPONENT_PROPS}

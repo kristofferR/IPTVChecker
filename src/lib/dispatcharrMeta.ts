@@ -260,7 +260,11 @@ export function isDispatcharrPlaceholderFast(result: Pick<ChannelResult, "extinf
   if (!result.extinf_line.includes("x-dispatcharr-empty")) return false;
   const loaded = getLoadedDispatcharrModule();
   if (loaded) return loaded.isDispatcharrPlaceholder(result);
-  return /(?:^|\s)x-dispatcharr-empty="1"/.test(result.extinf_line);
+  return (
+    /(?:^|\s)x-dispatcharr-empty="1"/.test(result.extinf_line) &&
+    /(?:^|\s)x-dispatcharr-channel-id="\d+"/.test(result.extinf_line) &&
+    /(?:^|\s)x-dispatcharr-stream-id="\d+"/.test(result.extinf_line)
+  );
 }
 
 export type DispatcharrModule = typeof import("./dispatcharr");
@@ -328,6 +332,8 @@ export async function resolveDispatcharrLinkedForScan<
   getState: () => TState;
   isScanActive: (scanState: TState["scanState"]) => boolean;
   loadModule?: () => Promise<Pick<DispatcharrModule, "dispatcharrLinkedIndices">>;
+  /** Set false when the caller delegates linked-index computation to `finalizeScanLaunch`. */
+  computeLinked?: boolean;
 }): Promise<DispatcharrScanLinkResult<TState>> {
   const load = options.loadModule ?? loadDispatcharrModule;
   let mod: Pick<DispatcharrModule, "dispatcharrLinkedIndices">;
@@ -358,9 +364,11 @@ export async function resolveDispatcharrLinkedForScan<
     return { kind: "writing" };
   }
 
-  const linked = hasDispatcharrSource(freshState.playlist, freshState.resultChunks)
-    ? mod.dispatcharrLinkedIndices(freshState.resultChunks, freshState.dispatcharrOrders)
-    : null;
+  const shouldComputeLinked = options.computeLinked ?? true;
+  const linked =
+    shouldComputeLinked && hasDispatcharrSource(freshState.playlist, freshState.resultChunks)
+      ? mod.dispatcharrLinkedIndices(freshState.resultChunks, freshState.dispatcharrOrders)
+      : null;
   return { kind: "ok", linked, freshState, dispatcharrMod: mod };
 }
 

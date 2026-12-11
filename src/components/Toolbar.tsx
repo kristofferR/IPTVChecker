@@ -11,8 +11,11 @@ import {
   Library,
   Link2,
   Network,
+  Pause,
+  Play,
   Radar,
   Settings,
+  Square,
 } from "lucide-react";
 import { memo, type PointerEvent, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
@@ -26,7 +29,10 @@ import {
   SFFolder,
   SFGearshape,
   SFLink,
+  SFPauseFill,
+  SFPlayFill,
   SFSquareArrowUp,
+  SFStopFill,
 } from "./SFSymbols";
 import type { ToolbarProps } from "./ToolbarFull";
 
@@ -64,6 +70,9 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
   onOpenXtream,
   onOpenDispatcharr,
   onManageSavedPlaylists,
+  onPauseScan,
+  onResumeScan,
+  onStopScan,
   onOpenSettings,
   onRetryToolbar,
   retryToolbarLabel,
@@ -75,6 +84,9 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
   | "onOpenXtream"
   | "onOpenDispatcharr"
   | "onManageSavedPlaylists"
+  | "onPauseScan"
+  | "onResumeScan"
+  | "onStopScan"
   | "onOpenSettings"
 > & {
   onRetryToolbar?: () => void;
@@ -82,11 +94,17 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
 }) {
   const platform = useAppStore((s) => s.platform);
   const showHeaderButtonText = useAppStore((s) => s.settings.show_header_button_text);
+  const scanState = useAppStore((s) => s.scanState);
   const openMenuRef = useRef<HTMLDivElement | null>(null);
   const [openMenuVisible, setOpenMenuVisible] = useState(false);
 
   const isMac = platform === "macos";
+  const useWindowDragRegion = platform !== "linux";
   const showButtonText = showHeaderButtonText;
+  const scanning = scanState === "scanning";
+  const paused = scanState === "paused";
+  const cancelling = scanState === "cancelling";
+  const inScanSession = scanning || paused || cancelling;
 
   useEffect(() => {
     if (!openMenuVisible) return;
@@ -115,9 +133,12 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
   const IconExport = isMac ? SFSquareArrowUp : Download;
   const IconSettings = isMac ? SFGearshape : Settings;
   const IconHistory = isMac ? SFClockArrow : History;
+  const IconPlay = isMac ? SFPlayFill : Play;
+  const IconPause = isMac ? SFPauseFill : Pause;
+  const IconStop = isMac ? SFStopFill : Square;
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (!isMac) return;
+    if (!useWindowDragRegion) return;
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest(dragIgnoreSelector)) return;
@@ -145,7 +166,7 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
     onOpenUrl();
   };
 
-  const dragRegionAttr = isMac ? true : undefined;
+  const dragRegionAttr = useWindowDragRegion ? true : undefined;
   const btn = showButtonText
     ? isMac
       ? toolbarBtnMacText
@@ -176,18 +197,71 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
               : "flex items-center gap-1.5"
           }
         >
-          <div className="relative flex items-center" data-no-window-drag>
-            <button
-              type="button"
-              disabled
-              title={t("toolbar.scan.scan")}
-              className={btnWithOptionalText("toolbar-btn-primary")}
-              aria-label={t("toolbar.scan.scan")}
-            >
-              <Radar className="w-[22px] h-[22px]" />
-              {showButtonText && t("toolbar.scan.scan")}
-            </button>
-          </div>
+          {inScanSession ? (
+            <div className="relative flex items-center gap-1.5" data-no-window-drag>
+              {cancelling ? (
+                <button
+                  type="button"
+                  disabled
+                  className={btnWithOptionalText("toolbar-btn-stop")}
+                  title={t("toolbar.scan.stopping")}
+                  aria-label={t("toolbar.scan.stopping")}
+                >
+                  <IconStop className="w-[22px] h-[22px]" />
+                  {showButtonText && t("toolbar.scan.stoppingShort")}
+                </button>
+              ) : (
+                <>
+                  {scanning ? (
+                    <button
+                      type="button"
+                      onClick={onPauseScan}
+                      className={btnWithOptionalText()}
+                      title={t("toolbar.scan.pause")}
+                      aria-label={t("toolbar.scan.pause")}
+                    >
+                      <IconPause className="w-[22px] h-[22px]" />
+                      {showButtonText && t("toolbar.scan.pauseShort")}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onResumeScan}
+                      className={btnWithOptionalText("toolbar-btn-primary")}
+                      title={t("toolbar.scan.resume")}
+                      aria-label={t("toolbar.scan.resume")}
+                    >
+                      <IconPlay className="w-[22px] h-[22px]" />
+                      {showButtonText && t("toolbar.scan.resumeShort")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onStopScan}
+                    className={btnWithOptionalText("toolbar-btn-stop")}
+                    title={t("toolbar.scan.stop")}
+                    aria-label={t("toolbar.scan.stop")}
+                  >
+                    <IconStop className="w-[22px] h-[22px]" />
+                    {showButtonText && t("toolbar.scan.stopShort")}
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="relative flex items-center" data-no-window-drag>
+              <button
+                type="button"
+                disabled
+                title={t("toolbar.scan.scan")}
+                className={btnWithOptionalText("toolbar-btn-primary")}
+                aria-label={t("toolbar.scan.scan")}
+              >
+                <Radar className="w-[22px] h-[22px]" />
+                {showButtonText && t("toolbar.scan.scan")}
+              </button>
+            </div>
+          )}
         </div>
 
         <div className={isMac ? "toolbar-group" : "flex items-center gap-1.5"}>
@@ -387,6 +461,9 @@ export const Toolbar = memo(function Toolbar(props: ToolbarProps) {
       onOpenXtream={props.onOpenXtream}
       onOpenDispatcharr={props.onOpenDispatcharr}
       onManageSavedPlaylists={props.onManageSavedPlaylists}
+      onPauseScan={props.onPauseScan}
+      onResumeScan={props.onResumeScan}
+      onStopScan={props.onStopScan}
       onOpenSettings={props.onOpenSettings}
     />
   );
@@ -411,6 +488,9 @@ export const Toolbar = memo(function Toolbar(props: ToolbarProps) {
             onOpenXtream={props.onOpenXtream}
             onOpenDispatcharr={props.onOpenDispatcharr}
             onManageSavedPlaylists={props.onManageSavedPlaylists}
+            onPauseScan={props.onPauseScan}
+            onResumeScan={props.onResumeScan}
+            onStopScan={props.onStopScan}
             onOpenSettings={props.onOpenSettings}
             onRetryToolbar={useReload ? reload : retry}
             retryToolbarLabel={

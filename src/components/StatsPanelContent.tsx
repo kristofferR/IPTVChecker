@@ -1,5 +1,5 @@
 import { memo, type ReactNode, startTransition, useDeferredValue, useMemo } from "react";
-import { useDispatcharrModule } from "../hooks/useDispatcharrModule";
+import { useDispatcharrModuleState } from "../hooks/useDispatcharrModule";
 import { formatCount, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
 import { archiveVerdict } from "../lib/archiveVerification";
@@ -115,7 +115,11 @@ const StatsPanelContent = memo(function StatsPanelContent() {
   const stats = summary ?? progress;
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   const hasDispatcharr = hasDispatcharrSource(playlist, resultChunks);
-  const dispatcharrMod = useDispatcharrModule(hasDispatcharr);
+  const {
+    mod: dispatcharrMod,
+    error: dispatcharrError,
+    retry: retryDispatcharrMod,
+  } = useDispatcharrModuleState(hasDispatcharr);
   const dispatcharrView = useMemo(
     () =>
       dispatcharrMod ? dispatcharrMod.getDispatcharrView(resultChunks, dispatcharrOrders) : null,
@@ -333,6 +337,28 @@ const StatsPanelContent = memo(function StatsPanelContent() {
     effectiveMislabeledCount > 0 ||
     duplicateCount > 0 ||
     showSelectionInfo;
+
+  // Keep Dispatcharr stats strictly in channel units: while the Dispatcharr
+  // module is loading or failed, never fall back to raw stream-row counts.
+  if (hasDispatcharr && !dispatcharrMod) {
+    return (
+      <div className="flex items-center justify-between gap-2 px-4 py-1.5 border-t border-border-app bg-panel-subtle glass-material select-none text-[12px] text-text-secondary">
+        <span className="inline-flex items-center gap-1.5">
+          <SFListNumber className={iconSize} />
+          {dispatcharrError ? t("app.errorBoundary.title") : t("common.loading")}
+        </span>
+        {dispatcharrError !== null && (
+          <button
+            type="button"
+            onClick={retryDispatcharrMod}
+            className="px-2.5 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+          >
+            {t("app.errorBoundary.tryAgain")}
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="flex items-center gap-2 px-4 py-1.5 border-t border-border-app bg-panel-subtle glass-material select-none">

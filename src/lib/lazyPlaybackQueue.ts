@@ -299,15 +299,20 @@ export class NativeCastReadinessController {
     this.readiness = "stopped";
   }
 
-  probe(getCastStatus: () => Promise<CastSession | null>): Promise<NativeCastProbeResult> {
-    if (this.readiness === "active") {
-      return Promise.resolve({ status: "active" });
-    }
-    if (this.readiness === "stopped") {
-      return Promise.resolve({ status: "stopped" });
-    }
-    if (this.inFlightProbe) {
-      return this.inFlightProbe;
+  probe(
+    getCastStatus: () => Promise<CastSession | null>,
+    forceFresh = false,
+  ): Promise<NativeCastProbeResult> {
+    if (!forceFresh) {
+      if (this.readiness === "active") {
+        return Promise.resolve({ status: "active" });
+      }
+      if (this.readiness === "stopped") {
+        return Promise.resolve({ status: "stopped" });
+      }
+      if (this.inFlightProbe) {
+        return this.inFlightProbe;
+      }
     }
     const probeVersion = this.version;
     const promise = getCastStatus()
@@ -393,12 +398,14 @@ export class NativeCastReadinessController {
   async checkActiveForConnection(options: {
     getCastStatus: () => Promise<CastSession | null>;
     isStillCurrent: () => boolean;
+    /** Force a fresh native probe when no live `cast://status` listener is keeping state current. */
+    forceFreshProbe?: boolean;
   }): Promise<ConnectionCastCheckOutcome> {
     if (!options.isStillCurrent()) {
       return { kind: "aborted_stale" };
     }
-    if (this.readiness === "unknown") {
-      const probed = await this.probe(options.getCastStatus);
+    if (options.forceFreshProbe || this.readiness === "unknown") {
+      const probed = await this.probe(options.getCastStatus, options.forceFreshProbe);
       if (!options.isStillCurrent()) {
         return { kind: "aborted_stale" };
       }

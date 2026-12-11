@@ -980,9 +980,21 @@ describe("dispatcharrMeta lightweight detection", () => {
 
   test("identifies empty Dispatcharr placeholder rows without loading full dispatcharr engine", () => {
     expect(isDispatcharrPlaceholderFast({ extinf_line: "#EXTINF:-1,Normal" })).toBe(false);
+    // Missing stream-id or channel-id must NOT be classified as a placeholder (matches full parser).
     expect(
       isDispatcharrPlaceholderFast({
-        extinf_line: '#EXTINF:-1 x-dispatcharr-channel-id="42" x-dispatcharr-empty="1",Empty',
+        extinf_line: '#EXTINF:-1 x-dispatcharr-channel-id="42" x-dispatcharr-empty="1",Partial',
+      }),
+    ).toBe(false);
+    expect(
+      isDispatcharrPlaceholderFast({
+        extinf_line: '#EXTINF:-1 x-dispatcharr-empty="1",NoIds',
+      }),
+    ).toBe(false);
+    expect(
+      isDispatcharrPlaceholderFast({
+        extinf_line:
+          '#EXTINF:-1 x-dispatcharr-channel-id="42" x-dispatcharr-stream-id="0" x-dispatcharr-empty="1",Empty',
       }),
     ).toBe(true);
   });
@@ -2034,5 +2046,109 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
     expect(useAppStore.getState().archiveProbes).toEqual({});
 
     store.applyScanRuntime({ scanState: "idle" });
+  });
+
+  test("CodeRabbit fixes: storage getter throw, same-source external occupancy, and fresh cast probe", async () => {
+    // 1. Throwing sessionStorage getter fails closed without escaping.
+    const originalDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const fakeWin = {};
+    Object.defineProperty(fakeWin, "sessionStorage", {
+      get() {
+        throw new Error("SecurityError: storage denied");
+      },
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, "window", { value: fakeWin, configurable: true });
+    let prevented = false;
+    try {
+      expect(
+        handleVitePreloadError({
+          preventDefault: () => {
+            prevented = true;
+          },
+        }),
+      ).toBe(false);
+      expect(prevented).toBe(false);
+    } finally {
+      if (originalDesc) Object.defineProperty(globalThis, "window", originalDesc);
+      else Reflect.deleteProperty(globalThis, "window");
+    }
+
+    // 2. NativeCastReadinessController forceFreshProbe queries native status even after cached "stopped".
+    const ctrl = new NativeCastReadinessController();
+    let calls = 0;
+    const first = await ctrl.checkActiveForConnection({
+      getCastStatus: async () => {
+        calls += 1;
+        return null;
+      },
+      isStillCurrent: () => true,
+      forceFreshProbe: true,
+    });
+    expect(first).toEqual({ kind: "ready" });
+    expect(calls).toBe(1);
+    const second = await ctrl.checkActiveForConnection({
+      getCastStatus: async () => {
+        calls += 1;
+        return {
+          deviceId: "d1",
+          deviceName: "TV",
+          channelName: "Live",
+          state: "playing",
+          errorMessage: null,
+        };
+      },
+      isStillCurrent: () => true,
+      forceFreshProbe: true,
+    });
+    expect(second).toEqual({ kind: "active" });
+    expect(calls).toBe(2);
+
+    // 3. Same-source reload while openExternalWithGuards is pending retains externalPlaybackActive.
+    const sameSourcePreview = {
+      file_path: "/tmp/disp.m3u8",
+      file_name: "disp.m3u8",
+      source_identity: "dispatcharr:same",
+      channels: [],
+      groups: [],
+      total_channels: 1,
+      live_count: 1,
+      movie_count: 0,
+      series_count: 0,
+      single_provider: true,
+      xtream_max_connections: 1,
+      dispatcharr_limited_accounts: true,
+    } as unknown as PlaylistPreview;
+    const initialGen = useAppStore.getState().playlistSourceGeneration;
+    useAppStore.setState({
+      playlist: sameSourcePreview,
+      externalPlaybackActive: false,
+      externalLaunchPendingCount: 0,
+      scanState: "idle",
+      sampleCaptureActive: false,
+      archiveVerifyRun: null,
+      archiveGuideTestRunning: false,
+      runningArchiveProbeCount: 0,
+    });
+    const launchDeferred = makeDeferred<void>();
+    const launchPromise = openExternalWithGuards({
+      result: makeChannel(0),
+      handleStopPlayer: () => {},
+      prepareExternalPlayback: async () => ({
+        outcome: { kind: "ready" },
+        isStillCurrent: () => true,
+      }),
+      openPlayer: () => launchDeferred.promise,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    useAppStore.setState({
+      playlist: { ...sameSourcePreview },
+      playlistSourceGeneration: initialGen + 1,
+    });
+    launchDeferred.resolve(undefined);
+    expect(await launchPromise).toBe(true);
+    expect(useAppStore.getState().externalPlaybackActive).toBe(true);
+    expect(useAppStore.getState().externalLaunchPendingCount).toBe(0);
+    useAppStore.setState({ playlist: null, externalPlaybackActive: false });
   });
 });
