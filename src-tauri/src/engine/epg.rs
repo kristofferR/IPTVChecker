@@ -337,6 +337,34 @@ impl EpgIndex {
         }
     }
 
+    fn insert_parsed_channels(
+        &mut self,
+        source_identity: &str,
+        mut incoming: HashMap<String, ChannelProgrammes>,
+    ) {
+        if incoming.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.sources.get_mut(source_identity) {
+            for (tvg_id, mut channel) in incoming {
+                match existing.entry(tvg_id) {
+                    Entry::Vacant(ch_entry) => {
+                        Self::finalize_programmes(&mut channel);
+                        ch_entry.insert(channel);
+                    }
+                    Entry::Occupied(mut ch_entry) => {
+                        let merged = ch_entry.get_mut();
+                        merged.items.append(&mut channel.items);
+                        Self::finalize_programmes(merged);
+                    }
+                }
+            }
+        } else {
+            Self::finalize_channels(&mut incoming);
+            self.sources.insert(source_identity.to_string(), incoming);
+        }
+    }
+
     fn finalize_channels(channels: &mut HashMap<String, ChannelProgrammes>) {
         for channel in channels.values_mut() {
             Self::finalize_programmes(channel);
@@ -1098,6 +1126,30 @@ impl<R: Read> FastXmltvScanner<R> {
             if let Some(rel) = memchr::memchr(b'<', &self.buf[self.pos..self.validated_end]) {
                 self.pos += rel;
                 return Ok(true);
+            }
+            self.pos = self.validated_end;
+            if self.refill()? == 0 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Consume only XML whitespace in the document epilogue after `</tv>` until the
+    /// next `<` (returning `Ok(true)`) or EOF (returning `Ok(false)`). Any non-whitespace
+    /// text or entity reference outside the root element is rejected.
+    fn skip_epilogue_ws_to_lt(&mut self) -> Result<bool, AppError> {
+        loop {
+            let slice = &self.buf[self.pos..self.validated_end];
+            for (i, &b) in slice.iter().enumerate() {
+                if b == b'<' {
+                    self.pos += i;
+                    return Ok(true);
+                }
+                if !is_xml_ws(b) {
+                    return Err(AppError::Other(
+                        "Failed to parse XMLTV: unexpected content after </tv>".to_string(),
+                    ));
+                }
             }
             self.pos = self.validated_end;
             if self.refill()? == 0 {
@@ -2090,7 +2142,11 @@ impl<R: Read> FastXmltvScanner<R> {
         let mut closed_xmltv_root = false;
         let mut tv_depth = 0usize;
 
-        while self.skip_to_next_lt()? {
+        while if closed_xmltv_root {
+            self.skip_epilogue_ws_to_lt()?
+        } else {
+            self.skip_to_next_lt()?
+        } {
             // Hot path: `<programme ...>` direct child of `<tv>` lying in current buffer.
             if tv_depth == 1
                 && let Some(attrs) = self.try_parse_programme_tag_fast()
@@ -2167,6 +2223,16 @@ impl<R: Read> FastXmltvScanner<R> {
                 }
                 b'?' => {
                     self.pos += 2;
+                    if closed_xmltv_root
+                        && self.ensure(4)?
+                        && self.buf[self.pos..self.pos + 3].eq_ignore_ascii_case(b"xml")
+                        && (is_xml_ws(self.buf[self.pos + 3]) || self.buf[self.pos + 3] == b'?')
+                    {
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: unexpected XML declaration after </tv>"
+                                .to_string(),
+                        ));
+                    }
                     if !self.skip_until_2(b'?', b'>')? {
                         return Err(AppError::Other(
                             "Failed to parse XMLTV: unclosed processing instruction".to_string(),
@@ -2289,16 +2355,7 @@ impl<R: Read> FastXmltvScanner<R> {
             ));
         }
 
-        if !run.parsed_channels.is_empty() {
-            EpgIndex::finalize_channels(&mut run.parsed_channels);
-            if let Some(existing) = index.sources.get_mut(source_identity) {
-                EpgIndex::merge_channel_map(existing, run.parsed_channels);
-            } else {
-                index
-                    .sources
-                    .insert(source_identity.to_string(), run.parsed_channels);
-            }
-        }
+        index.insert_parsed_channels(source_identity, run.parsed_channels);
         Ok(())
     }
 }
@@ -2362,8 +2419,16 @@ fn extract_programme_attrs(attrs: &[u8]) -> RawProgrammeAttrs<'_> {
         while i < len && is_xml_ws(attrs[i]) {
             i += 1;
         }
-        if i >= len || attrs[i] != b'=' {
+        if i >= len {
             break;
+        }
+        if attrs[i] != b'=' {
+            // Skip malformed valueless attributes (e.g. `flag channel="a"`) and
+            // continue parsing subsequent attributes.
+            if i == key_start {
+                i += 1;
+            }
+            continue;
         }
         i += 1;
         while i < len && is_xml_ws(attrs[i]) {
@@ -2374,7 +2439,12 @@ fn extract_programme_attrs(attrs: &[u8]) -> RawProgrammeAttrs<'_> {
         }
         let quote = attrs[i];
         if quote != b'"' && quote != b'\'' {
-            break;
+            // Skip unquoted vendor attribute values (e.g. `vendor=bare channel="a"`)
+            // and continue recovering later valid attributes.
+            while i < len && !is_xml_ws(attrs[i]) {
+                i += 1;
+            }
+            continue;
         }
         i += 1;
         let val_start = i;
@@ -2474,16 +2544,47 @@ fn parse_xmltv_with_decoding_reader<R: Read>(
 
     loop {
         buffer.clear();
-        match reader.read_event_into(&mut buffer) {
-            Ok(Event::Decl(_)) => {
-                // Encoding was already detected and configured before reading started.
-            }
-            Ok(Event::Start(element)) => {
-                if closed_xmltv_root {
+        let event = reader
+            .read_event_into(&mut buffer)
+            .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
+        if closed_xmltv_root {
+            match event {
+                Event::Eof => break,
+                Event::Comment(_) => continue,
+                Event::PI(pi) => {
+                    let bytes = pi.as_ref().as_bytes();
+                    if bytes.len() >= 3
+                        && bytes[..3].eq_ignore_ascii_case(b"xml")
+                        && bytes.get(3).is_none_or(|&b| is_xml_ws(b))
+                    {
+                        return Err(AppError::Other(
+                            "Failed to parse XMLTV: unexpected XML declaration after </tv>"
+                                .to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                Event::Text(text)
+                    if text
+                        .xml10_content()
+                        .as_bytes()
+                        .iter()
+                        .all(|&b| is_xml_ws(b)) =>
+                {
+                    continue;
+                }
+                _ => {
                     return Err(AppError::Other(
-                        "Failed to parse XMLTV: unexpected element after </tv>".to_string(),
+                        "Failed to parse XMLTV: unexpected content after </tv>".to_string(),
                     ));
                 }
+            }
+        }
+        match event {
+            Event::Decl(_) => {
+                // Encoding was already detected and configured before reading started.
+            }
+            Event::Start(element) => {
                 let tag_name = element.name();
                 let tag_str = tag_name.as_ref();
                 if !saw_xmltv_root {
@@ -2554,12 +2655,7 @@ fn parse_xmltv_with_decoding_reader<R: Read>(
                     _ => {}
                 }
             }
-            Ok(Event::Empty(element)) => {
-                if closed_xmltv_root {
-                    return Err(AppError::Other(
-                        "Failed to parse XMLTV: unexpected element after </tv>".to_string(),
-                    ));
-                }
+            Event::Empty(element) => {
                 if !saw_xmltv_root {
                     if element.name().as_ref() != "tv" {
                         return Err(AppError::Other(
@@ -2570,27 +2666,17 @@ fn parse_xmltv_with_decoding_reader<R: Read>(
                     closed_xmltv_root = true;
                 }
             }
-            Ok(Event::Text(text)) => {
+            Event::Text(text) => {
                 if reading_title {
                     title_buf.push_str(&text.xml10_content());
                 }
             }
-            Ok(Event::CData(text)) => {
-                if closed_xmltv_root {
-                    return Err(AppError::Other(
-                        "Failed to parse XMLTV: unexpected markup declaration".to_string(),
-                    ));
-                }
+            Event::CData(text) => {
                 if reading_title {
                     title_buf.push_str(&text.xml10_content());
                 }
             }
-            Ok(Event::DocType(_)) if closed_xmltv_root => {
-                return Err(AppError::Other(
-                    "Failed to parse XMLTV: unexpected markup declaration".to_string(),
-                ));
-            }
-            Ok(Event::GeneralRef(entity)) => {
+            Event::GeneralRef(entity) => {
                 if reading_title {
                     if let Ok(Some(ch)) = entity.resolve_char_ref() {
                         title_buf.push(ch);
@@ -2604,7 +2690,7 @@ fn parse_xmltv_with_decoding_reader<R: Read>(
                     }
                 }
             }
-            Ok(Event::End(element)) => {
+            Event::End(element) => {
                 let tag_name = element.name();
                 let tag_str = tag_name.as_ref();
                 let closes_root = element_depth == 1 && tag_str == "tv";
@@ -2648,7 +2734,7 @@ fn parse_xmltv_with_decoding_reader<R: Read>(
                 }
                 element_depth = element_depth.saturating_sub(1);
             }
-            Ok(Event::Eof) => {
+            Event::Eof => {
                 if !saw_xmltv_root {
                     return Err(AppError::Other(
                         "Failed to parse XMLTV: missing <tv> root".to_string(),
@@ -2661,23 +2747,11 @@ fn parse_xmltv_with_decoding_reader<R: Read>(
                 }
                 break;
             }
-            Ok(_) => {}
-            Err(error) => {
-                return Err(AppError::Other(format!("Failed to parse XMLTV: {error}")));
-            }
+            _ => {}
         }
     }
 
-    if !parsed_channels.is_empty() {
-        EpgIndex::finalize_channels(&mut parsed_channels);
-        if let Some(existing) = index.sources.get_mut(source_identity) {
-            EpgIndex::merge_channel_map(existing, parsed_channels);
-        } else {
-            index
-                .sources
-                .insert(source_identity.to_string(), parsed_channels);
-        }
-    }
+    index.insert_parsed_channels(source_identity, parsed_channels);
     Ok(())
 }
 
@@ -4111,24 +4185,32 @@ mod tests {
             r#"<tv/><extra/>"#,
             r#"<tv></tv><tv></tv>"#,
             r#"<tv></tv><extra></extra>"#,
+            r#"<tv/>junk"#,
+            r#"<tv><programme start="20260828200000" stop="20260828210000" channel="ch1"><title>OK</title></programme></tv>  junk"#,
+            r#"<tv></tv><!-- ok -->junk"#,
+            r#"<tv></tv>&amp;"#,
+            r#"<tv></tv><?xml version="1.0"?>"#,
+            r#"<tv></tv><?XML version="1.0"?>"#,
         ];
 
         for (i, body) in invalid_cases.iter().enumerate() {
             let mut utf8_index = EpgIndex::default();
             parse_xmltv_into(body.as_bytes(), &wanted, &mut utf8_index)
-                .expect_err(&format!("UTF-8 case {i} must reject element after </tv>"));
+                .expect_err(&format!("UTF-8 case {i} must reject invalid epilogue"));
+            assert_eq!(utf8_index.programme_count(), 0);
 
             let win1252 = format!("<?xml version=\"1.0\" encoding=\"windows-1252\"?>{body}");
             let mut win_index = EpgIndex::default();
             parse_xmltv_into(win1252.as_bytes(), &wanted, &mut win_index).expect_err(&format!(
-                "windows-1252 case {i} must reject element after </tv>"
+                "windows-1252 case {i} must reject invalid epilogue"
             ));
+            assert_eq!(win_index.programme_count(), 0);
         }
 
         let valid_trailing = concat!(
             "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\">",
             "<title>With Trailing Misc</title></programme></tv>",
-            "  \n <!-- trailing comment --> \n <?pi trailing?> \n"
+            "  \n <!-- trailing comment --> \n <?pi trailing?> <?xml-stylesheet type=\"text/xsl\" href=\"a.xsl\"?> \n"
         );
         let mut utf8_ok = EpgIndex::default();
         parse_xmltv_into(valid_trailing.as_bytes(), &wanted, &mut utf8_ok)
@@ -4170,6 +4252,69 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("long char ref failed at chunk_size={chunk_size}: {e}"));
             assert_eq!(index.programmes_for("ch1", 0, i64::MAX)[0].title, "A B");
+        }
+    }
+
+    #[test]
+    fn recovers_valid_programme_attrs_after_unquoted_vendor_value() {
+        let wanted = HashSet::from(["a".to_string()]);
+        let body = concat!(
+            r#"<tv>"#,
+            r#"<programme vendor=bare channel="a" channel="b" start="20260828200000 +0000" start="20260828220000 +0000" stop="20260828210000 +0000"><title>Recovered</title></programme>"#,
+            r#"</tv>"#,
+        );
+        let mut utf8_index = EpgIndex::default();
+        parse_xmltv_into(body.as_bytes(), &wanted, &mut utf8_index)
+            .expect("UTF-8 path should recover attrs after unquoted vendor value");
+        let utf8_progs = utf8_index.programmes_for("a", 0, i64::MAX);
+        assert_eq!(utf8_progs.len(), 1);
+        assert_eq!(utf8_progs[0].title, "Recovered");
+        assert_eq!(
+            utf8_progs[0].start,
+            parse_xmltv_time("20260828200000 +0000").unwrap()
+        );
+        assert_eq!(
+            utf8_progs[0].stop,
+            parse_xmltv_time("20260828210000 +0000").unwrap()
+        );
+
+        let win1252 = format!("<?xml version=\"1.0\" encoding=\"windows-1252\"?>{body}");
+        let mut win_index = EpgIndex::default();
+        parse_xmltv_into(win1252.as_bytes(), &wanted, &mut win_index)
+            .expect("windows-1252 path should match");
+        assert_eq!(win_index.programmes_for("a", 0, i64::MAX), utf8_progs);
+    }
+
+    #[test]
+    fn infers_omitted_stop_after_merging_existing_channel_programmes() {
+        let wanted = HashSet::from(["ch1".to_string()]);
+        let first_doc = r#"<tv><programme channel="ch1" start="20260828210000 +0000" stop="20260828220000 +0000"><title>Late Show</title></programme></tv>"#;
+        let second_doc = r#"<tv><programme channel="ch1" start="20260828200000 +0000"><title>Early Show</title></programme></tv>"#;
+        let t20 = parse_xmltv_time("20260828200000 +0000").unwrap();
+        let t21 = parse_xmltv_time("20260828210000 +0000").unwrap();
+        let t22 = parse_xmltv_time("20260828220000 +0000").unwrap();
+
+        for win1252 in [false, true] {
+            let mut index = EpgIndex::default();
+            let prefix = if win1252 {
+                "<?xml version=\"1.0\" encoding=\"windows-1252\"?>"
+            } else {
+                ""
+            };
+            let doc1 = format!("{prefix}{first_doc}");
+            let doc2 = format!("{prefix}{second_doc}");
+            parse_xmltv_into_with_source(doc1.as_bytes(), &wanted, "src1", &mut index).unwrap();
+            parse_xmltv_into_with_source(doc2.as_bytes(), &wanted, "src1", &mut index).unwrap();
+
+            let progs =
+                index.programmes_for_sources(&["src1".to_string()], "ch1", t20 - 60, t22 + 60);
+            assert_eq!(progs.len(), 2, "win1252={win1252} should retain both shows");
+            assert_eq!(progs[0].title, "Early Show");
+            assert_eq!(progs[0].start, t20);
+            assert_eq!(progs[0].stop, t21);
+            assert_eq!(progs[1].title, "Late Show");
+            assert_eq!(progs[1].start, t21);
+            assert_eq!(progs[1].stop, t22);
         }
     }
 }
