@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { resolveArchivePlayback } from "../lib/archive";
 import { isArchiveVerificationBlockingPlayback } from "../lib/externalPlayback";
 import {
   type CastStopOutcome,
@@ -70,7 +71,17 @@ export function useLazyPlayback(
 
   const [activated, setActivated] = useState(false);
   const [runtime, setRuntime] = useState<PlaybackRuntimeSnapshot | null>(null);
+  const [pendingStart, setPendingStart] = useState<{
+    channelIndex: number;
+    token: number;
+    liveDispatched: boolean;
+  } | null>(null);
   const runtimeRef = useRef<PlaybackRuntimeSnapshot | null>(null);
+  const pendingStartRef = useRef<{
+    channelIndex: number;
+    token: number;
+    liveDispatched: boolean;
+  } | null>(null);
   const playbackQueueRef = useRef<LazyPlaybackCommandQueue | null>(null);
   const castQueueRef = useRef<LazyCastActionQueue | null>(null);
   const castReadinessRef = useRef<NativeCastReadinessController | null>(null);
@@ -78,6 +89,14 @@ export function useLazyPlayback(
   const storeSourceGenRef = useRef(useAppStore.getState().playlistSourceGeneration);
   const sourceEpochRef = useRef(0);
   const playActionTokenRef = useRef(0);
+
+  const updatePendingStart = useCallback(
+    (next: { channelIndex: number; token: number; liveDispatched: boolean } | null) => {
+      pendingStartRef.current = next;
+      setPendingStart(next);
+    },
+    [],
+  );
 
   const getPlaybackQueue = useCallback(() => {
     if (!playbackQueueRef.current) {
@@ -103,11 +122,12 @@ export function useLazyPlayback(
   const invalidateCurrentSource = useCallback(() => {
     sourceEpochRef.current += 1;
     playActionTokenRef.current += 1;
+    updatePendingStart(null);
     const epoch = sourceEpochRef.current;
     playbackQueueRef.current?.invalidateSource(epoch);
     castQueueRef.current?.invalidateSource(epoch);
     onActionSupersededRef.current?.();
-  }, []);
+  }, [updatePendingStart]);
 
   // Synchronously observe store-committed playlist source switches without
   // waiting for React's passive commit/effect cycle.
@@ -141,10 +161,19 @@ export function useLazyPlayback(
           next.chromecast.session,
           Boolean(next.chromecast.statusSynced),
         );
+        const pending = pendingStartRef.current;
+        if (pending) {
+          const liveIdx = next.streamPlayer.activeChannelIndex;
+          const liveSettled =
+            next.streamPlayer.playerState === "idle" || next.streamPlayer.playerState === "error";
+          if (liveIdx === pending.channelIndex || (pending.liveDispatched && liveSettled)) {
+            updatePendingStart(null);
+          }
+        }
       }
       setRuntime(next);
     },
-    [getCastReadiness],
+    [getCastReadiness, updatePendingStart],
   );
 
   const allowedScanRunTokenRef = useRef<number | null>(null);
@@ -163,26 +192,38 @@ export function useLazyPlayback(
     const epoch = sourceEpochRef.current;
     if (isPlaybackBlockedByConnectionGuard(allowedScanRunTokenRef.current)) {
       playbackQueueRef.current?.cancelPendingStarts();
+      updatePendingStart(null);
       if (latestState.playIntentActive) {
         latestState.setPlayIntentActive(false);
       }
+    } else if (
+      pendingStartRef.current &&
+      !pendingStartRef.current.liveDispatched &&
+      playbackQueueRef.current?.hasPendingStart(epoch)
+    ) {
+      pendingStartRef.current = { ...pendingStartRef.current, liveDispatched: true };
     }
     playbackQueueRef.current?.flush(live.streamPlayer, epoch);
     castQueueRef.current?.flush(live.chromecast, epoch);
-  }, [invalidateCurrentSource]);
+  }, [invalidateCurrentSource, updatePendingStart]);
 
-  const failPendingCommands = useCallback((error: unknown) => {
-    playActionTokenRef.current += 1;
-    allowedScanRunTokenRef.current = null;
-    runtimeRef.current = null;
-    setRuntime(null);
-    setActivated(false);
-    playbackQueueRef.current?.clear();
-    castQueueRef.current?.failAll(error);
-  }, []);
+  const failPendingCommands = useCallback(
+    (error: unknown) => {
+      playActionTokenRef.current += 1;
+      allowedScanRunTokenRef.current = null;
+      updatePendingStart(null);
+      runtimeRef.current = null;
+      setRuntime(null);
+      setActivated(false);
+      playbackQueueRef.current?.clear();
+      castQueueRef.current?.failAll(error);
+    },
+    [updatePendingStart],
+  );
 
   const dispatchStartAction = useCallback(
     (
+      channelIndex: number,
       runLive: (live: UseStreamPlayerReturn) => void,
       enqueueForEpoch: (queue: LazyPlaybackCommandQueue, epoch: number) => void,
     ) => {
@@ -215,12 +256,18 @@ export function useLazyPlayback(
         return true;
       };
       if (!isStillCurrent()) {
+        updatePendingStart(null);
         return;
       }
       const readiness = getCastReadiness();
       const liveNow = runtimeRef.current?.streamPlayer;
 
       if (liveNow && readiness.state === "stopped") {
+        // Publish the target channel synchronously in App's render batch so
+        // selecting + playing a new channel (e.g. ArrowUp/ArrowDown surfing)
+        // never lets App's auto-stop effect observe the previous channel index
+        // before PlaybackRuntime's layout effect syncs back.
+        updatePendingStart({ channelIndex, token: capturedToken, liveDispatched: true });
         // Supersede any queued play from before runtime mount so a delayed
         // drain cannot play an older request after this live play starts.
         playbackQueueRef.current?.cancelPendingStarts();
@@ -228,6 +275,7 @@ export function useLazyPlayback(
         return;
       }
 
+      updatePendingStart({ channelIndex, token: capturedToken, liveDispatched: false });
       activate();
 
       if (readiness.state === "stopped") {
@@ -243,19 +291,31 @@ export function useLazyPlayback(
         })
         .then((outcome) => {
           if (outcome.kind === "aborted_stale") {
+            if (pendingStartRef.current?.token === capturedToken) {
+              updatePendingStart(null);
+            }
             return;
           }
           if (outcome.kind === "failed") {
+            if (pendingStartRef.current?.token === capturedToken) {
+              updatePendingStart(null);
+            }
             if (isStillCurrent()) {
               onCastStopFailedRef.current?.(outcome.error);
             }
             return;
           }
           if (!isStillCurrent()) {
+            if (pendingStartRef.current?.token === capturedToken) {
+              updatePendingStart(null);
+            }
             return;
           }
           const currentLive = runtimeRef.current?.streamPlayer;
           if (currentLive) {
+            if (pendingStartRef.current?.token === capturedToken) {
+              pendingStartRef.current = { ...pendingStartRef.current, liveDispatched: true };
+            }
             playbackQueueRef.current?.cancelPendingStarts();
             runLive(currentLive);
             return;
@@ -263,12 +323,13 @@ export function useLazyPlayback(
           enqueueForEpoch(getPlaybackQueue(), capturedEpoch);
         });
     },
-    [activate, getCastReadiness, getCastStatusFn, getPlaybackQueue, stopCastFn],
+    [activate, getCastReadiness, getCastStatusFn, getPlaybackQueue, stopCastFn, updatePendingStart],
   );
 
   const play = useCallback(
     (result: ChannelResult) => {
       dispatchStartAction(
+        result.index,
         (live) => live.play(result),
         (queue, epoch) => queue.enqueue({ kind: "play", result, sourceEpoch: epoch }),
       );
@@ -279,6 +340,7 @@ export function useLazyPlayback(
   const retry = useCallback(
     (result: ChannelResult) => {
       dispatchStartAction(
+        result.index,
         (live) => live.retry(result),
         (queue, epoch) => queue.enqueue({ kind: "retry", result, sourceEpoch: epoch }),
       );
@@ -288,7 +350,11 @@ export function useLazyPlayback(
 
   const playArchive = useCallback(
     (result: ChannelResult, archiveOptions: ArchivePlayOptions) => {
+      if (!resolveArchivePlayback(result, archiveOptions)) {
+        return;
+      }
       dispatchStartAction(
+        result.index,
         (live) => live.playArchive(result, archiveOptions),
         (queue, epoch) =>
           queue.enqueue({
@@ -305,6 +371,7 @@ export function useLazyPlayback(
   const resumeArchive = useCallback(
     (session: ArchiveSession) => {
       dispatchStartAction(
+        session.baseResult.index,
         (live) => live.resumeArchive(session),
         (queue, epoch) => queue.enqueue({ kind: "resumeArchive", session, sourceEpoch: epoch }),
       );
@@ -337,21 +404,25 @@ export function useLazyPlayback(
     getPlaybackQueue().enqueue({ kind: "goLive", sourceEpoch: sourceEpochRef.current });
   }, [getPlaybackQueue]);
 
-  const stop = useCallback((stopOptions?: { preserveArchiveSession?: boolean }) => {
-    playActionTokenRef.current += 1;
-    const live = runtimeRef.current?.streamPlayer;
-    if (live) {
-      // Drop any queued playback starts not yet drained by the microtask so
-      // `stop()` can never be followed by a stale queued `play()`.
-      playbackQueueRef.current?.cancelPendingStarts();
-      live.stop(stopOptions);
-      return;
-    }
-    // Do not activate the playback engine solely because stop() was called while idle.
-    if (playbackQueueRef.current && playbackQueueRef.current.length > 0) {
-      playbackQueueRef.current.enqueue({ kind: "stop", options: stopOptions });
-    }
-  }, []);
+  const stop = useCallback(
+    (stopOptions?: { preserveArchiveSession?: boolean }) => {
+      playActionTokenRef.current += 1;
+      updatePendingStart(null);
+      const live = runtimeRef.current?.streamPlayer;
+      if (live) {
+        // Drop any queued playback starts not yet drained by the microtask so
+        // `stop()` can never be followed by a stale queued `play()`.
+        playbackQueueRef.current?.cancelPendingStarts();
+        live.stop(stopOptions);
+        return;
+      }
+      // Do not activate the playback engine solely because stop() was called while idle.
+      if (playbackQueueRef.current && playbackQueueRef.current.length > 0) {
+        playbackQueueRef.current.enqueue({ kind: "stop", options: stopOptions });
+      }
+    },
+    [updatePendingStart],
+  );
 
   const setArchiveSession = useCallback(
     (session: ArchiveSession | null) => {
@@ -492,19 +563,23 @@ export function useLazyPlayback(
     }, [getCastReadiness, getCastStatusFn]);
 
   const livePlayer = runtime?.streamPlayer ?? null;
+  const isPendingSwitch =
+    pendingStart !== null && pendingStart.channelIndex !== (livePlayer?.activeChannelIndex ?? null);
   const streamPlayer = useMemo<LazyStreamPlayerController>(
     () => ({
-      playerState: livePlayer?.playerState ?? "idle",
-      errorMessage: livePlayer?.errorMessage ?? null,
+      playerState: isPendingSwitch ? "loading" : (livePlayer?.playerState ?? "idle"),
+      errorMessage: isPendingSwitch ? null : (livePlayer?.errorMessage ?? null),
       volume: livePlayer?.volume ?? 1,
       muted: livePlayer?.muted ?? false,
-      isPaused: livePlayer?.isPaused ?? false,
-      isRecovering: livePlayer?.isRecovering ?? false,
-      recoveryAttempt: livePlayer?.recoveryAttempt ?? null,
-      recoveryMessage: livePlayer?.recoveryMessage ?? null,
-      activeChannelIndex: livePlayer?.activeChannelIndex ?? null,
+      isPaused: isPendingSwitch ? false : (livePlayer?.isPaused ?? false),
+      isRecovering: isPendingSwitch ? false : (livePlayer?.isRecovering ?? false),
+      recoveryAttempt: isPendingSwitch ? null : (livePlayer?.recoveryAttempt ?? null),
+      recoveryMessage: isPendingSwitch ? null : (livePlayer?.recoveryMessage ?? null),
+      activeChannelIndex: isPendingSwitch
+        ? pendingStart.channelIndex
+        : (livePlayer?.activeChannelIndex ?? null),
       videoElement: livePlayer?.videoElement ?? null,
-      streamMetadata: livePlayer?.streamMetadata ?? null,
+      streamMetadata: isPendingSwitch ? null : (livePlayer?.streamMetadata ?? null),
       archiveSession: livePlayer?.archiveSession ?? null,
       setArchiveSession,
       resumeArchive,
@@ -519,6 +594,8 @@ export function useLazyPlayback(
       toggleMute,
     }),
     [
+      isPendingSwitch,
+      pendingStart,
       livePlayer,
       setArchiveSession,
       resumeArchive,

@@ -109,6 +109,14 @@ export class LazyPlaybackCommandQueue {
     return this.commands.length;
   }
 
+  hasPendingStart(currentSourceEpoch?: number): boolean {
+    return this.commands.some((command) => {
+      if (!START_KINDS.has(command.kind)) return false;
+      const epoch = commandSourceEpoch(command);
+      return currentSourceEpoch === undefined || epoch === null || epoch === currentSourceEpoch;
+    });
+  }
+
   flush(target: UseStreamPlayerReturn, currentSourceEpoch?: number): void {
     if (this.commands.length === 0) return;
     const pending = this.commands;

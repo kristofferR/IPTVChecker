@@ -2151,4 +2151,191 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
     expect(useAppStore.getState().externalLaunchPendingCount).toBe(0);
     useAppStore.setState({ playlist: null, externalPlaybackActive: false });
   });
+
+  test("arrow-key channel switch while playing keeps new stream playing instead of triggering App auto-stop", async () => {
+    const ch0 = makeChannel(0);
+    const ch1 = makeChannel(1);
+    const ch2 = makeChannel(2);
+    const calls: string[] = [];
+    const leakedMetadataWrites: Array<{ idx: number; width: number | null }> = [];
+    const apiBox: { current: ReturnType<typeof useLazyPlayback> | null } = { current: null };
+
+    useAppStore.setState({
+      playlist: null,
+      selectedChannel: ch0,
+      playIntentActive: true,
+      scanState: "idle",
+      sampleCaptureActive: false,
+      archiveVerifyRun: null,
+    });
+
+    await withMinimalDom(async (container) => {
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(ArrowSurfAppHarness, {
+              calls,
+              leakedMetadataWrites,
+              apiBox,
+            }),
+          );
+        });
+        expect(apiBox.current?.streamPlayer.activeChannelIndex).toBe(0);
+        expect(apiBox.current?.streamPlayer.playerState).toBe("playing");
+
+        // ArrowDown from ch0 -> ch1 (ChannelTable.moveFocusBy calls select + play together).
+        await act(async () => {
+          useAppStore.getState().setSelectedChannel(ch1);
+          useAppStore.getState().setPlayIntentActive(true);
+          apiBox.current?.streamPlayer.play(ch1);
+        });
+        expect(calls).toEqual(["play:1"]);
+        expect(apiBox.current?.streamPlayer.activeChannelIndex).toBe(1);
+        expect(apiBox.current?.streamPlayer.playerState).toBe("loading");
+        expect(useAppStore.getState().playIntentActive).toBe(true);
+        expect(leakedMetadataWrites).toEqual([]);
+
+        // Rapid ArrowDown from ch1 -> ch2 while still loading.
+        await act(async () => {
+          useAppStore.getState().setSelectedChannel(ch2);
+          useAppStore.getState().setPlayIntentActive(true);
+          apiBox.current?.streamPlayer.play(ch2);
+        });
+        expect(calls).toEqual(["play:1", "play:2"]);
+        expect(apiBox.current?.streamPlayer.activeChannelIndex).toBe(2);
+        expect(useAppStore.getState().playIntentActive).toBe(true);
+
+        // Plain single-click onto ch0 (no play call) still triggers App auto-stop.
+        await act(async () => {
+          useAppStore.getState().setSelectedChannel(ch0);
+        });
+        expect(calls).toEqual(["play:1", "play:2", "stop"]);
+        expect(apiBox.current?.streamPlayer.activeChannelIndex).toBeNull();
+        expect(apiBox.current?.streamPlayer.playerState).toBe("idle");
+        expect(useAppStore.getState().playIntentActive).toBe(false);
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
+
+    useAppStore.setState({ selectedChannel: null, playIntentActive: false });
+  });
 });
+
+function MockArrowSurfRuntime({
+  calls,
+  onSync,
+  onDrain,
+}: {
+  calls: string[];
+  onSync: ReturnType<typeof useLazyPlayback>["syncRuntime"];
+  onDrain: ReturnType<typeof useLazyPlayback>["drainQueuedCommands"];
+}) {
+  const [activeChannelIndex, setActiveChannelIndex] = React.useState<number | null>(0);
+  const [playerState, setPlayerState] = React.useState<"idle" | "loading" | "playing">("playing");
+  const [streamMetadata, setStreamMetadata] = React.useState<{
+    width: number | null;
+  } | null>({ width: 1920 });
+
+  const play = React.useCallback(
+    (result: ChannelResult) => {
+      calls.push(`play:${result.index}`);
+      setStreamMetadata(null);
+      setPlayerState("loading");
+      setActiveChannelIndex(result.index);
+    },
+    [calls],
+  );
+
+  const stop = React.useCallback(() => {
+    calls.push("stop");
+    setStreamMetadata(null);
+    setPlayerState("idle");
+    setActiveChannelIndex(null);
+  }, [calls]);
+
+  const mockPlayer = React.useMemo(
+    () =>
+      ({
+        ...makeMockPlayer().player,
+        playerState,
+        activeChannelIndex,
+        streamMetadata,
+        play,
+        stop,
+      }) as unknown as UseStreamPlayerReturn,
+    [playerState, activeChannelIndex, streamMetadata, play, stop],
+  );
+
+  const mockCast = React.useMemo<UseChromecastResult>(
+    () => ({
+      devices: [],
+      discovering: false,
+      session: null,
+      error: null,
+      statusSynced: true,
+      refreshDevices: async () => {},
+      cast: async () => {},
+      stop: async () => {},
+    }),
+    [],
+  );
+
+  useLayoutEffect(() => {
+    onSync({ streamPlayer: mockPlayer, chromecast: mockCast });
+  }, [onSync, mockPlayer, mockCast]);
+
+  useStrictModeSafeDrain(onDrain);
+  return null;
+}
+
+function ArrowSurfAppHarness({
+  calls,
+  leakedMetadataWrites,
+  apiBox,
+}: {
+  calls: string[];
+  leakedMetadataWrites: Array<{ idx: number; width: number | null }>;
+  apiBox: { current: ReturnType<typeof useLazyPlayback> | null };
+}) {
+  const selectedChannelIndex = useAppStore((s) => s.selectedChannel?.index ?? null);
+  const api = useLazyPlayback("playlist-arrow-surf", {
+    getCastStatus: async () => null,
+    stopCast: async () => {},
+  });
+  apiBox.current = api;
+  const { activeChannelIndex: playbackChannelIndex, stop: stopStream } = api.streamPlayer;
+
+  // Mirrors App.tsx successful-playback metadata sync guard.
+  useEffect(() => {
+    const idx = api.streamPlayer.activeChannelIndex;
+    if (idx === null || api.streamPlayer.playerState !== "playing") return;
+    const width = api.streamPlayer.streamMetadata?.width ?? null;
+    if (idx !== 0 && width === 1920) {
+      leakedMetadataWrites.push({ idx, width });
+    }
+  }, [
+    api.streamPlayer.activeChannelIndex,
+    api.streamPlayer.playerState,
+    api.streamPlayer.streamMetadata,
+    leakedMetadataWrites,
+  ]);
+
+  // Mirrors App.tsx auto-stop effect on selection change.
+  useEffect(() => {
+    if (playbackChannelIndex === null) return;
+    if (selectedChannelIndex === null || selectedChannelIndex !== playbackChannelIndex) {
+      useAppStore.getState().setPlayIntentActive(false);
+      stopStream();
+    }
+  }, [selectedChannelIndex, playbackChannelIndex, stopStream]);
+
+  return React.createElement(MockArrowSurfRuntime, {
+    calls,
+    onSync: api.syncRuntime,
+    onDrain: api.drainQueuedCommands,
+  });
+}
