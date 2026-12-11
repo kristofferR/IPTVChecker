@@ -345,26 +345,9 @@ pub async fn capture_playback_screenshot(
     ensure_capture_url(&url)?;
     let stream_url = stream_url.filter(|value| ensure_capture_url(value).is_ok());
 
-    let (skip_screenshots, user_agent, screenshot_format, custom_dir, low_space_threshold_gb) = {
-        let state = app.state::<Arc<AppState>>();
-        let settings = state.settings.lock().await;
-        (
-            settings.skip_screenshots,
-            settings.user_agent.clone(),
-            settings.screenshot_format,
-            settings.screenshots_dir.clone(),
-            settings.low_space_threshold_gb,
-        )
-    };
-    if skip_screenshots {
-        return Ok(None);
-    }
-
-    let (ffmpeg_available, _) = ffmpeg::check_availability(&app).await;
-    if !ffmpeg_available {
-        return Ok(None);
-    }
-
+    // Register cancellation before any setup `.await` so a cancellation sent
+    // while reading settings or checking ffmpeg availability cancels this run
+    // before it can open a provider connection.
     let state = app.state::<Arc<AppState>>().inner().clone();
     let seq = state
         .playback_screenshot_seq
@@ -402,6 +385,25 @@ pub async fn capture_playback_screenshot(
         seq,
     };
 
+    let (skip_screenshots, user_agent, screenshot_format, custom_dir, low_space_threshold_gb) = {
+        let settings = state.settings.lock().await;
+        (
+            settings.skip_screenshots,
+            settings.user_agent.clone(),
+            settings.screenshot_format,
+            settings.screenshots_dir.clone(),
+            settings.low_space_threshold_gb,
+        )
+    };
+    if cancel.is_cancelled() || skip_screenshots {
+        return Ok(None);
+    }
+
+    let (ffmpeg_available, _) = ffmpeg::check_availability(&app).await;
+    if cancel.is_cancelled() || !ffmpeg_available {
+        return Ok(None);
+    }
+
     let custom_dir_is_none = custom_dir.is_none();
     let cache_root = media_cache_root(&app);
     let output_dir = tokio::task::spawn_blocking(move || {
@@ -411,6 +413,9 @@ pub async fn capture_playback_screenshot(
     .map_err(|error| {
         AppError::Other(format!("Failed to prepare playback screenshot: {}", error))
     })??;
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     register_media_root(&app, &output_dir);
 
     let file_name = format!(

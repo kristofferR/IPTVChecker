@@ -42,18 +42,19 @@ export type PlaybackFrameCaptureResult =
   | { kind: "unsupported" }
   | { kind: "captured"; format: "webp" | "png"; dataBase64: string };
 
-export function isLocalhostHttpUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    return (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      (parsed.hostname === "127.0.0.1" ||
-        parsed.hostname === "localhost" ||
-        parsed.hostname === "[::1]")
-    );
-  } catch {
-    return false;
-  }
+export function matchesPlaybackCaptureTarget(
+  playerSourceKey: string | null,
+  playerChannelUrl: string | null,
+  resultSourceKey: string | null,
+  resultChannelUrl: string,
+): boolean {
+  return (
+    playerSourceKey !== null &&
+    resultSourceKey !== null &&
+    playerChannelUrl !== null &&
+    playerSourceKey === resultSourceKey &&
+    playerChannelUrl === resultChannelUrl
+  );
 }
 
 export function computeThumbnailDimensions(

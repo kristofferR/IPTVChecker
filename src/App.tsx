@@ -1798,6 +1798,8 @@ export default function App() {
 
   usePlaybackScreenshot({
     activeChannelIndex: streamPlayer.activeChannelIndex,
+    activeChannelUrl: streamPlayer.activeChannelUrl,
+    activeSourceKey: streamPlayer.activeSourceKey,
     playerState: streamPlayer.playerState,
     hasArchiveSession: streamPlayer.archiveSession !== null,
     videoElement: streamPlayer.videoElement,

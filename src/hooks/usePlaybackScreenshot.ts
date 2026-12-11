@@ -3,6 +3,7 @@ import { isSingleConnectionPlaylist, type PlayerState } from "../lib/playback";
 import {
   captureVideoFrame,
   enqueueFallbackCapture,
+  matchesPlaybackCaptureTarget,
   type PendingFallbackCapture,
 } from "../lib/playbackScreenshot";
 import { isScanActive } from "../lib/scanState";
@@ -33,6 +34,8 @@ function hasRunningArchiveProbe(): boolean {
 
 export interface UsePlaybackScreenshotOptions {
   activeChannelIndex: number | null;
+  activeChannelUrl: string | null;
+  activeSourceKey: string | null;
   playerState: PlayerState;
   hasArchiveSession: boolean;
   videoElement: HTMLVideoElement | null;
@@ -55,6 +58,8 @@ export interface UsePlaybackScreenshotOptions {
  */
 export function usePlaybackScreenshot({
   activeChannelIndex,
+  activeChannelUrl,
+  activeSourceKey,
   playerState,
   hasArchiveSession,
   videoElement,
@@ -130,7 +135,12 @@ export function usePlaybackScreenshot({
 
     const state = useAppStore.getState();
     const existing = selectResultByIndex(state, activeChannelIndex);
-    if (!existing || existing.screenshot_path || existing.audio_only) {
+    if (
+      !existing ||
+      !matchesPlaybackCaptureTarget(activeSourceKey, activeChannelUrl, sourceKey, existing.url) ||
+      existing.screenshot_path ||
+      existing.audio_only
+    ) {
       return;
     }
 
@@ -145,9 +155,16 @@ export function usePlaybackScreenshot({
     const runCapture = (retryStage: 0 | 1 | 2) => {
       if (cancelled) return;
       const latestState = useAppStore.getState();
+      const latestSourceKey = playlistSourceKey(latestState.playlist);
       const current = selectResultByIndex(latestState, activeChannelIndex);
       if (
         !current ||
+        !matchesPlaybackCaptureTarget(
+          activeSourceKey,
+          activeChannelUrl,
+          latestSourceKey,
+          current.url,
+        ) ||
         current.url !== existing.url ||
         current.screenshot_path ||
         current.audio_only ||
@@ -209,6 +226,8 @@ export function usePlaybackScreenshot({
     };
   }, [
     activeChannelIndex,
+    activeChannelUrl,
+    activeSourceKey,
     applySavedScreenshot,
     hasArchiveSession,
     playerState,

@@ -47,7 +47,6 @@ import {
 } from "../lib/playback";
 import type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
 import { observePlayback, type PlaybackObserver } from "../lib/playbackObserver";
-import { isLocalhostHttpUrl } from "../lib/playbackScreenshot";
 import { confirmPlaybackStarted } from "../lib/playbackStartup";
 import {
   type PlaybackEndReason,
@@ -83,6 +82,8 @@ export interface UseStreamPlayerReturn {
   recoveryAttempt: number | null;
   recoveryMessage: string | null;
   activeChannelIndex: number | null;
+  activeChannelUrl: string | null;
+  activeSourceKey: string | null;
   videoElement: HTMLVideoElement;
   streamMetadata: StreamMetadata | null;
   archiveSession: ArchiveSession | null;
@@ -176,6 +177,9 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
   const [recoveryAttempt, setRecoveryAttempt] = useState<number | null>(null);
   const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
   const [activeChannelIndex, setActiveChannelIndex] = useState<number | null>(null);
+  const [activeChannelUrl, setActiveChannelUrl] = useState<string | null>(null);
+  const [activeSourceKey, setActiveSourceKey] = useState<string | null>(null);
+  const currentSourceKeyRef = useRef<string | null>(null);
   const [streamMetadata, setStreamMetadata] = useState<StreamMetadata | null>(null);
   const [archiveSession, setArchiveSessionState] = useState<ArchiveSession | null>(null);
   const archiveSessionRef = useRef<ArchiveSession | null>(null);
@@ -460,6 +464,7 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       isPausedRef.current = false;
       clearRecoveryTimer();
       currentChannelRef.current = null;
+      currentSourceKeyRef.current = null;
       recoveryTimestampsRef.current = [];
       hasStartedPlayingRef.current = false;
       playbackStartedAtRef.current = null;
@@ -470,6 +475,8 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       setErrorMessage(null);
       setIsPaused(false);
       setActiveChannelIndex(null);
+      setActiveChannelUrl(null);
+      setActiveSourceKey(null);
       if (!options?.preserveArchiveSession) {
         setArchiveSession(null);
       }
@@ -517,7 +524,10 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
           : describePlaybackFailure(reason),
       );
       setIsPaused(false);
+      currentSourceKeyRef.current = null;
       setActiveChannelIndex(null);
+      setActiveChannelUrl(null);
+      setActiveSourceKey(null);
       // A failed archive URL says nothing about the live channel's health, so
       // let the caller distinguish it from a live channel failure.
       onPlaybackFailedRef.current?.(result, notifyBackend && !archiveSessionRef.current);
@@ -609,6 +619,8 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       setErrorMessage(null);
       setIsPaused(false);
       setActiveChannelIndex(recoveryResult.index);
+      setActiveChannelUrl(recoveryResult.url);
+      setActiveSourceKey(currentSourceKeyRef.current);
 
       recoveryTimerRef.current = setTimeout(() => {
         if (playbackSessionIdRef.current !== sessionId) {
@@ -659,6 +671,7 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       signal: AbortSignal,
       timeoutMs = PLAYBACK_ROUTE_TIMEOUT_MS,
       audioOnly = false,
+      appOwnedProxy = false,
     ): Promise<boolean> => {
       return new Promise((resolve) => {
         if (signal.aborted) {
@@ -747,10 +760,10 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
         // WebKit can drop every interlaced frame when its audio clock starts
         // first. Preroll video silently, then restore the user's audio settings.
         nativeVideoPrerollRef.current = !audioOnly;
-        // Localhost proxy responses always carry Access-Control-Allow-Origin: *,
-        // so anonymous CORS enables canvas frame capture without risking load
-        // failures against remote upstream servers that omit CORS headers.
-        if (isLocalhostHttpUrl(url)) {
+        // Only set anonymous CORS for URLs served by our own local proxy
+        // (which always sends Access-Control-Allow-Origin: *); user-imported
+        // localhost streams keep default no-CORS behavior.
+        if (appOwnedProxy) {
           videoElement.crossOrigin = "anonymous";
         } else {
           videoElement.removeAttribute("crossorigin");
@@ -775,7 +788,13 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
         if (signal.aborted) return false;
         const localUrl = await startLocalPlayback(url, requestId);
         if (signal.aborted) return false;
-        playing = await tryNativePlayback(localUrl, signal, PLAYBACK_ROUTE_TIMEOUT_MS, audioOnly);
+        playing = await tryNativePlayback(
+          localUrl,
+          signal,
+          PLAYBACK_ROUTE_TIMEOUT_MS,
+          audioOnly,
+          true,
+        );
         return playing;
       } catch (error) {
         lastErrorRef.current = error instanceof Error ? error.message : "Archive remux failed";
@@ -1113,6 +1132,8 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       setErrorMessage(null);
       setIsPaused(false);
       setActiveChannelIndex(result.index);
+      setActiveChannelUrl(result.url);
+      setActiveSourceKey(currentSourceKeyRef.current);
       if (recoveryAttemptCount > 0) {
         showRecoveryUi(recoveryAttemptCount);
       } else {
@@ -1570,6 +1591,9 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       const sessionId = playbackSessionIdRef.current;
       clearRecoveryTimer();
       currentChannelRef.current = result;
+      currentSourceKeyRef.current = state.playlist
+        ? (state.playlist.source_identity ?? state.playlist.file_path)
+        : null;
       recoveryTimestampsRef.current = [];
       hasStartedPlayingRef.current = false;
       playbackStartedAtRef.current = performance.now();
@@ -1711,6 +1735,8 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
     recoveryAttempt,
     recoveryMessage,
     activeChannelIndex,
+    activeChannelUrl,
+    activeSourceKey,
     videoElement,
     streamMetadata,
     archiveSession,
