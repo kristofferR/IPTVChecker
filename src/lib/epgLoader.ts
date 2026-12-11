@@ -1,6 +1,6 @@
 import { useAppStore } from "../store";
 import { cachedDispatcharrIdsForResult } from "./dispatcharr";
-import { registerEpgCancelHandler } from "./epgCancelBridge";
+import { pendingFallbackEpgCancels, registerEpgCancelHandler } from "./epgCancelBridge";
 import { logger } from "./logger";
 import { cancelEpgLoad, getEpgProgrammes, loadEpg } from "./tauri";
 import type { ChannelResult, EpgLoadSummary, EpgProgramme } from "./types";
@@ -13,7 +13,7 @@ let epgLoad: {
   summary: EpgLoadSummary | null;
   loadedAt: number | null;
 } | null = null;
-let pendingEpgCancel: Promise<void> = Promise.resolve();
+let pendingEpgCancel: Promise<void> = pendingFallbackEpgCancels();
 const EPG_LOAD_TTL_MS = 6 * 60 * 60 * 1_000;
 
 /**

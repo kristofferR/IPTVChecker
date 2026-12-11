@@ -14,6 +14,14 @@ export function registerEpgCancelHandler(handler: CancelEpgHandler): void {
   registeredCancelEpg = handler;
 }
 
+/**
+ * Cancellations issued before the loader registered. The loader's first load
+ * waits for them so it cannot start ahead of an outgoing playlist's cancel.
+ */
+export function pendingFallbackEpgCancels(): Promise<void> {
+  return fallbackCancelQueue;
+}
+
 export function cancelEpgLoadsBridge(): Promise<void> {
   if (registeredCancelEpg) {
     return registeredCancelEpg();

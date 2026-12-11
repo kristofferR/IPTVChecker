@@ -33,14 +33,24 @@ export interface UseLazyPlaybackOptions {
   onActionSuperseded?: () => void;
 }
 
-function isPlaybackBlockedByConnectionGuard(allowedScanRunToken: number | null = null): boolean {
+/** The scan run a playback request was made in, and whether it may overlap it. */
+interface PlaybackScanContext {
+  scanRunToken: number;
+  /** The request was made during that (active) scan, e.g. via "Proceed". */
+  allowActiveScan: boolean;
+}
+
+function isPlaybackBlockedByConnectionGuard(context: PlaybackScanContext | null = null): boolean {
   const state = useAppStore.getState();
   if (!isSingleConnectionPlaylist(state.playlist)) {
     return false;
   }
-  const blockedByScan =
-    isScanActive(state.scanState) &&
-    (allowedScanRunToken === null || state.scanRunToken !== allowedScanRunToken);
+  // A scan that started after the request blocks it even if it already ended:
+  // a delayed start must not replay a request the scan superseded.
+  const blockedByScan = context
+    ? state.scanRunToken !== context.scanRunToken ||
+      (isScanActive(state.scanState) && !context.allowActiveScan)
+    : isScanActive(state.scanState);
   return blockedByScan || state.sampleCaptureActive || isArchiveVerificationBlockingPlayback();
 }
 
@@ -176,7 +186,7 @@ export function useLazyPlayback(
     [getCastReadiness, updatePendingStart],
   );
 
-  const allowedScanRunTokenRef = useRef<number | null>(null);
+  const scanContextRef = useRef<PlaybackScanContext | null>(null);
 
   const drainQueuedCommands = useCallback(() => {
     const live = runtimeRef.current;
@@ -190,7 +200,7 @@ export function useLazyPlayback(
       invalidateCurrentSource();
     }
     const epoch = sourceEpochRef.current;
-    if (isPlaybackBlockedByConnectionGuard(allowedScanRunTokenRef.current)) {
+    if (isPlaybackBlockedByConnectionGuard(scanContextRef.current)) {
       playbackQueueRef.current?.cancelPendingStarts();
       updatePendingStart(null);
       if (latestState.playIntentActive) {
@@ -210,7 +220,7 @@ export function useLazyPlayback(
   const failPendingCommands = useCallback(
     (error: unknown) => {
       playActionTokenRef.current += 1;
-      allowedScanRunTokenRef.current = null;
+      scanContextRef.current = null;
       updatePendingStart(null);
       runtimeRef.current = null;
       setRuntime(null);
@@ -234,10 +244,11 @@ export function useLazyPlayback(
       // If playback was explicitly requested while a scan was already active
       // (e.g., user confirmed "Proceed" in the scan-interference dialog), allow
       // that exact scan run while still cancelling if a *new* scan starts.
-      const allowedScanToken = isScanActive(initialState.scanState)
-        ? initialState.scanRunToken
-        : null;
-      allowedScanRunTokenRef.current = allowedScanToken;
+      const scanContext: PlaybackScanContext = {
+        scanRunToken: initialState.scanRunToken,
+        allowActiveScan: isScanActive(initialState.scanState),
+      };
+      scanContextRef.current = scanContext;
       const isStillCurrent = () => {
         const state = useAppStore.getState();
         if (
@@ -247,7 +258,7 @@ export function useLazyPlayback(
         ) {
           return false;
         }
-        if (isPlaybackBlockedByConnectionGuard(allowedScanToken)) {
+        if (isPlaybackBlockedByConnectionGuard(scanContext)) {
           if (state.playIntentActive) {
             state.setPlayIntentActive(false);
           }
