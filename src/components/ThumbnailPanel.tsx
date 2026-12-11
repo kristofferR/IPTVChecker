@@ -24,6 +24,7 @@ import {
   selectedArchiveStream,
 } from "../lib/dispatcharr";
 import { formatAudioInfo, formatVideoBitrate, formatVideoInfo, statusLabel } from "../lib/format";
+import { LIGHTBOX_CLOSE_MS, type RectLike, runLightboxFlip } from "../lib/lightboxFlip";
 import { isScanActive, type ScanState } from "../lib/scanState";
 import { setPlayerFullscreen } from "../lib/tauri";
 import { getThumbnailDisplayState } from "../lib/thumbnailState";
@@ -80,29 +81,6 @@ interface ThumbnailPanelProps {
   onGoLive?: () => void;
 }
 
-function animateVideoFlip(
-  videoElement: HTMLVideoElement,
-  dx: number,
-  dy: number,
-  sw: number,
-  sh: number,
-): void {
-  videoElement.style.transformOrigin = "top left";
-  videoElement.style.transform = `translate(${dx}px, ${dy}px) scale(${sw}, ${sh})`;
-  requestAnimationFrame(() => {
-    videoElement.style.transition = "transform 300ms cubic-bezier(0.4, 0, 0.2, 1)";
-    videoElement.style.transform = "";
-    videoElement.addEventListener(
-      "transitionend",
-      () => {
-        videoElement.style.transition = "";
-        videoElement.style.transformOrigin = "";
-      },
-      { once: true },
-    );
-  });
-}
-
 export function ThumbnailPanel(props: ThumbnailPanelProps) {
   const {
     result,
@@ -148,76 +126,193 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
   const [resolvedUrlCopied, setResolvedUrlCopied] = useState(false);
 
   const sidebarPlayerRef = useRef<HTMLDivElement>(null);
+  const sidebarMediaRef = useRef<HTMLDivElement>(null);
   const lightboxPlayerRef = useRef<HTMLDivElement>(null);
+  const lightboxMediaRef = useRef<HTMLDivElement>(null);
+  const mediaAnimRef = useRef<Animation | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingOpenRectRef = useRef<RectLike | null>(null);
+  const prevLightboxOpenRef = useRef(false);
+  const closingFromTheaterRef = useRef(false);
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
 
   // Move the imperative video element between sidebar and lightbox containers.
-  // useLayoutEffect ensures the move happens before paint, so there's no flash.
+  // Keep the video in the lightbox until `lightboxRendered` flips false after
+  // the close FLIP animation lands on the sidebar thumbnail, so the handoff is
+  // seamless in both directions without clipping or black flashes.
   useLayoutEffect(() => {
     if (!isPlaying || !videoElement) return;
 
     const target =
-      lightboxOpen && lightboxRendered && lightboxPlayerRef.current
+      lightboxRendered && lightboxPlayerRef.current
         ? lightboxPlayerRef.current
         : sidebarPlayerRef.current;
     if (!target || videoElement.parentNode === target) return;
 
-    // FLIP: capture current position before move
-    const inDom = videoElement.parentNode && document.contains(videoElement.parentNode as Node);
-    const firstRect = inDom ? videoElement.getBoundingClientRect() : null;
-
     target.appendChild(videoElement);
-
-    // FLIP: animate from old position to new
-    if (firstRect && firstRect.width > 0) {
-      const lastRect = videoElement.getBoundingClientRect();
-      const dx = firstRect.left - lastRect.left;
-      const dy = firstRect.top - lastRect.top;
-      const sw = firstRect.width / lastRect.width;
-      const sh = firstRect.height / lastRect.height;
-
-      if (
-        Math.abs(dx) > 2 ||
-        Math.abs(dy) > 2 ||
-        Math.abs(sw - 1) > 0.01 ||
-        Math.abs(sh - 1) > 0.01
-      ) {
-        animateVideoFlip(videoElement, dx, dy, sw, sh);
-      }
-    }
 
     // Resume if browser paused due to DOM detachment
     if (playerState === "playing" && videoElement.paused) {
       videoElement.play().catch(() => {});
     }
-  }, [isPlaying, videoElement, lightboxOpen, lightboxRendered, playerState]);
+  }, [isPlaying, videoElement, lightboxRendered, playerState]);
 
   const closeLightbox = useCallback(() => {
-    setTheaterMode(false);
+    if (theaterMode) {
+      closingFromTheaterRef.current = true;
+      setTheaterMode(false);
+    }
     onLightboxChange(false);
-  }, [onLightboxChange]);
+  }, [onLightboxChange, theaterMode]);
+
+  // Synchronous close path used before native Picture-in-Picture so the video
+  // element returns to the sidebar container within the same user activation.
+  const closeLightboxImmediate = useCallback(() => {
+    clearCloseTimer();
+    mediaAnimRef.current?.cancel();
+    mediaAnimRef.current = null;
+    if (theaterMode) {
+      setTheaterMode(false);
+    }
+    setLightboxVisible(false);
+    setLightboxRendered(false);
+    onLightboxChange(false);
+  }, [clearCloseTimer, onLightboxChange, theaterMode]);
 
   const openLightbox = useCallback(() => {
     if (!screenshotUrl) return;
     onLightboxChange(true);
   }, [screenshotUrl, onLightboxChange]);
 
-  // Sync with external lightbox state (e.g. space key toggle)
-  useEffect(() => {
+  // Capture the sidebar thumbnail rect and mount the lightbox portal before
+  // paint when opening, and exit theater mode if closed externally (e.g. Space/Esc).
+  useLayoutEffect(() => {
     if (lightboxOpen) {
-      setLightboxRendered(true);
-      requestAnimationFrame(() => setLightboxVisible(true));
-    } else {
-      setLightboxVisible(false);
+      clearCloseTimer();
+      if (!lightboxRendered) {
+        const rect = sidebarMediaRef.current?.getBoundingClientRect();
+        pendingOpenRectRef.current = rect
+          ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+          : null;
+        setLightboxRendered(true);
+      }
+    } else if (theaterMode) {
+      closingFromTheaterRef.current = true;
       setTheaterMode(false);
     }
-  }, [lightboxOpen]);
+  }, [lightboxOpen, lightboxRendered, theaterMode, clearCloseTimer]);
+
+  // Run the spatial FLIP open/close animation between the sidebar thumbnail
+  // box and the Quick Look media box, and fade backdrop/chrome around it.
+  useLayoutEffect(() => {
+    const wasOpen = prevLightboxOpenRef.current;
+
+    if (lightboxOpen) {
+      if (!lightboxRendered) return;
+      if (wasOpen) return;
+      prevLightboxOpenRef.current = true;
+      closingFromTheaterRef.current = false;
+
+      const mediaEl = lightboxMediaRef.current;
+      const sidebarRect =
+        pendingOpenRectRef.current ??
+        (() => {
+          const rect = sidebarMediaRef.current?.getBoundingClientRect();
+          return rect
+            ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+            : null;
+        })();
+      pendingOpenRectRef.current = null;
+
+      if (mediaEl) {
+        let anim: Animation | null = null;
+        anim = runLightboxFlip({
+          element: mediaEl,
+          direction: "open",
+          sidebarRect,
+          previousAnimation: mediaAnimRef.current,
+          onFinish: () => {
+            if (mediaAnimRef.current === anim) {
+              mediaAnimRef.current = null;
+            }
+          },
+        });
+        mediaAnimRef.current = anim;
+      }
+
+      // Double-rAF guarantees the portal paints once at opacity-0/bg-black/0
+      // before transitioning backdrop and chrome in, even on fast WebKit commits.
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          setLightboxVisible(true);
+        });
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        if (raf2) cancelAnimationFrame(raf2);
+      };
+    }
+
+    if (!wasOpen) return;
+    prevLightboxOpenRef.current = false;
+    setLightboxVisible(false);
+
+    if (!lightboxRendered) return;
+
+    clearCloseTimer();
+    const skipSpatial = closingFromTheaterRef.current;
+    closingFromTheaterRef.current = false;
+    let finished = false;
+    const finishClose = () => {
+      if (finished || prevLightboxOpenRef.current) return;
+      finished = true;
+      clearCloseTimer();
+      mediaAnimRef.current = null;
+      setLightboxRendered(false);
+    };
+
+    const mediaEl = lightboxMediaRef.current;
+    const rawSidebarRect = sidebarMediaRef.current?.getBoundingClientRect();
+    const sidebarRect = rawSidebarRect
+      ? {
+          left: rawSidebarRect.left,
+          top: rawSidebarRect.top,
+          width: rawSidebarRect.width,
+          height: rawSidebarRect.height,
+        }
+      : null;
+
+    if (mediaEl) {
+      mediaAnimRef.current = runLightboxFlip({
+        element: mediaEl,
+        direction: "close",
+        sidebarRect,
+        previousAnimation: mediaAnimRef.current,
+        skipSpatial,
+        onFinish: finishClose,
+      });
+    }
+
+    closeTimerRef.current = setTimeout(
+      finishClose,
+      mediaAnimRef.current ? LIGHTBOX_CLOSE_MS + 60 : LIGHTBOX_CLOSE_MS,
+    );
+  }, [lightboxOpen, lightboxRendered, clearCloseTimer]);
 
   useEffect(() => {
-    if (!lightboxRendered) return;
-    if (lightboxVisible) return;
-    const timer = setTimeout(() => setLightboxRendered(false), 180);
-    return () => clearTimeout(timer);
-  }, [lightboxRendered, lightboxVisible]);
+    return () => {
+      clearCloseTimer();
+      mediaAnimRef.current?.cancel();
+      mediaAnimRef.current = null;
+    };
+  }, [clearCloseTimer]);
 
   // Theater mode owns window fullscreen, so every way out of it (Escape,
   // closing the lightbox, unmounting) also restores the window and menu bar.
@@ -340,131 +435,136 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
           </h3>
         </div>
 
-        {/* Hidden sidebar container keeps the ref alive for FLIP handoff from lightbox */}
-        {isPlaying && lightboxOpen && <div ref={sidebarPlayerRef} className="hidden" />}
-
-        {isPlaying &&
-        !lightboxOpen &&
-        videoElement &&
-        onTogglePause &&
-        onStopPlayer &&
-        onSetVolume &&
-        onToggleMute ? (
-          <StreamPlayer
-            containerRef={sidebarPlayerRef}
-            playerState={playerState}
-            errorMessage={playerErrorMessage ?? null}
-            isPaused={isPaused ?? false}
-            isRecovering={isRecovering ?? false}
-            recoveryAttempt={recoveryAttempt ?? null}
-            recoveryMessage={recoveryMessage ?? null}
-            volume={volume ?? 0.75}
-            muted={muted ?? false}
-            onTogglePause={onTogglePause}
-            onStop={onStopPlayer}
-            onSetVolume={onSetVolume}
-            onToggleMute={onToggleMute}
-            onCastStart={onCastStart}
-            onOpenExternal={() =>
-              externalPlaybackResult && onOpenExternal?.(externalPlaybackResult)
-            }
-            onRetry={() => onRetryPlay?.(result)}
-            onFullscreen={() => onLightboxChange(true)}
-            onPip={onPip}
-            castRequest={castRequest}
-            compact
-            chromecast={chromecast}
-            archiveSession={activeArchiveSession}
-            videoElement={videoElement}
-            onSeekArchive={onSeekArchive}
-            onGoLive={onGoLive}
-          />
-        ) : screenshotUrl ? (
-          <button
-            type="button"
-            onClick={openLightbox}
-            className={`${mediaFrameClass} bg-black cursor-zoom-in group`}
-          >
-            <img
-              src={screenshotUrl}
-              alt={result.name}
-              className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.015]"
+        <div ref={sidebarMediaRef} className="w-full">
+          {isPlaying &&
+          !lightboxRendered &&
+          videoElement &&
+          onTogglePause &&
+          onStopPlayer &&
+          onSetVolume &&
+          onToggleMute ? (
+            <StreamPlayer
+              containerRef={sidebarPlayerRef}
+              playerState={playerState}
+              errorMessage={playerErrorMessage ?? null}
+              isPaused={isPaused ?? false}
+              isRecovering={isRecovering ?? false}
+              recoveryAttempt={recoveryAttempt ?? null}
+              recoveryMessage={recoveryMessage ?? null}
+              volume={volume ?? 0.75}
+              muted={muted ?? false}
+              onTogglePause={onTogglePause}
+              onStop={onStopPlayer}
+              onSetVolume={onSetVolume}
+              onToggleMute={onToggleMute}
+              onCastStart={onCastStart}
+              onOpenExternal={() =>
+                externalPlaybackResult && onOpenExternal?.(externalPlaybackResult)
+              }
+              onRetry={() => onRetryPlay?.(result)}
+              onFullscreen={() => onLightboxChange(true)}
+              onPip={onPip}
+              castRequest={castRequest}
+              compact
+              chromecast={chromecast}
+              archiveSession={activeArchiveSession}
+              videoElement={videoElement}
+              onSeekArchive={onSeekArchive}
+              onGoLive={onGoLive}
             />
-            <div className="absolute inset-x-0 bottom-0 px-2 py-1 text-[11px] text-white/90 bg-black/45 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
-              {t("player.panel.clickToEnlarge")}
+          ) : screenshotUrl ? (
+            <button
+              type="button"
+              onClick={openLightbox}
+              className={`${mediaFrameClass} bg-black cursor-zoom-in group`}
+            >
+              <img
+                src={screenshotUrl}
+                alt={result.name}
+                className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.015]"
+              />
+              <div className="absolute inset-x-0 bottom-0 px-2 py-1 text-[11px] text-white/90 bg-black/45 opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+                {t("player.panel.clickToEnlarge")}
+              </div>
+            </button>
+          ) : thumbnailState.showLoadingPlaceholder ? (
+            <div className={`${mediaFrameClass} bg-panel-subtle isolate`}>
+              <div className="absolute inset-0 rounded-[inherit] bg-gradient-to-br from-panel to-panel-subtle" />
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-text-secondary">
+                <LoaderCircle className="h-5 w-5 animate-spin" />
+                <span className="text-[11px] font-medium">
+                  {thumbnailState.waitingForScanResult
+                    ? t("player.panel.waitingForScanResult")
+                    : t("player.panel.loadingThumbnail")}
+                </span>
+              </div>
             </div>
-          </button>
-        ) : thumbnailState.showLoadingPlaceholder ? (
-          <div className={`${mediaFrameClass} bg-panel-subtle isolate`}>
-            <div className="absolute inset-0 rounded-[inherit] bg-gradient-to-br from-panel to-panel-subtle" />
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-text-secondary">
-              <LoaderCircle className="h-5 w-5 animate-spin" />
-              <span className="text-[11px] font-medium">
-                {thumbnailState.waitingForScanResult
-                  ? t("player.panel.waitingForScanResult")
-                  : t("player.panel.loadingThumbnail")}
-              </span>
+          ) : thumbnailState.showStoredScreenshotLoadError ? (
+            <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 text-center">
+              <ImageOff className="h-9 w-9 text-red-300/90" strokeWidth={1.75} />
+              <p className="text-[12px] font-medium text-red-200">
+                {t("player.panel.thumbnailUnavailable")}
+              </p>
+              <p className="text-[11px] text-red-200/80">
+                {t("player.panel.screenshotUnreadable")}
+              </p>
             </div>
-          </div>
-        ) : thumbnailState.showStoredScreenshotLoadError ? (
-          <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 text-center">
-            <ImageOff className="h-9 w-9 text-red-300/90" strokeWidth={1.75} />
-            <p className="text-[12px] font-medium text-red-200">
-              {t("player.panel.thumbnailUnavailable")}
-            </p>
-            <p className="text-[11px] text-red-200/80">{t("player.panel.screenshotUnreadable")}</p>
-          </div>
-        ) : thumbnailState.showCaptureError ? (
-          <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 text-center">
-            <ImageOff className="h-9 w-9 text-red-300/90" strokeWidth={1.75} />
-            <p className="text-[12px] font-medium text-red-200">
-              {t("player.panel.thumbnailUnavailable")}
-            </p>
-            <p className="text-[11px] text-red-200/80">
-              {t("player.panel.captureFailed", {
-                reason: translateReason(thumbnailState.screenshotErrorReason ?? ""),
-              })}
-            </p>
-          </div>
-        ) : thumbnailState.showDrmPlaceholder ? (
-          <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/10 px-3 text-center">
-            <CircleHelp className="h-8 w-8 text-cyan-300/90" strokeWidth={1.75} />
-            <p className="text-[12px] font-medium text-cyan-200">
-              {t("player.panel.drmProtected")}
-            </p>
-            <p className="text-[11px] text-cyan-200/80">
-              {result.drm_system
-                ? t("player.panel.drmDetectedSystem", {
-                    system: translateReason(result.drm_system),
-                  })
-                : t("player.panel.drmEncryptedRequirements")}
-            </p>
-          </div>
-        ) : thumbnailState.showNoThumbnailCaptured ? (
-          <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-border-subtle bg-panel-subtle px-3 text-center">
-            <CircleHelp className="h-8 w-8 text-text-tertiary" strokeWidth={1.75} />
-            <p className="text-[12px] font-medium text-text-secondary">
-              {t("player.panel.noThumbnailCaptured")}
-            </p>
-            <p className="text-[11px] text-text-tertiary">{t("player.panel.noFrameSaved")}</p>
-          </div>
-        ) : thumbnailState.showUnscannedPlaceholder ? (
-          <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-border-subtle bg-panel-subtle px-3 text-center">
-            <CircleHelp className="h-8 w-8 text-text-tertiary" strokeWidth={1.75} />
-            <p className="text-[12px] font-medium text-text-secondary">
-              {t("player.panel.unscanned")}
-            </p>
-            <p className="text-[11px] text-text-tertiary">{t("player.panel.startScanToCapture")}</p>
-          </div>
-        ) : thumbnailState.showScreenshotsDisabled ? (
-          <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-border-subtle bg-panel-subtle px-3 text-center">
-            <CircleHelp className="h-8 w-8 text-text-tertiary" strokeWidth={1.75} />
-            <p className="text-[12px] font-medium text-text-secondary">
-              {t("player.panel.screenshotsDisabled")}
-            </p>
-            <p className="text-[11px] text-text-tertiary">{t("player.panel.enableScreenshots")}</p>
-          </div>
-        ) : null}
+          ) : thumbnailState.showCaptureError ? (
+            <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 text-center">
+              <ImageOff className="h-9 w-9 text-red-300/90" strokeWidth={1.75} />
+              <p className="text-[12px] font-medium text-red-200">
+                {t("player.panel.thumbnailUnavailable")}
+              </p>
+              <p className="text-[11px] text-red-200/80">
+                {t("player.panel.captureFailed", {
+                  reason: translateReason(thumbnailState.screenshotErrorReason ?? ""),
+                })}
+              </p>
+            </div>
+          ) : thumbnailState.showDrmPlaceholder ? (
+            <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/10 px-3 text-center">
+              <CircleHelp className="h-8 w-8 text-cyan-300/90" strokeWidth={1.75} />
+              <p className="text-[12px] font-medium text-cyan-200">
+                {t("player.panel.drmProtected")}
+              </p>
+              <p className="text-[11px] text-cyan-200/80">
+                {result.drm_system
+                  ? t("player.panel.drmDetectedSystem", {
+                      system: translateReason(result.drm_system),
+                    })
+                  : t("player.panel.drmEncryptedRequirements")}
+              </p>
+            </div>
+          ) : thumbnailState.showNoThumbnailCaptured ? (
+            <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-border-subtle bg-panel-subtle px-3 text-center">
+              <CircleHelp className="h-8 w-8 text-text-tertiary" strokeWidth={1.75} />
+              <p className="text-[12px] font-medium text-text-secondary">
+                {t("player.panel.noThumbnailCaptured")}
+              </p>
+              <p className="text-[11px] text-text-tertiary">{t("player.panel.noFrameSaved")}</p>
+            </div>
+          ) : thumbnailState.showUnscannedPlaceholder ? (
+            <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-border-subtle bg-panel-subtle px-3 text-center">
+              <CircleHelp className="h-8 w-8 text-text-tertiary" strokeWidth={1.75} />
+              <p className="text-[12px] font-medium text-text-secondary">
+                {t("player.panel.unscanned")}
+              </p>
+              <p className="text-[11px] text-text-tertiary">
+                {t("player.panel.startScanToCapture")}
+              </p>
+            </div>
+          ) : thumbnailState.showScreenshotsDisabled ? (
+            <div className="flex w-full aspect-video flex-col items-center justify-center gap-2 rounded-lg border border-border-subtle bg-panel-subtle px-3 text-center">
+              <CircleHelp className="h-8 w-8 text-text-tertiary" strokeWidth={1.75} />
+              <p className="text-[12px] font-medium text-text-secondary">
+                {t("player.panel.screenshotsDisabled")}
+              </p>
+              <p className="text-[11px] text-text-tertiary">
+                {t("player.panel.enableScreenshots")}
+              </p>
+            </div>
+          ) : null}
+        </div>
 
         {(onPlayChannel || onScanChannel) && (
           <div className="flex flex-wrap items-center justify-center gap-2">
@@ -714,15 +814,9 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
       {lightboxRendered &&
         createPortal(
           <div
-            className={`fixed inset-0 z-[80] flex items-center justify-center transition-all duration-200 ${
+            className={`fixed inset-0 z-[80] flex items-center justify-center transition-colors duration-200 ${
               theaterMode ? "p-0" : "px-6 py-10"
-            } ${
-              lightboxVisible
-                ? theaterMode
-                  ? "bg-black opacity-100"
-                  : "bg-black/70 opacity-100"
-                : "bg-black/0 opacity-0"
-            }`}
+            } ${lightboxVisible ? (theaterMode ? "bg-black" : "bg-black/70") : "bg-black/0"}`}
             onMouseDown={(event) => {
               if (event.target === event.currentTarget) {
                 closeLightbox();
@@ -732,21 +826,25 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
             <button
               type="button"
               onClick={closeLightbox}
-              className={`absolute top-5 end-5 p-2 rounded-full bg-black/35 text-white hover:bg-black/55 transition-colors ${theaterMode ? "hidden" : ""}`}
+              className={`absolute top-5 end-5 p-2 rounded-full bg-black/35 text-white hover:bg-black/55 transition-all duration-200 ${
+                theaterMode ? "hidden" : lightboxVisible ? "opacity-100" : "opacity-0"
+              }`}
               aria-label={t("player.panel.closeImagePreview")}
             >
               <X className="w-5 h-5" />
             </button>
             <div
-              className={`flex flex-col items-center transition-all duration-200 ${
+              className={`flex flex-col items-center ${
                 theaterMode ? "w-full h-full gap-0" : "max-h-full max-w-full gap-3"
-              } ${lightboxVisible ? "opacity-100 scale-100" : "opacity-0 scale-95"}`}
+              }`}
               onMouseDown={(event) => event.stopPropagation()}
             >
               {!theaterMode && (
                 <h2
                   dir="auto"
-                  className="text-white text-[15px] font-semibold truncate max-w-[88vw] text-center drop-shadow-lg"
+                  className={`text-white text-[15px] font-semibold truncate max-w-[88vw] text-center drop-shadow-lg transition-opacity duration-200 ${
+                    lightboxVisible ? "opacity-100" : "opacity-0"
+                  }`}
                 >
                   {result.name}
                 </h2>
@@ -758,56 +856,61 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
               onSetVolume &&
               onToggleMute ? (
                 <div
-                  className={`relative ${
-                    theaterMode
-                      ? "w-full h-full [&>div]:rounded-none [&>div]:border-0 [&>div]:shadow-none [&>div]:aspect-auto [&>div]:h-full"
-                      : "mb-14 mt-2 [&>div]:rounded-xl [&>div]:border-white/15 [&>div]:shadow-[0_35px_90px_rgba(0,0,0,0.55),0_5px_18px_rgba(0,0,0,0.28)]"
-                  }`}
+                  className={`relative ${theaterMode ? "w-full h-full" : "mb-14 mt-2"}`}
                   style={theaterMode ? undefined : { width: "min(calc(84vh * 16 / 9), 88vw)" }}
                   onMouseEnter={() => setTheaterHover(true)}
                   onMouseLeave={() => setTheaterHover(false)}
                 >
-                  <StreamPlayer
-                    containerRef={lightboxPlayerRef}
-                    playerState={playerState}
-                    errorMessage={playerErrorMessage ?? null}
-                    isPaused={isPaused ?? false}
-                    isRecovering={isRecovering ?? false}
-                    recoveryAttempt={recoveryAttempt ?? null}
-                    recoveryMessage={recoveryMessage ?? null}
-                    volume={volume ?? 0.75}
-                    muted={muted ?? false}
-                    onTogglePause={onTogglePause}
-                    onStop={onStopPlayer}
-                    onSetVolume={onSetVolume}
-                    onToggleMute={onToggleMute}
-                    onCastStart={onCastStart}
-                    onOpenExternal={() =>
-                      externalPlaybackResult && onOpenExternal?.(externalPlaybackResult)
+                  <div
+                    ref={lightboxMediaRef}
+                    className={
+                      theaterMode
+                        ? "w-full h-full [&>div]:rounded-none [&>div]:border-0 [&>div]:shadow-none [&>div]:aspect-auto [&>div]:h-full"
+                        : "w-full [&>div]:rounded-xl [&>div]:border-white/15 [&>div]:shadow-[0_35px_90px_rgba(0,0,0,0.55),0_5px_18px_rgba(0,0,0,0.28)]"
                     }
-                    onRetry={() => onRetryPlay?.(result)}
-                    onPip={
-                      onPip
-                        ? () => {
-                            // Finish moving the video before starting native PiP,
-                            // while this click still supplies user activation.
-                            flushSync(() => closeLightbox());
-                            onPip();
-                          }
-                        : undefined
-                    }
-                    castRequest={castRequest}
-                    chromecast={chromecast}
-                    archiveSession={activeArchiveSession}
-                    videoElement={videoElement}
-                    onSeekArchive={onSeekArchive}
-                    onGoLive={onGoLive}
-                  />
+                  >
+                    <StreamPlayer
+                      containerRef={lightboxPlayerRef}
+                      playerState={playerState}
+                      errorMessage={playerErrorMessage ?? null}
+                      isPaused={isPaused ?? false}
+                      isRecovering={isRecovering ?? false}
+                      recoveryAttempt={recoveryAttempt ?? null}
+                      recoveryMessage={recoveryMessage ?? null}
+                      volume={volume ?? 0.75}
+                      muted={muted ?? false}
+                      onTogglePause={onTogglePause}
+                      onStop={onStopPlayer}
+                      onSetVolume={onSetVolume}
+                      onToggleMute={onToggleMute}
+                      onCastStart={onCastStart}
+                      onOpenExternal={() =>
+                        externalPlaybackResult && onOpenExternal?.(externalPlaybackResult)
+                      }
+                      onRetry={() => onRetryPlay?.(result)}
+                      onPip={
+                        onPip
+                          ? () => {
+                              // Finish moving the video before starting native PiP,
+                              // while this click still supplies user activation.
+                              flushSync(() => closeLightboxImmediate());
+                              onPip();
+                            }
+                          : undefined
+                      }
+                      castRequest={castRequest}
+                      chromecast={chromecast}
+                      archiveSession={activeArchiveSession}
+                      videoElement={videoElement}
+                      onSeekArchive={onSeekArchive}
+                      onGoLive={onGoLive}
+                    />
+                  </div>
                   <button
                     type="button"
                     onClick={() => setTheaterMode((on) => !on)}
                     className={`absolute top-3 end-3 p-2.5 rounded-xl bg-black/50 text-white hover:bg-black/70 transition-all duration-200 ${
-                      theaterHover ? "opacity-100" : "opacity-0"
+                      lightboxVisible && theaterHover ? "opacity-100" : "opacity-0"
                     }`}
                     title={theaterMode ? t("player.exitFullscreen") : t("player.fullscreen")}
                   >
@@ -821,7 +924,9 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
                     <button
                       type="button"
                       onClick={onStopPlayer}
-                      className="absolute -bottom-14 left-1/2 -translate-x-1/2 flex items-center gap-2 px-6 py-3 text-[15px] font-medium rounded-xl bg-red-600 hover:bg-red-500 text-white shadow-lg transition-colors"
+                      className={`absolute -bottom-14 left-1/2 -translate-x-1/2 flex items-center gap-2 px-6 py-3 text-[15px] font-medium rounded-xl bg-red-600 hover:bg-red-500 text-white shadow-lg transition-all duration-200 ${
+                        lightboxVisible ? "opacity-100" : "opacity-0"
+                      }`}
                     >
                       <Square className="w-4 h-4" />
                       {t("player.stop")}
@@ -829,15 +934,18 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
                   )}
                 </div>
               ) : screenshotUrl ? (
-                <img
-                  src={screenshotUrl}
-                  alt={result.name}
-                  className="block max-h-[84vh] max-w-[88vw] rounded-xl border border-white/15 shadow-[0_35px_90px_rgba(0,0,0,0.55),0_5px_18px_rgba(0,0,0,0.28)]"
-                />
+                <div ref={lightboxMediaRef}>
+                  <img
+                    src={screenshotUrl}
+                    alt={result.name}
+                    className="block max-h-[84vh] max-w-[88vw] rounded-xl border border-white/15 shadow-[0_35px_90px_rgba(0,0,0,0.55),0_5px_18px_rgba(0,0,0,0.28)]"
+                  />
+                </div>
               ) : result.screenshot_path ? (
-                <div className={lightboxPlaceholderClass} />
+                <div ref={lightboxMediaRef} className={lightboxPlaceholderClass} />
               ) : (
                 <div
+                  ref={lightboxMediaRef}
                   className={`flex flex-col items-center justify-center gap-2 ${lightboxPlaceholderClass}`}
                 >
                   {result.status === "checking" ? (
@@ -858,7 +966,11 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
                 </div>
               )}
               {!theaterMode && !isPlaying && (onPlayChannel || onScanChannel) && (
-                <div className="flex items-center gap-2 mt-1">
+                <div
+                  className={`flex items-center gap-2 mt-1 transition-opacity duration-200 ${
+                    lightboxVisible ? "opacity-100" : "opacity-0"
+                  }`}
+                >
                   {onPlayChannel && (
                     <button
                       type="button"
@@ -885,7 +997,9 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
                 </div>
               )}
               <div
-                className={`flex items-center justify-center gap-2 mt-2 min-h-[24px] ${theaterMode ? "hidden" : ""}`}
+                className={`flex items-center justify-center gap-2 mt-2 min-h-[24px] transition-opacity duration-200 ${
+                  theaterMode ? "hidden" : lightboxVisible ? "opacity-100" : "opacity-0"
+                }`}
               >
                 {result.status === "alive" && (
                   <>
