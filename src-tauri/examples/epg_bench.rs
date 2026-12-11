@@ -14,6 +14,7 @@ const DEFAULT_PROGRAMMES_PER_CHANNEL: usize = 100;
 const DEFAULT_RUNS: usize = 5;
 const DEFAULT_QUERIES: usize = 1_000;
 const SOURCE_ID: &str = "https://epg.example.invalid/guide.xml.gz";
+const BASE_EPOCH: i64 = 1_787_875_200; // 2026-08-28 00:00:00 UTC
 
 struct TempBenchDir {
     path: PathBuf,
@@ -134,12 +135,11 @@ fn generate_synthetic_xmltv(
     }
 
     let categories = ["News", "Drama", "Sports", "Documentary", "Comedy"];
-    let base_epoch: i64 = 1_787_875_200; // 2026-08-28 00:00:00 UTC
 
     for ch in 0..channels {
         for p in 0..programmes_per_channel {
-            let start_ts = format_xmltv_timestamp(base_epoch + (p as i64) * 3600);
-            let stop_ts = format_xmltv_timestamp(base_epoch + ((p + 1) as i64) * 3600);
+            let start_ts = format_xmltv_timestamp(BASE_EPOCH + (p as i64) * 3600);
+            let stop_ts = format_xmltv_timestamp(BASE_EPOCH + ((p + 1) as i64) * 3600);
             let category = categories[(ch + p) % categories.len()];
             scratch.clear();
             use std::fmt::Write as _;
@@ -281,8 +281,11 @@ fn main() -> Result<(), String> {
     let query_channels: Vec<String> = (0..queries)
         .map(|i| format!("ch-{:04}.example", i % channels))
         .collect();
-    let window_from: i64 = 1_787_875_200 + 40 * 3600;
-    let window_to: i64 = window_from + 6 * 3600;
+    let window_hours = 6usize.min(programmes_per_channel);
+    let window_start_hour =
+        ((programmes_per_channel / 5) * 2).min(programmes_per_channel - window_hours);
+    let window_from: i64 = BASE_EPOCH + (window_start_hour as i64) * 3600;
+    let window_to: i64 = window_from + (window_hours as i64) * 3600;
 
     // Warmup queries
     let mut query_hits = 0usize;
@@ -291,6 +294,7 @@ fn main() -> Result<(), String> {
             .programmes_for_sources(&query_sources, ch, window_from, window_to)
             .len();
     }
+    assert_eq!(query_hits, queries * window_hours);
 
     let mut query_samples = Vec::with_capacity(runs);
     for _ in 0..runs {
