@@ -8,6 +8,7 @@ export default {
   dnsFailure: "DNS failure",
   tlsError: "SSL/TLS error",
   invalidUrl: "Invalid URL",
+  invalidProxy: "invalid upstream proxy configuration",
   redirectLoop: "Redirect loop",
   playlistRecursionLimit: "Playlist recursion limit exceeded",
   manifestReadFailed: "Failed to read manifest body",

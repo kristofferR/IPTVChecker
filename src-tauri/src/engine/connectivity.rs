@@ -1,22 +1,50 @@
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-/// Cached HTTP client reused across connectivity probes.
-static CONNECTIVITY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+use crate::engine::stream_proxy::SystemProxyRules;
+
+/// Cached HTTP client reused across connectivity probes while the active
+/// system proxy configuration is unchanged.
+static CONNECTIVITY_CLIENT: OnceLock<Mutex<Option<(SystemProxyRules, reqwest::Client)>>> =
+    OnceLock::new();
+
+fn build_connectivity_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .connect_timeout(PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .danger_accept_invalid_certs(false)
+        .build()
+        .unwrap_or_default()
+}
+
+fn connectivity_client_from_cache(
+    cache: &Mutex<Option<(SystemProxyRules, reqwest::Client)>>,
+    rules: SystemProxyRules,
+    build: impl FnOnce() -> reqwest::Client,
+) -> reqwest::Client {
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_rules, client)) = guard.as_ref()
+        && *cached_rules == rules
+    {
+        return client.clone();
+    }
+
+    let client = build();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((rules, client.clone()));
+    }
+    client
+}
 
 fn connectivity_client() -> reqwest::Client {
-    CONNECTIVITY_CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(PROBE_TIMEOUT)
-                .connect_timeout(PROBE_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::limited(3))
-                .danger_accept_invalid_certs(false)
-                .build()
-                .unwrap_or_default()
-        })
-        .clone()
+    let cache = CONNECTIVITY_CLIENT.get_or_init(|| Mutex::new(None));
+    connectivity_client_from_cache(
+        cache,
+        SystemProxyRules::from_system(),
+        build_connectivity_client,
+    )
 }
 
 /// Probe URLs — diverse, highly available endpoints that return fast with minimal data.
@@ -54,10 +82,15 @@ pub fn is_network_level_error(reason: &str) -> bool {
 /// Returns `true` as soon as `MIN_SUCCESSFUL_PROBES` succeed, or `false` once
 /// quorum becomes unreachable.
 pub async fn check_connectivity() -> bool {
-    check_connectivity_urls(PROBE_URLS, MIN_SUCCESSFUL_PROBES).await
+    let client = connectivity_client();
+    check_connectivity_urls(&client, PROBE_URLS, MIN_SUCCESSFUL_PROBES).await
 }
 
-async fn check_connectivity_urls(urls: &[&str], min_successes: usize) -> bool {
+async fn check_connectivity_urls(
+    client: &reqwest::Client,
+    urls: &[&str],
+    min_successes: usize,
+) -> bool {
     if min_successes == 0 {
         return true;
     }
@@ -65,7 +98,6 @@ async fn check_connectivity_urls(urls: &[&str], min_successes: usize) -> bool {
         return false;
     }
 
-    let client = connectivity_client();
     let max_failures = urls.len() - min_successes;
     let mut set = JoinSet::new();
     for &url in urls {
@@ -168,8 +200,14 @@ mod tests {
         let (slow3, h3) = spawn_head_server(std::time::Duration::from_secs(4)).await;
 
         let started = std::time::Instant::now();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(PROBE_TIMEOUT)
+            .connect_timeout(PROBE_TIMEOUT)
+            .build()
+            .unwrap();
         let urls = [fast1.as_str(), fast2.as_str(), slow3.as_str()];
-        assert!(check_connectivity_urls(&urls, 2).await);
+        assert!(check_connectivity_urls(&client, &urls, 2).await);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "quorum should return immediately without waiting for slow probe, took {:?}",
@@ -179,5 +217,39 @@ mod tests {
         h1.abort();
         h2.abort();
         h3.abort();
+    }
+
+    #[test]
+    fn connectivity_client_reuses_until_system_proxy_rules_change() {
+        let cache = Mutex::new(None);
+        let mut builds = 0usize;
+        let with_proxy =
+            SystemProxyRules::from_parts(None, Some("http://127.0.0.1:8080"), None, None);
+        let direct = SystemProxyRules::default();
+
+        let _ = connectivity_client_from_cache(&cache, with_proxy.clone(), || {
+            builds += 1;
+            build_connectivity_client()
+        });
+        let _ = connectivity_client_from_cache(&cache, with_proxy, || {
+            builds += 1;
+            build_connectivity_client()
+        });
+        assert_eq!(builds, 1, "unchanged proxy settings should reuse client");
+
+        let _ = connectivity_client_from_cache(&cache, direct.clone(), || {
+            builds += 1;
+            build_connectivity_client()
+        });
+        assert_eq!(
+            builds, 2,
+            "removing the HTTPS proxy should rebuild the connectivity client"
+        );
+
+        let _ = connectivity_client_from_cache(&cache, direct, || {
+            builds += 1;
+            build_connectivity_client()
+        });
+        assert_eq!(builds, 2, "unchanged direct settings should reuse client");
     }
 }

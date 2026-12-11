@@ -107,6 +107,7 @@ type EventFilter = Box<dyn Fn(&str) -> bool + Send + Sync>;
 struct Headless {
     state: Arc<AppState>,
     data_dir: PathBuf,
+    resource_dir: Option<PathBuf>,
     store: serde_json::Map<String, serde_json::Value>,
     wants_event: Option<EventFilter>,
     on_event: EventHandler,
@@ -123,6 +124,25 @@ impl HeadlessHost {
         Self(Arc::new(Headless {
             state: AppState::new(),
             data_dir,
+            resource_dir: None,
+            store,
+            wants_event: None,
+            on_event: Box::new(on_event),
+        }))
+    }
+
+    /// Like [`new`](Self::new), but also exposes a bundled resource directory
+    /// (for benchmarks or harnesses locating sidecars in release builds).
+    pub fn with_resource_dir(
+        data_dir: PathBuf,
+        resource_dir: PathBuf,
+        store: serde_json::Map<String, serde_json::Value>,
+        on_event: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(Headless {
+            state: AppState::new(),
+            data_dir,
+            resource_dir: Some(resource_dir),
             store,
             wants_event: None,
             on_event: Box::new(on_event),
@@ -140,6 +160,7 @@ impl HeadlessHost {
         Self(Arc::new(Headless {
             state: AppState::new(),
             data_dir,
+            resource_dir: None,
             store,
             wants_event: Some(Box::new(wants_event)),
             on_event: Box::new(on_event),
@@ -168,10 +189,8 @@ impl Host for HeadlessHost {
         std::env::temp_dir()
     }
 
-    // Bundled ffmpeg sits beside the executable on every platform, which the
-    // binary lookup checks before asking the host.
     fn resource_dir(&self) -> Option<PathBuf> {
-        None
+        self.0.resource_dir.clone()
     }
 
     fn stored(&self, key: &str) -> Option<serde_json::Value> {

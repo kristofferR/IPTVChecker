@@ -401,9 +401,11 @@ async fn bench_stream_proxy() -> StreamProxyBenchResult {
 
 fn find_sidecar(name: &str) -> String {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let linux_sidecar = manifest_dir.join(format!("binaries/{name}-x86_64-unknown-linux-gnu"));
-    if linux_sidecar.is_file() {
-        return linux_sidecar.to_string_lossy().to_string();
+    let native_sidecar = manifest_dir
+        .join("binaries")
+        .join(iptv_checker_lib::engine::ffmpeg::sidecar_binary_name(name));
+    if native_sidecar.is_file() {
+        return native_sidecar.to_string_lossy().to_string();
     }
     name.to_string()
 }
@@ -645,7 +647,7 @@ fn bench_clip_prune() -> ClipPruneBenchResult {
         prune_calls,
     );
     let scan_started = Instant::now();
-    let index = ScanClipIndex::scan_dir(&idx_dir);
+    let index = ScanClipIndex::scan_dir(&idx_dir).expect("scan_dir should read fixture dir");
     let indexed_scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
 
     let mut indexed_pruned_files = 0usize;
@@ -683,14 +685,34 @@ fn bench_clip_prune() -> ClipPruneBenchResult {
     }
 }
 
+const SUPPORTED_BENCHMARKS: &[&str] = &[
+    "checkpoint",
+    "stream-proxy",
+    "cast-startup",
+    "playlist-score",
+    "clip-prune",
+];
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    let selected = args
-        .iter()
-        .position(|a| a == "--bench")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str);
+    let selected = if let Some(idx) = args.iter().position(|a| a == "--bench") {
+        let name = args.get(idx + 1).map(String::as_str).ok_or_else(|| {
+            format!(
+                "missing value for --bench; expected one of: {}",
+                SUPPORTED_BENCHMARKS.join(", ")
+            )
+        })?;
+        if !SUPPORTED_BENCHMARKS.contains(&name) {
+            return Err(format!(
+                "unknown benchmark {name:?}; expected one of: {}",
+                SUPPORTED_BENCHMARKS.join(", ")
+            ));
+        }
+        Some(name)
+    } else {
+        None
+    };
 
     let want = |name: &str| selected.is_none() || selected == Some(name);
 

@@ -17,6 +17,7 @@ export const EXACT_REASONS = {
   "DNS failure": "reasons.dnsFailure",
   "SSL/TLS error": "reasons.tlsError",
   "Invalid URL": "reasons.invalidUrl",
+  "invalid upstream proxy configuration": "reasons.invalidProxy",
   "Redirect loop": "reasons.redirectLoop",
   "Playlist recursion limit exceeded": "reasons.playlistRecursionLimit",
   "Failed to read manifest body": "reasons.manifestReadFailed",

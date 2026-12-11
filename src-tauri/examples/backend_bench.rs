@@ -579,23 +579,8 @@ async fn run_keepalive_mixed_mode(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn find_ffmpeg_binary() -> String {
-    if let Ok(env_bin) = std::env::var("FFMPEG_TEST_BINARY")
-        && PathBuf::from(&env_bin).is_file()
-    {
-        return env_bin;
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let linux_sidecar = manifest_dir.join("binaries/ffmpeg-x86_64-unknown-linux-gnu");
-    if linux_sidecar.is_file() {
-        return linux_sidecar.to_string_lossy().to_string();
-    }
-    "ffmpeg".to_string()
-}
-
-fn generate_valid_mpegts_payload(min_bytes: usize) -> Result<Vec<u8>, String> {
-    let ffmpeg_bin = find_ffmpeg_binary();
-    let output = std::process::Command::new(&ffmpeg_bin)
+fn generate_valid_mpegts_payload(ffmpeg_bin: &str, min_bytes: usize) -> Result<Vec<u8>, String> {
+    let output = std::process::Command::new(ffmpeg_bin)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -707,7 +692,49 @@ async fn run_full_scan_mode(args: &[String]) -> Result<(), String> {
     let screenshots = has_flag(args, "--screenshots");
     let profile_bitrate = has_flag(args, "--bitrate");
 
-    let ts_bytes = generate_valid_mpegts_payload(520 * 1024)?;
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_root = std::env::temp_dir().join(format!(
+        "iptv-full-scan-bench-{}-{unique}",
+        std::process::id()
+    ));
+    let data_dir = temp_root.join("data");
+    let shots_dir = temp_root.join("shots");
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
+    std::fs::create_dir_all(&shots_dir).map_err(|e| format!("create shots dir: {e}"))?;
+
+    let events_received = Arc::new(AtomicUsize::new(0));
+    let events_counter = Arc::clone(&events_received);
+    let binaries_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+    let host = HeadlessHost::with_resource_dir(
+        data_dir,
+        binaries_dir,
+        serde_json::Map::new(),
+        move |_event, _payload| {
+            events_counter.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    let (ffmpeg_ok, ffprobe_ok) = iptv_checker_lib::engine::ffmpeg::check_availability(&host).await;
+    if !ffmpeg_ok {
+        let _ = std::fs::remove_dir_all(&temp_root);
+        return Err(
+            "full-scan benchmark requires ffmpeg, but it is unavailable to the scan resolver"
+                .to_string(),
+        );
+    }
+    if alive_percent > 0 && !ffprobe_ok {
+        let _ = std::fs::remove_dir_all(&temp_root);
+        return Err(
+            "full-scan benchmark requires ffprobe for alive channels, but it is unavailable to the scan resolver"
+                .to_string(),
+        );
+    }
+
+    let ffmpeg_bin = iptv_checker_lib::engine::ffmpeg::resolve_binary(&host, "ffmpeg");
+    let ts_bytes = generate_valid_mpegts_payload(&ffmpeg_bin, 520 * 1024)?;
     let ts_response = Arc::new(build_http_keepalive_response(
         "200 OK",
         "video/mp2t",
@@ -738,19 +765,6 @@ async fn run_full_scan_mode(args: &[String]) -> Result<(), String> {
         Err(_) => ("localhost".to_string(), port1, None),
     };
 
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temp_root = std::env::temp_dir().join(format!(
-        "iptv-full-scan-bench-{}-{unique}",
-        std::process::id()
-    ));
-    let data_dir = temp_root.join("data");
-    let shots_dir = temp_root.join("shots");
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
-    std::fs::create_dir_all(&shots_dir).map_err(|e| format!("create shots dir: {e}"))?;
-
     let playlist_path = temp_root.join("synthetic.m3u8");
     let mut playlist = String::with_capacity(channels * 96);
     playlist.push_str("#EXTM3U\n");
@@ -772,12 +786,6 @@ async fn run_full_scan_mode(args: &[String]) -> Result<(), String> {
         ));
     }
     std::fs::write(&playlist_path, playlist).map_err(|e| format!("write playlist: {e}"))?;
-
-    let events_received = Arc::new(AtomicUsize::new(0));
-    let events_counter = Arc::clone(&events_received);
-    let host = HeadlessHost::new(data_dir, serde_json::Map::new(), move |_event, _payload| {
-        events_counter.fetch_add(1, Ordering::Relaxed);
-    });
 
     let config = ScanConfig {
         file_path: playlist_path.to_string_lossy().to_string(),

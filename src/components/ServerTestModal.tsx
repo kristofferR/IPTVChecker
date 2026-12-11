@@ -242,7 +242,9 @@ export default function ServerTestModal({
                       title={
                         result.success
                           ? t("sources.serverTest.clickToUse", { server: result.server })
-                          : (result.error ?? undefined)
+                          : result.error
+                            ? translateReason(result.error)
+                            : undefined
                       }
                     >
                       {/* Header */}
@@ -281,9 +283,9 @@ export default function ServerTestModal({
                           <span
                             dir="auto"
                             className="text-[12px] text-red-400"
-                            title={result.error}
+                            title={translateReason(result.error)}
                           >
-                            {result.error}
+                            {translateReason(result.error)}
                           </span>
                         ) : (
                           <div className="flex items-center gap-5 text-[12px]">

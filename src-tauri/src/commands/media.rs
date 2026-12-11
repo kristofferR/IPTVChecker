@@ -233,26 +233,25 @@ pub struct ScanClipIndex {
 }
 
 impl ScanClipIndex {
-    pub fn scan_dir(dir: &Path) -> Self {
+    pub fn scan_dir(dir: &Path) -> std::io::Result<Self> {
         let mut by_key = std::collections::HashMap::<String, Vec<PathBuf>>::new();
 
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let Some(name_str) = file_name.to_str() else {
-                    continue;
-                };
-                let Some(file_stem) = clip_file_stem(name_str) else {
-                    continue;
-                };
-                let path = entry.path();
-                Self::insert_into(&mut by_key, file_stem, path);
-            }
+        for entry_res in std::fs::read_dir(dir)? {
+            let entry = entry_res?;
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(file_stem) = clip_file_stem(name_str) else {
+                continue;
+            };
+            let path = entry.path();
+            Self::insert_into(&mut by_key, file_stem, path);
         }
 
-        Self {
+        Ok(Self {
             entries: std::sync::Mutex::new(by_key),
-        }
+        })
     }
 
     fn insert_into(
@@ -690,7 +689,7 @@ mod tests {
             std::fs::write(dir.join(name), b"x").expect("fixture file");
         }
 
-        let index = super::ScanClipIndex::scan_dir(&dir);
+        let index = super::ScanClipIndex::scan_dir(&dir).expect("scan_dir should succeed");
 
         let mut pruned = index.take_superseded_clips("3-News", &dir.join("3-News-3.mp4"));
         pruned.sort();
@@ -716,9 +715,16 @@ mod tests {
         let punct_keep = format!("{punct_base}.mp4");
         std::fs::write(dir.join(punct_short_collision), b"x").expect("fixture file");
         std::fs::write(dir.join(&punct_keep), b"x").expect("fixture file");
-        let punct_index = super::ScanClipIndex::scan_dir(&dir);
+        let punct_index =
+            super::ScanClipIndex::scan_dir(&dir).expect("punct scan_dir should succeed");
         let pruned_punct = punct_index.take_superseded_clips(&punct_stem, &dir.join(&punct_keep));
         assert_eq!(pruned_punct, vec![dir.join(punct_short_collision)]);
+
+        let missing = dir.join("does-not-exist");
+        assert!(
+            super::ScanClipIndex::scan_dir(&missing).is_err(),
+            "missing directory must fail so callers fall back to directory pruning"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

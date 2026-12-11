@@ -324,27 +324,13 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
 const BLOCKED_DNS_ERROR_MARKER: &str = "blocked private or local network address";
 const UNRESOLVED_DNS_ERROR_MARKER: &str = "upstream host DNS lookup failed";
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{}", BLOCKED_DNS_ERROR_MARKER)]
 struct BlockedPrivateAddressError;
 
-impl std::fmt::Display for BlockedPrivateAddressError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(BLOCKED_DNS_ERROR_MARKER)
-    }
-}
-
-impl std::error::Error for BlockedPrivateAddressError {}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{marker}: {0}", marker = UNRESOLVED_DNS_ERROR_MARKER)]
 struct UnresolvedHostError(String);
-
-impl std::fmt::Display for UnresolvedHostError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{UNRESOLVED_DNS_ERROR_MARKER}: {}", self.0)
-    }
-}
-
-impl std::error::Error for UnresolvedHostError {}
 
 /// Connect-time SSRF DNS resolver for public upstream fetches.
 ///
@@ -654,16 +640,26 @@ pub(crate) fn build_validated_reqwest_proxy(
     reqwest::Proxy::all(&canonical).map_err(SafeFetchError::Request)
 }
 
-fn normalize_proxy_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfiguredProxy {
+    Valid(String),
+    Invalid(String),
+}
+
+fn parse_configured_proxy(raw: Option<&str>) -> Option<ConfiguredProxy> {
+    let trimmed = raw?.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.contains("://") {
+    let normalized = if trimmed.contains("://") {
         validate_explicit_proxy_url(trimmed)
     } else {
         validate_explicit_proxy_url(&format!("http://{trimmed}"))
-    }
+    };
+    Some(match normalized {
+        Some(url) => ConfiguredProxy::Valid(url),
+        None => ConfiguredProxy::Invalid(trimmed.to_string()),
+    })
 }
 
 fn first_env_var(keys: &[&str]) -> String {
@@ -842,16 +838,18 @@ fn merge_windows_system_proxies(http: &mut String, https: &mut String, no_proxy:
 /// macOS/Windows system proxy settings.
 ///
 /// Every HTTP client disables reqwest's own implicit proxy matcher via
-/// `.no_proxy()`. For each hop, [`Self::proxy_for`] returns either:
-/// - `None`: routed through a cached `.no_proxy()` + `PublicOnlyDnsResolver`
-///   direct client (1 DNS lookup, zero DNS-rebinding gap, fails closed), or
-/// - `Some(proxy_url)`: destination explicitly validated via
+/// `.no_proxy()`. For each hop, [`Self::proxy_for`] returns:
+/// - `Ok(None)`: routed through a cached `.no_proxy()` + `PublicOnlyDnsResolver`
+///   direct client (1 DNS lookup, zero DNS-rebinding gap, fails closed),
+/// - `Ok(Some(proxy_url))`: destination explicitly validated via
 ///   `check_upstream_url` and routed through a bounded-cache `.no_proxy()` +
-///   explicit `Proxy::all(proxy_url)` client.
-#[derive(Debug, Clone, Default)]
+///   explicit `Proxy::all(proxy_url)` client, or
+/// - `Err(SafeFetchError::InvalidProxy)`: a non-empty proxy setting matched this
+///   hop's scheme (and was not bypassed by `NO_PROXY`) but failed validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SystemProxyRules {
-    http: Option<String>,
-    https: Option<String>,
+    http: Option<ConfiguredProxy>,
+    https: Option<ConfiguredProxy>,
     no_proxy: Vec<NoProxyEntry>,
 }
 
@@ -862,17 +860,15 @@ impl SystemProxyRules {
         all: Option<&str>,
         no_proxy: Option<&str>,
     ) -> Self {
-        let all_url = all.and_then(normalize_proxy_url);
-        let http_url = http
-            .and_then(normalize_proxy_url)
-            .or_else(|| all_url.clone());
-        let https_url = https.and_then(normalize_proxy_url).or(all_url);
+        let all_proxy = parse_configured_proxy(all);
+        let http_proxy = parse_configured_proxy(http).or_else(|| all_proxy.clone());
+        let https_proxy = parse_configured_proxy(https).or(all_proxy);
         let entries = no_proxy
             .map(|raw| raw.split(',').filter_map(NoProxyEntry::parse).collect())
             .unwrap_or_default();
         Self {
-            http: http_url,
-            https: https_url,
+            http: http_proxy,
+            https: https_proxy,
             no_proxy: entries,
         }
     }
@@ -904,16 +900,22 @@ impl SystemProxyRules {
         self.http.is_some() || self.https.is_some()
     }
 
-    /// Returns the exact proxy URL for `url`, or `None` when the hop must
+    /// Returns the exact proxy URL for `url`, `Ok(None)` when the hop must
     /// connect directly (no proxy configured for scheme, or matched by
-    /// `NO_PROXY`).
-    pub(crate) fn proxy_for(&self, url: &Url) -> Option<&str> {
-        let proxy_url = match url.scheme() {
-            "http" => self.http.as_deref(),
-            "https" => self.https.as_deref(),
+    /// `NO_PROXY`), or `Err(SafeFetchError::InvalidProxy)` when the matching
+    /// configured proxy setting is invalid.
+    pub(crate) fn proxy_for(&self, url: &Url) -> Result<Option<&str>, SafeFetchError> {
+        let configured = match url.scheme() {
+            "http" => self.http.as_ref(),
+            "https" => self.https.as_ref(),
             _ => None,
-        }?;
-        let host = url.host_str()?;
+        };
+        let Some(configured) = configured else {
+            return Ok(None);
+        };
+        let Some(host) = url.host_str() else {
+            return Ok(None);
+        };
         let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
         let bypassed = if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
             self.no_proxy.iter().any(|entry| entry.matches_ip(ip))
@@ -922,7 +924,13 @@ impl SystemProxyRules {
                 .iter()
                 .any(|entry| entry.matches_domain(unbracketed))
         };
-        (!bypassed).then_some(proxy_url)
+        if bypassed {
+            return Ok(None);
+        }
+        match configured {
+            ConfiguredProxy::Valid(proxy_url) => Ok(Some(proxy_url.as_str())),
+            ConfiguredProxy::Invalid(_) => Err(SafeFetchError::InvalidProxy),
+        }
     }
 }
 
@@ -1000,16 +1008,43 @@ impl SessionProxyClients {
     }
 }
 
+#[cfg(test)]
 async fn is_safe_upstream_url(url: &str, allow_private: bool) -> bool {
     check_upstream_url(url, allow_private).await.is_ok()
 }
 
 /// A request the app built itself (`trusted`, never any local caller) may
 /// reach private or local hosts, and follow redirects among them, when its own
-/// URL is on one, such as an IPTV server on the user's LAN. A public URL still
-/// may not redirect into one.
+/// URL positively resolves to one, such as an IPTV server on the user's LAN. A
+/// public or unresolved URL never receives private access.
 async fn allows_private_hosts(url: &str, trusted: bool) -> bool {
-    trusted && !is_safe_upstream_url(url, false).await
+    trusted
+        && matches!(
+            check_upstream_url(url, false).await,
+            Err(SafeFetchError::Blocked)
+        )
+}
+
+/// Require positive evidence that the final origin serving a manifest is
+/// private before attaching `STREAM_KEY` to rewritten links. URL equality with
+/// the initial URL is never sufficient (a hostname can rebind from private to
+/// public between initial classification and the actual fetch).
+async fn manifest_origin_is_private(
+    allow_private: bool,
+    final_url: &str,
+    final_remote_addr: Option<std::net::SocketAddr>,
+    final_was_proxied: bool,
+) -> bool {
+    if !allow_private {
+        return false;
+    }
+    if !final_was_proxied
+        && let Some(peer) = final_remote_addr
+        && !is_blocked_ip(peer.ip())
+    {
+        return false;
+    }
+    allows_private_hosts(final_url, true).await
 }
 
 /// Hard cap on manually-followed redirect hops per upstream fetch.
@@ -1052,8 +1087,8 @@ where
     F: Fn(&str) -> reqwest::RequestBuilder,
 {
     let check_all_hops = SystemProxyRules {
-        http: Some("http://127.0.0.1:1".to_string()),
-        https: Some("http://127.0.0.1:1".to_string()),
+        http: Some(ConfiguredProxy::Valid("http://127.0.0.1:1".to_string())),
+        https: Some(ConfiguredProxy::Valid("http://127.0.0.1:1".to_string())),
         no_proxy: Vec::new(),
     };
     fetch_with_hop_validation_routed(url, allow_private, &check_all_hops, false, |target, _| {
@@ -1090,7 +1125,7 @@ where
     let cookie_jar = carry_redirect_cookies.then(Jar::default);
     for _ in 0..=MAX_REDIRECT_HOPS {
         let parsed = validate_url_scheme_and_literal(&current, allow_private)?;
-        let hop_proxy_url = proxy_rules.proxy_for(&parsed);
+        let hop_proxy_url = proxy_rules.proxy_for(&parsed)?;
         if !allow_private && hop_proxy_url.is_some() {
             check_upstream_url(&current, false).await?;
         }
@@ -1255,6 +1290,12 @@ pub async fn handle_proxy_request(
 
     let status = upstream_response.status().as_u16();
     let response_headers = upstream_response.headers().clone();
+    let final_remote_addr = upstream_response.remote_addr();
+    let final_was_proxied = proxy_rules
+        .proxy_for(upstream_response.url())
+        .ok()
+        .flatten()
+        .is_some();
     let final_url = upstream_response.url().to_string();
 
     let content_type = response_headers
@@ -1312,10 +1353,16 @@ pub async fn handle_proxy_request(
         is_m3u8_response(&content_type, &final_url) || body.starts_with(b"#EXTM3U");
     let body = if looks_like_m3u8 {
         let manifest = String::from_utf8_lossy(&body);
-        // Judge the host that served the manifest: a LAN URL may redirect
-        // to a public CDN, whose URIs must not inherit private access.
-        let private_manifest = allow_private
-            && (final_url == original_url || allows_private_hosts(&final_url, true).await);
+        // Judge the host that actually served the manifest: a LAN URL may
+        // redirect to a public CDN or rebind to a public address, whose URIs
+        // must not inherit private access.
+        let private_manifest = manifest_origin_is_private(
+            allow_private,
+            &final_url,
+            final_remote_addr,
+            final_was_proxied,
+        )
+        .await;
         rewrite_m3u8_manifest(
             &manifest,
             &final_url,
@@ -2451,7 +2498,12 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                                 redact_url(&url),
                                 err.into_message()
                             );
-                            let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 24\r\n\r\nUpstream proxy unavailable";
+                            let body = "Upstream proxy unavailable";
+                            let response = format!(
+                                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
                             let _ = socket.write_all(response.as_bytes()).await;
                             return;
                         }
@@ -3812,10 +3864,13 @@ segment.ts
     #[tokio::test]
     async fn prechecked_hop_validation_blocks_redirect_to_private_host() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let proxy_addr = listener.local_addr().unwrap();
+        let first_hop_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_hop_seen_server = Arc::clone(&first_hop_seen);
+        let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let _ = socket.read(&mut [0u8; 1024]).await;
+            first_hop_seen_server.store(true, Ordering::SeqCst);
             let _ = socket
                 .write_all(
                     b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -3823,18 +3878,34 @@ segment.ts
                 .await;
         });
 
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let url = format!("http://{addr}/start");
-        let rules = SystemProxyRules::default();
-        // Even with allow_private = false, hop targeting loopback MUST be blocked.
-        let err = fetch_with_hop_validation_routed(&url, false, &rules, true, |target, _| {
-            Ok(client.get(target))
-        })
+        let rules =
+            SystemProxyRules::from_parts(Some(&format!("http://{proxy_addr}")), None, None, None);
+        // Hop 0 is a public IP routed through the local mock proxy so the
+        // fixture actually delivers the 302 and hop 1 is validated and blocked.
+        let err = fetch_with_hop_validation_routed(
+            "http://8.8.8.8/start",
+            false,
+            &rules,
+            true,
+            |target, proxy_url| {
+                let client = build_proxy_client(
+                    false,
+                    false,
+                    proxy_url,
+                    None,
+                    Duration::from_secs(2),
+                    Duration::from_secs(2),
+                )?;
+                Ok(client.get(target))
+            },
+        )
         .await
         .expect_err("redirect to private IP must be blocked on hop >= 1");
+        server.abort();
+        assert!(
+            first_hop_seen.load(Ordering::SeqCst),
+            "fixture must receive the first hop before blocking the redirected private target"
+        );
         assert!(matches!(err, SafeFetchError::Blocked));
     }
 
@@ -3970,54 +4041,78 @@ segment.ts
         );
         assert!(rules.has_any_proxy());
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap())
+                .unwrap(),
             Some("http://127.0.0.1:8080/")
         );
         // Scheme mismatch: only HTTP_PROXY is configured, so HTTPS stays direct.
         assert_eq!(
-            rules.proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap())
+                .unwrap(),
             None
         );
         // NO_PROXY domain + subdomain boundaries.
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://direct.example/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://direct.example/live.ts").unwrap())
+                .unwrap(),
             None
         );
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://sub.direct.example/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://sub.direct.example/live.ts").unwrap())
+                .unwrap(),
             None
         );
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://notdirect.example/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://notdirect.example/live.ts").unwrap())
+                .unwrap(),
             Some("http://127.0.0.1:8080/")
         );
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://internal.lan/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://internal.lan/live.ts").unwrap())
+                .unwrap(),
             None
         );
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://api.internal.lan/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://api.internal.lan/live.ts").unwrap())
+                .unwrap(),
             None
         );
         // NO_PROXY IPv4 exact, IPv4 CIDR, IPv6 CIDR.
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://10.1.2.3/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://10.1.2.3/live.ts").unwrap())
+                .unwrap(),
             None
         );
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://198.51.100.7/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://198.51.100.7/live.ts").unwrap())
+                .unwrap(),
             None
         );
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://198.51.100.8/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://198.51.100.8/live.ts").unwrap())
+                .unwrap(),
             Some("http://127.0.0.1:8080/")
         );
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://[2001:db8::1]/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://[2001:db8::1]/live.ts").unwrap())
+                .unwrap(),
             None
         );
         assert_eq!(
-            rules.proxy_for(&Url::parse("http://[2001:db9::1]/live.ts").unwrap()),
+            rules
+                .proxy_for(&Url::parse("http://[2001:db9::1]/live.ts").unwrap())
+                .unwrap(),
             Some("http://127.0.0.1:8080/")
         );
 
@@ -4025,11 +4120,52 @@ segment.ts
         let all_bypass =
             SystemProxyRules::from_parts(None, None, Some("socks5h://127.0.0.1:1080"), Some("*"));
         assert_eq!(
-            all_bypass.proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap()),
+            all_bypass
+                .proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap())
+                .unwrap(),
             None
         );
         assert_eq!(
-            all_bypass.proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap()),
+            all_bypass
+                .proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap())
+                .unwrap(),
+            None
+        );
+
+        // Invalid HTTPS_PROXY must fail closed instead of falling back to ALL_PROXY
+        // or connecting directly, while NO_PROXY and unconfigured schemes stay direct.
+        let invalid_https_with_all = SystemProxyRules::from_parts(
+            None,
+            Some("https://"),
+            Some("http://127.0.0.1:8080"),
+            Some("bypass.example"),
+        );
+        assert!(matches!(
+            invalid_https_with_all.proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap()),
+            Err(SafeFetchError::InvalidProxy)
+        ));
+        assert_eq!(
+            invalid_https_with_all
+                .proxy_for(&Url::parse("https://bypass.example/live.ts").unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            invalid_https_with_all
+                .proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap())
+                .unwrap(),
+            Some("http://127.0.0.1:8080/")
+        );
+
+        let invalid_https_only = SystemProxyRules::from_parts(None, Some("https://"), None, None);
+        assert!(matches!(
+            invalid_https_only.proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap()),
+            Err(SafeFetchError::InvalidProxy)
+        ));
+        assert_eq!(
+            invalid_https_only
+                .proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap())
+                .unwrap(),
             None
         );
 
@@ -4321,10 +4457,31 @@ segment.ts
                 "expected InvalidProxy for {raw:?}, got {err:?}"
             );
             let rules = SystemProxyRules::from_parts(Some(raw), Some(raw), None, None);
-            assert!(
-                !rules.has_any_proxy(),
-                "SystemProxyRules must ignore discarded proxy URL {raw:?}"
-            );
+            let http_target = Url::parse("http://8.8.8.8/live.ts").unwrap();
+            let https_target = Url::parse("https://8.8.8.8/live.ts").unwrap();
+            if raw.trim().is_empty() {
+                assert!(
+                    !rules.has_any_proxy(),
+                    "SystemProxyRules must treat blank proxy URL {raw:?} as absent"
+                );
+                assert_eq!(rules.proxy_for(&http_target).unwrap(), None);
+                assert_eq!(rules.proxy_for(&https_target).unwrap(), None);
+            } else {
+                assert!(
+                    matches!(
+                        rules.proxy_for(&http_target),
+                        Err(SafeFetchError::InvalidProxy)
+                    ),
+                    "SystemProxyRules must reject invalid HTTP proxy URL {raw:?}"
+                );
+                assert!(
+                    matches!(
+                        rules.proxy_for(&https_target),
+                        Err(SafeFetchError::InvalidProxy)
+                    ),
+                    "SystemProxyRules must reject invalid HTTPS proxy URL {raw:?}"
+                );
+            }
         }
 
         // Valid proxy URLs (including SOCKS without explicit port) canonicalize cleanly.
@@ -4338,6 +4495,76 @@ segment.ts
         );
         assert!(build_validated_reqwest_proxy("http://127.0.0.1:8080").is_ok());
         assert!(build_validated_reqwest_proxy("socks5h://user:pass@127.0.0.1:1080").is_ok());
+        assert_eq!(
+            BlockedPrivateAddressError.to_string(),
+            BLOCKED_DNS_ERROR_MARKER
+        );
+        assert_eq!(
+            UnresolvedHostError("nxdomain".to_string()).to_string(),
+            format!("{UNRESOLVED_DNS_ERROR_MARKER}: nxdomain")
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_origin_is_private_requires_positive_private_evidence() {
+        let public_peer: std::net::SocketAddr = "93.184.216.34:80".parse().unwrap();
+        let private_peer: std::net::SocketAddr = "192.168.1.50:80".parse().unwrap();
+        let proxy_peer: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+        // Direct manifest served by a private origin keeps private trust.
+        assert!(
+            manifest_origin_is_private(
+                true,
+                "http://192.168.1.50/live.m3u8",
+                Some(private_peer),
+                false,
+            )
+            .await
+        );
+        // Rebound direct connection answered by a public peer never gets private trust.
+        assert!(
+            !manifest_origin_is_private(
+                true,
+                "http://192.168.1.50/live.m3u8",
+                Some(public_peer),
+                false,
+            )
+            .await
+        );
+        // Public or unresolved final URL never gets private trust even when allow_private is true.
+        assert!(
+            !manifest_origin_is_private(true, "http://8.8.8.8/live.m3u8", Some(proxy_peer), true,)
+                .await
+        );
+        assert!(
+            !manifest_origin_is_private(
+                true,
+                "http://missing.invalid/live.m3u8",
+                Some(proxy_peer),
+                true,
+            )
+            .await
+        );
+        // Proxied private origin keeps private trust via allows_private_hosts.
+        assert!(
+            manifest_origin_is_private(
+                true,
+                "http://192.168.1.50/live.m3u8",
+                Some(proxy_peer),
+                true,
+            )
+            .await
+        );
+        // Untrusted requests never get private trust.
+        assert!(
+            !manifest_origin_is_private(
+                false,
+                "http://192.168.1.50/live.m3u8",
+                Some(private_peer),
+                false,
+            )
+            .await
+        );
     }
 
     #[test]

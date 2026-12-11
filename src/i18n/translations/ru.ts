@@ -65,6 +65,7 @@ export default {
     dnsFailure: "Ошибка DNS",
     tlsError: "Ошибка SSL/TLS",
     invalidUrl: "Недопустимый URL",
+    invalidProxy: "Недопустимая конфигурация прокси",
     redirectLoop: "Цикл перенаправлений",
     playlistRecursionLimit: "Превышен лимит вложенности плейлистов",
     manifestReadFailed: "Не удалось прочитать тело манифеста",

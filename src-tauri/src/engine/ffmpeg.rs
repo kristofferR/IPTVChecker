@@ -106,6 +106,16 @@ static FFPROBE_PATH: OnceLock<String> = OnceLock::new();
 /// Cached ffmpeg/ffprobe availability — checked once per session.
 static FFTOOLS_AVAILABLE: OnceLock<(bool, bool)> = OnceLock::new();
 
+/// Native target-suffixed sidecar filename for the current platform/arch.
+pub fn sidecar_binary_name(name: &str) -> String {
+    let ext = if cfg!(target_os = "windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    format!("{name}-{TARGET_TRIPLE}{ext}")
+}
+
 fn binary_candidate_names(name: &str, ext: &str) -> [String; 2] {
     [
         format!("{name}-{TARGET_TRIPLE}{ext}"),
@@ -156,7 +166,7 @@ fn resolve_bundled_binary(host: &dyn Host, candidates: &[String]) -> Option<Stri
 /// Resolve the path to an executable, preferring bundled sidecar binaries over
 /// the system PATH so debug and production use the same ffmpeg build. Results
 /// are cached per binary name for the session.
-pub(crate) fn resolve_binary(host: &dyn Host, name: &str) -> String {
+pub fn resolve_binary(host: &dyn Host, name: &str) -> String {
     let cache = match name {
         "ffmpeg" => Some(&FFMPEG_PATH),
         "ffprobe" => Some(&FFPROBE_PATH),
@@ -716,6 +726,135 @@ pub(crate) fn output_collision_prefixes(base: &str) -> Vec<String> {
     prefixes
 }
 
+static OUTPUT_RESERVATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Exclusively reserved output destination created atomically via `create_new`
+/// so concurrent scans/windows writing into the same directory never pick or
+/// overwrite each other's screenshot or sample clip. Removes the placeholder
+/// on drop unless [`Self::keep`] is called after validation succeeds.
+struct ReservedOutputPath {
+    path: PathBuf,
+    reserved: bool,
+    keep: bool,
+}
+
+impl ReservedOutputPath {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn has_written_output(&self) -> bool {
+        if self.reserved {
+            std::fs::metadata(&self.path)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+        } else {
+            self.path.exists()
+        }
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for ReservedOutputPath {
+    fn drop(&mut self) {
+        if self.reserved && !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn try_reserve_output_path(candidate: &Path) -> Result<bool, std::io::Error> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
+    {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn reserve_unique_output_path(output_dir: &Path, stem: &str, ext: &str) -> ReservedOutputPath {
+    let base = output_base(stem);
+    let initial = output_dir.join(format!("{base}.{ext}"));
+    match try_reserve_output_path(&initial) {
+        Ok(true) => {
+            return ReservedOutputPath {
+                path: initial,
+                reserved: true,
+                keep: false,
+            };
+        }
+        Ok(false) => {}
+        Err(_) => {
+            return ReservedOutputPath {
+                path: initial,
+                reserved: false,
+                keep: true,
+            };
+        }
+    }
+
+    for n in 2..=9_999usize {
+        let candidate = output_dir.join(format!("{}.{ext}", suffixed_output_base(&base, n)));
+        match try_reserve_output_path(&candidate) {
+            Ok(true) => {
+                return ReservedOutputPath {
+                    path: candidate,
+                    reserved: true,
+                    keep: false,
+                };
+            }
+            Ok(false) => continue,
+            Err(_) => {
+                return ReservedOutputPath {
+                    path: candidate,
+                    reserved: false,
+                    keep: true,
+                };
+            }
+        }
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = OUTPUT_RESERVATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = output_dir.join(format!("{base}-{ts}-{pid}-{seq}.{ext}"));
+        match try_reserve_output_path(&candidate) {
+            Ok(true) => {
+                return ReservedOutputPath {
+                    path: candidate,
+                    reserved: true,
+                    keep: false,
+                };
+            }
+            Ok(false) => continue,
+            Err(_) => {
+                return ReservedOutputPath {
+                    path: candidate,
+                    reserved: false,
+                    keep: true,
+                };
+            }
+        }
+    }
+
+    ReservedOutputPath {
+        path: output_dir.join(format!("{base}-{ts}-{pid}.{ext}")),
+        reserved: false,
+        keep: true,
+    }
+}
+
+#[cfg(test)]
 fn unique_screenshot_output_path(output_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let base = output_base(stem);
     let initial = output_dir.join(format!("{base}.{ext}"));
@@ -1471,9 +1610,9 @@ async fn capture_screenshot_with_format_using_binary(
     format: ScreenshotFormat,
     cancel: &CancellationToken,
 ) -> Result<String, AppError> {
-    let output_path =
-        unique_screenshot_output_path(Path::new(output_dir), file_name, format.extension());
-    let output_str = output_path.to_string_lossy().to_string();
+    let mut reserved_output =
+        reserve_unique_output_path(Path::new(output_dir), file_name, format.extension());
+    let output_str = reserved_output.path().to_string_lossy().to_string();
     let timeout_duration = std::time::Duration::from_secs(15);
 
     // Capture the first available frame — no seeking (-ss) since live IPTV
@@ -1499,9 +1638,9 @@ async fn capture_screenshot_with_format_using_binary(
     )
     .await?;
 
-    if output_path.exists() {
-        if let Err(error) = validate_captured_screenshot(&output_path, format) {
-            let _ = std::fs::remove_file(&output_path);
+    if reserved_output.has_written_output() {
+        if let Err(error) = validate_captured_screenshot(reserved_output.path(), format) {
+            let _ = std::fs::remove_file(reserved_output.path());
             log::warn!(
                 "Screenshot capture produced invalid output for {} - {}",
                 file_name,
@@ -1512,6 +1651,7 @@ async fn capture_screenshot_with_format_using_binary(
                 error
             )));
         }
+        reserved_output.keep();
         if !command_output.success {
             let stderr_summary = stderr_excerpt(&command_output.stderr);
             log::warn!(
@@ -1703,9 +1843,10 @@ async fn finalize_sample_clip(
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_default();
-    let mp4_path = unique_screenshot_output_path(parent, &stem, SampleClipFormat::Mp4.extension());
+    let mut mp4_reserved =
+        reserve_unique_output_path(parent, &stem, SampleClipFormat::Mp4.extension());
     let ts_str = ts_path.to_string_lossy().to_string();
-    let mp4_str = mp4_path.to_string_lossy().to_string();
+    let mp4_str = mp4_reserved.path().to_string_lossy().to_string();
     let args = [
         "-hide_banner",
         "-y",
@@ -1736,12 +1877,12 @@ async fn finalize_sample_clip(
     .await;
     let remux_error = match remux {
         Err(AppError::Cancelled) => {
-            let _ = std::fs::remove_file(&mp4_path);
+            let _ = std::fs::remove_file(mp4_reserved.path());
             let _ = std::fs::remove_file(ts_path);
             return Err(AppError::Cancelled);
         }
         Ok(output) if output.success => {
-            validate_sample_clip(&mp4_path, SampleClipFormat::Mp4).err()
+            validate_sample_clip(mp4_reserved.path(), SampleClipFormat::Mp4).err()
         }
         Ok(output) => Some(format_ffmpeg_exit_reason(output.exit_code, &output.stderr)),
         Err(error) => Some(error.to_string()),
@@ -1749,6 +1890,7 @@ async fn finalize_sample_clip(
 
     match remux_error {
         None => {
+            mp4_reserved.keep();
             let _ = std::fs::remove_file(ts_path);
             Ok(SampleClip {
                 path: mp4_str,
@@ -1756,7 +1898,7 @@ async fn finalize_sample_clip(
             })
         }
         Some(reason) => {
-            let _ = std::fs::remove_file(&mp4_path);
+            let _ = std::fs::remove_file(mp4_reserved.path());
             log::debug!("Sample clip MP4 remux failed, keeping MPEG-TS ({})", reason);
             Ok(SampleClip {
                 path: ts_str,
@@ -1775,12 +1917,12 @@ async fn capture_sample_clip_using_binary(
     duration_secs: u32,
     cancel: &CancellationToken,
 ) -> Result<SampleClip, AppError> {
-    let ts_path = unique_screenshot_output_path(
+    let mut ts_reserved = reserve_unique_output_path(
         Path::new(output_dir),
         file_name,
         SampleClipFormat::Ts.extension(),
     );
-    let ts_str = ts_path.to_string_lossy().to_string();
+    let ts_str = ts_reserved.path().to_string_lossy().to_string();
     let duration = duration_secs.to_string();
     let mut args = vec![
         "-hide_banner",
@@ -1808,7 +1950,7 @@ async fn capture_sample_clip_using_binary(
     .await
     {
         Err(AppError::Cancelled) => {
-            let _ = std::fs::remove_file(&ts_path);
+            let _ = std::fs::remove_file(ts_reserved.path());
             return Err(AppError::Cancelled);
         }
         Err(AppError::FfmpegNotAvailable) => return Err(AppError::FfmpegNotAvailable),
@@ -1819,7 +1961,11 @@ async fn capture_sample_clip_using_binary(
         Ok(_) => None,
     };
 
-    match finalize_sample_clip(resolved_bin, &ts_path, cancel).await {
+    match finalize_sample_clip(resolved_bin, ts_reserved.path(), cancel).await {
+        Ok(clip) => {
+            ts_reserved.keep();
+            Ok(clip)
+        }
         Err(AppError::Other(reason)) => {
             let reason = capture_error.unwrap_or(reason);
             log::warn!("Sample clip capture failed for {} - {}", file_name, reason);
@@ -2302,20 +2448,21 @@ async fn run_combined_diagnostics_using_binary(
         timeout_duration = timeout_duration
             .max(std::time::Duration::from_secs(u64::from(secs)) + SAMPLE_CLIP_OPEN_GRACE);
     }
-    let sample_clip_path = sample_clip_secs.map(|_| {
-        unique_screenshot_output_path(
+    let mut sample_clip_reserved = sample_clip_secs.map(|_| {
+        reserve_unique_output_path(
             Path::new(output_dir),
             file_name,
             SampleClipFormat::Ts.extension(),
         )
     });
-    let sample_clip_str = sample_clip_path
+    let sample_clip_str = sample_clip_reserved
         .as_ref()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|reserved| reserved.path().to_string_lossy().to_string());
 
-    // Build screenshot output path
-    let screenshot_path = if want_screenshot {
-        Some(unique_screenshot_output_path(
+    // Reserve a unique screenshot destination atomically so concurrent scans
+    // into the same directory never overwrite each other's output.
+    let mut screenshot_reserved = if want_screenshot {
+        Some(reserve_unique_output_path(
             Path::new(output_dir),
             file_name,
             screenshot_format.extension(),
@@ -2323,9 +2470,9 @@ async fn run_combined_diagnostics_using_binary(
     } else {
         None
     };
-    let screenshot_str = screenshot_path
+    let screenshot_str = screenshot_reserved
         .as_ref()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|reserved| reserved.path().to_string_lossy().to_string());
 
     // Build ffmpeg args
     let mut args: Vec<&str> = vec![
@@ -2395,8 +2542,8 @@ async fn run_combined_diagnostics_using_binary(
             let _ = child.kill().await;
             let _ = child.wait().await;
             stderr_reader.abort();
-            if let Some(path) = &sample_clip_path {
-                let _ = std::fs::remove_file(path);
+            if let Some(reserved) = &sample_clip_reserved {
+                let _ = std::fs::remove_file(reserved.path());
             }
             return Err(AppError::Cancelled);
         }
@@ -2441,7 +2588,7 @@ async fn run_combined_diagnostics_using_binary(
     // screenshot init), ffmpeg still logs startup bytes read; discard those
     // bogus partial stats and signal callers to fall back to standalone
     // `profile_bitrate`.
-    let has_artifact_output = screenshot_path.is_some() || sample_clip_path.is_some();
+    let has_artifact_output = screenshot_reserved.is_some() || sample_clip_reserved.is_some();
     // ffmpeg keeps reading input until the longest output finishes, so a
     // combined run with a longer sample clip must complete that full window
     // before we divide total bytes read by `read_secs`.
@@ -2449,6 +2596,7 @@ async fn run_combined_diagnostics_using_binary(
     let profiling_completed = !profile_bitrate
         || profiling_completed_in_combined(
             &stderr,
+            sample_secs,
             read_secs,
             timed_out,
             exit_code,
@@ -2489,8 +2637,11 @@ async fn run_combined_diagnostics_using_binary(
     let frozen_video = profile_bitrate && profiling_completed && parse_frozen_video(&stderr);
 
     // Validate screenshot
-    let (validated_screenshot, screenshot_error_reason) = if let Some(ref path) = screenshot_path {
-        if path.exists() {
+    let (validated_screenshot, screenshot_error_reason) = if let Some(ref mut reserved) =
+        screenshot_reserved
+    {
+        if reserved.has_written_output() {
+            let path = reserved.path();
             match validate_captured_screenshot(path, screenshot_format) {
                 Ok(()) => {
                     if let Some(code) = exit_code
@@ -2501,7 +2652,9 @@ async fn run_combined_diagnostics_using_binary(
                             code
                         );
                     }
-                    (Some(path.to_string_lossy().to_string()), None)
+                    let saved = path.to_string_lossy().to_string();
+                    reserved.keep();
+                    (Some(saved), None)
                 }
                 Err(error) => {
                     let _ = std::fs::remove_file(path);
@@ -2534,15 +2687,20 @@ async fn run_combined_diagnostics_using_binary(
         (None, None)
     };
 
-    let sample_clip = match sample_clip_path {
-        Some(path) => match finalize_sample_clip(resolved_bin.clone(), &path, cancel).await {
-            Ok(clip) => Some(clip),
-            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
-            Err(error) => {
-                log::debug!("Combined diagnostics: no sample clip ({})", error);
-                None
+    let sample_clip = match sample_clip_reserved.as_mut() {
+        Some(reserved) => {
+            match finalize_sample_clip(resolved_bin.clone(), reserved.path(), cancel).await {
+                Ok(clip) => {
+                    reserved.keep();
+                    Some(clip)
+                }
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(error) => {
+                    log::debug!("Combined diagnostics: no sample clip ({})", error);
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -2620,18 +2778,27 @@ fn parse_hms_duration_secs(token: &str) -> Option<f64> {
 }
 
 /// Verify that combined diagnostics actually finished its profiling window
-/// instead of exiting early due to a screenshot or sample-clip output error.
+/// instead of exiting early due to a screenshot/sample-clip error or a short
+/// finite stream ending before an extended sample-clip window elapsed.
 fn profiling_completed_in_combined(
     stderr: &str,
     sample_secs: u64,
+    read_secs: u64,
     timed_out: bool,
     exit_code: Option<i32>,
     has_artifact_output: bool,
 ) -> bool {
-    if !has_artifact_output || timed_out || exit_code == Some(0) {
+    if !has_artifact_output || timed_out {
         return true;
     }
-    let min_expected = (sample_secs as f64 - 0.5).max(1.0);
+    // When a sample clip does not extend `read_secs` beyond `sample_secs`,
+    // a clean exit 0 uses the exact same divisor as standalone `profile_bitrate`.
+    // When `read_secs > sample_secs`, a short finite stream ending cleanly
+    // before `read_secs` would underestimate bitrate and must fall back.
+    if exit_code == Some(0) && read_secs <= sample_secs {
+        return true;
+    }
+    let min_expected = (read_secs as f64 - 0.5).max(1.0);
     parse_ffmpeg_progress_secs(stderr).is_some_and(|secs| secs >= min_expected)
 }
 
@@ -3624,6 +3791,7 @@ Error opening output files: Invalid argument
         assert!(!super::profiling_completed_in_combined(
             aborted_stderr,
             10,
+            10,
             false,
             Some(234),
             true,
@@ -3637,14 +3805,43 @@ frame=  250 fps= 25 q=-0.0 size=N/A time=00:00:10.00 bitrate=N/A speed=1.0x
         assert!(super::profiling_completed_in_combined(
             completed_live_stderr,
             10,
+            10,
             false,
             Some(1),
             true,
         ));
 
-        // Finite stream finishing cleanly with exit code 0 is always accepted.
+        // Short finite stream with screenshot only (read_secs == sample_secs)
+        // exiting cleanly matches standalone profile_bitrate and is accepted.
         assert!(super::profiling_completed_in_combined(
             "[AVIOContext] Statistics: 500000 bytes read, 0 seeks\n",
+            3,
+            3,
+            false,
+            Some(0),
+            true,
+        ));
+
+        // Short 4s finite stream ending cleanly with exit code 0 when a 10s
+        // sample clip stretched read_secs beyond sample_secs (3s) must NOT
+        // divide 4s of bytes by 10s; it falls back to standalone profiling.
+        let short_finite_stderr = "\
+frame=  100 fps= 25 q=-0.0 size=N/A time=00:00:04.00 bitrate=N/A speed=1.0x
+[AVIOContext] Statistics: 500000 bytes read, 0 seeks
+";
+        assert!(!super::profiling_completed_in_combined(
+            short_finite_stderr,
+            3,
+            10,
+            false,
+            Some(0),
+            true,
+        ));
+
+        // Complete 10s clip run with exit code 0 retains the combined result.
+        assert!(super::profiling_completed_in_combined(
+            completed_live_stderr,
+            3,
             10,
             false,
             Some(0),
@@ -3663,10 +3860,44 @@ frame=  100 fps= 25 q=-0.0 size=N/A time=00:00:04.00 bitrate=N/A speed=1.0x
         assert_eq!(read_secs, 10);
         assert!(!super::profiling_completed_in_combined(
             aborted_clip_stderr,
+            sample_secs,
             read_secs,
             false,
             Some(1),
             true,
         ));
+    }
+
+    #[test]
+    fn reserve_unique_output_path_prevents_concurrent_collisions_and_cleans_unkept_files() {
+        let dir = temp_dir("iptv-checker-reserve-output");
+        let mut first = super::reserve_unique_output_path(&dir, "1-Channel", "webp");
+        let second = super::reserve_unique_output_path(&dir, "1-Channel", "webp");
+
+        assert_ne!(
+            first.path(),
+            second.path(),
+            "second concurrent capture must reserve a distinct destination"
+        );
+        assert!(first.path().exists());
+        assert!(second.path().exists());
+        assert!(!first.has_written_output());
+
+        std::fs::write(first.path(), b"RIFF1234WEBP").expect("write first capture");
+        assert!(first.has_written_output());
+        first.keep();
+
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        drop(first);
+        drop(second);
+
+        assert!(first_path.exists(), "kept capture must remain on disk");
+        assert!(
+            !second_path.exists(),
+            "unkept reservation placeholder must be cleaned up on drop"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

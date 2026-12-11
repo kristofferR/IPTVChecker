@@ -60,6 +60,7 @@ export default {
     dnsFailure: "Lỗi DNS",
     tlsError: "Lỗi SSL/TLS",
     invalidUrl: "URL không hợp lệ",
+    invalidProxy: "Cấu hình proxy đầu nguồn không hợp lệ",
     redirectLoop: "Vòng lặp chuyển hướng",
     playlistRecursionLimit: "Vượt quá giới hạn lồng danh sách phát",
     manifestReadFailed: "Không đọc được nội dung manifest",

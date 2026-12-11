@@ -265,6 +265,7 @@ fn probe_retry_delay(retry_backoff: RetryBackoff, retries_used: u32) -> Duration
 pub(crate) struct SharedCheckContext<'a> {
     pub(crate) host: &'a dyn Host,
     pub(crate) client: &'a reqwest::Client,
+    pub(crate) dns_resolver: Option<&'a checker::CachingDnsResolver>,
     pub(crate) timeout: f64,
     pub(crate) retries: u32,
     pub(crate) retry_backoff: RetryBackoff,
@@ -325,6 +326,7 @@ async fn check_liveness(
     let &SharedCheckContext {
         host,
         client,
+        dns_resolver,
         timeout,
         retries,
         retry_backoff,
@@ -370,8 +372,9 @@ async fn check_liveness(
         )
         .await
     } else {
-        checker::check_channel_status_with_debug(
+        checker::check_channel_status_with_dns_cache(
             client,
+            dns_resolver,
             channel_url,
             timeout,
             retries,
@@ -1386,16 +1389,23 @@ impl DispatchQueue {
                         .or_insert_with(|| {
                             lanes.push(AccountLane {
                                 rows: VecDeque::new(),
-                                queue_slots: Arc::new(Semaphore::new(limit * ACCOUNT_QUEUE_FACTOR)),
+                                queue_slots: Arc::new(Semaphore::new(0)),
                                 account_limit: (account_id, limit),
                                 lane_key: format!("{server}|{account_id}"),
                             });
                             lanes.len() - 1
                         });
+                    // If rows for the same account declare conflicting limits,
+                    // reconcile to the strictest value before dispatching any row.
+                    lanes[lane].account_limit.1 = lanes[lane].account_limit.1.min(limit);
                     lanes[lane].rows.push_back(channel);
                 }
                 None => unlimited.push_back(channel),
             }
+        }
+        for lane in &mut lanes {
+            lane.queue_slots =
+                Arc::new(Semaphore::new(lane.account_limit.1 * ACCOUNT_QUEUE_FACTOR));
         }
         Self {
             unlimited,
@@ -3185,13 +3195,6 @@ async fn finish_empty_scan(
 
     log_scan_summary("completed", run_id, scan_started_at_epoch_ms, &summary);
 
-    host.emit(
-        "scan://complete",
-        ScanEvent {
-            run_id: run_id.to_string(),
-            payload: summary.clone(),
-        },
-    );
     let (results, history_error) =
         append_history_blocking(host, state, run_id, config, &summary, Vec::new()).await;
     store_scan_log(
@@ -3204,6 +3207,13 @@ async fn finish_empty_scan(
         Vec::new(),
     )
     .await;
+    host.emit(
+        "scan://complete",
+        ScanEvent {
+            run_id: run_id.to_string(),
+            payload: summary.clone(),
+        },
+    );
     ScanOutcome {
         summary,
         results,
@@ -3222,6 +3232,7 @@ struct ScanWorkers {
     config: ScanConfig,
     cancel: CancellationToken,
     client: reqwest::Client,
+    dns_resolver: Arc<checker::CachingDnsResolver>,
     proxy_list: Option<Vec<String>>,
     ffmpeg_ok: bool,
     ffprobe_ok: bool,
@@ -3301,6 +3312,7 @@ impl ScanWorkers {
         let check_ctx = SharedCheckContext {
             host: self.host.as_ref(),
             client: &self.client,
+            dns_resolver: Some(self.dns_resolver.as_ref()),
             timeout: config.timeout,
             retries: config.retries,
             retry_backoff: config.retry_backoff,
@@ -3707,10 +3719,11 @@ async fn execute_scan_run(
         && let Some(dir) = screenshots_dir.clone()
     {
         tokio::task::spawn_blocking(move || {
-            Arc::new(ScanClipIndex::scan_dir(std::path::Path::new(&dir)))
+            ScanClipIndex::scan_dir(std::path::Path::new(&dir)).map(Arc::new)
         })
         .await
         .ok()
+        .and_then(Result::ok)
     } else {
         None
     };
@@ -3719,12 +3732,13 @@ async fn execute_scan_run(
     // Rows of connection-limited provider accounts (Dispatcharr) get the same
     // one-connection treatment as a single-provider playlist, per row.
     let has_account_limits = dispatch_queue.has_account_limits();
+    let dns_resolver = Arc::new(checker::CachingDnsResolver::new());
     let client = {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .danger_accept_invalid_certs(config.accept_invalid_certs)
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(checker::CachingDnsResolver::new()));
+            .dns_resolver(Arc::clone(&dns_resolver));
         if single_provider || has_account_limits {
             // Single-provider IPTV servers enforce connection limits.
             // Disable connection pooling so the checker's HTTP connection
@@ -3808,6 +3822,7 @@ async fn execute_scan_run(
         config: config.clone(),
         cancel: cancel_token.clone(),
         client,
+        dns_resolver,
         proxy_list,
         ffmpeg_ok: ffmpeg_available,
         ffprobe_ok: ffprobe_available,
@@ -4129,14 +4144,6 @@ async fn finish_scan(
 
     log_scan_summary("completed", run_id, scan_started_at_epoch_ms, &summary);
 
-    host.emit(
-        "scan://complete",
-        ScanEvent {
-            run_id: run_id.to_string(),
-            payload: summary.clone(),
-        },
-    );
-
     let mut channel_logs = completed_scan.channel_logs;
     channel_logs.sort_by_key(|entry| entry.channel_index);
     store_scan_log(
@@ -4149,6 +4156,14 @@ async fn finish_scan(
         channel_logs,
     )
     .await;
+
+    host.emit(
+        "scan://complete",
+        ScanEvent {
+            run_id: run_id.to_string(),
+            payload: summary.clone(),
+        },
+    );
     cleanup_resume_files(checkpoint);
     ScanOutcome {
         summary,
@@ -4335,6 +4350,82 @@ mod tests {
             order
         });
         assert_eq!(order, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn dispatch_queue_reconciles_conflicting_account_limits_to_strictest() {
+        let cancel = CancellationToken::new();
+        let mut queue = DispatchQueue::new(vec![
+            dispatch_row(0, Some((7, 2))),
+            dispatch_row(1, Some((7, 1))),
+        ]);
+        let first = queue.next_row(&cancel).await.unwrap();
+        let second = queue.next_row(&cancel).await.unwrap();
+        assert_eq!(first.account_limit, Some((7, 1)));
+        assert_eq!(second.account_limit, Some((7, 1)));
+        assert!(queue.next_row(&cancel).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn scan_complete_event_observes_stored_scan_log() {
+        let dir =
+            std::env::temp_dir().join(format!("iptv-scan-complete-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let saw_log_on_complete = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_log_on_complete);
+        let state_slot: Arc<std::sync::Mutex<Option<Arc<AppState>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let state_slot_cb = Arc::clone(&state_slot);
+        let host = crate::engine::host::HeadlessHost::new(
+            dir.clone(),
+            serde_json::Map::new(),
+            move |event, _payload| {
+                if event == "scan://complete"
+                    && let Some(state) = state_slot_cb.lock().unwrap().as_ref()
+                    && futures::executor::block_on(
+                        state.with_window_scan_state("test-scope", |ws| ws.scan_log.is_some()),
+                    )
+                {
+                    saw_flag.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        let state = crate::engine::host::Host::app_state(&host).clone();
+        *state_slot.lock().unwrap() = Some(Arc::clone(&state));
+        let config = ScanConfig {
+            file_path: dir.join("empty.m3u").to_string_lossy().to_string(),
+            source_identity: None,
+            playlist_display_name: None,
+            group_filter: None,
+            channel_search: None,
+            selected_indices: None,
+            hide_vod_content: false,
+            timeout: 2.0,
+            extended_timeout: None,
+            concurrency: 1,
+            retries: 0,
+            retry_backoff: RetryBackoff::None,
+            user_agent: "Test/1.0".to_string(),
+            skip_screenshots: true,
+            profile_bitrate: false,
+            ffprobe_timeout_secs: 5.0,
+            ffmpeg_bitrate_timeout_secs: 10.0,
+            accept_invalid_certs: false,
+            proxy_file: None,
+            test_geoblock: false,
+            screenshots_dir: None,
+            auto_capture_sample_clips: false,
+            sample_clip_duration_secs: 5,
+            client_capabilities: None,
+        };
+        let _ = finish_empty_scan(&host, &state, "test-scope", "run-1", 0, &config).await;
+        assert!(
+            saw_log_on_complete.load(Ordering::SeqCst),
+            "scan_log must be stored before scan://complete is emitted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -5124,6 +5215,7 @@ mod tests {
         let ctx = SharedCheckContext {
             host: &host,
             client: &client,
+            dns_resolver: None,
             timeout: 5.0,
             retries: 1,
             retry_backoff: RetryBackoff::None,

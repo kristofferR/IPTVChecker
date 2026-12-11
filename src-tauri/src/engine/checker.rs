@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION, REFERER, USER_AGENT};
 use url::Url;
 
 use crate::error::AppError;
@@ -41,14 +41,47 @@ const FFPROBE_LIVENESS_SCHEMES: &[&str] = &["rtsp", "rtsps", "rtmp", "rtmps"];
 /// `pool_max_idle_per_host(0)` connection. Failures are never cached.
 type DnsCacheMap = HashMap<String, (Instant, Vec<SocketAddr>)>;
 
+#[cfg(test)]
+type TestDnsLookupFn = Arc<dyn Fn(&str) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub(crate) struct CachingDnsResolver {
     entries: Arc<RwLock<DnsCacheMap>>,
+    #[cfg(test)]
+    test_lookup: Option<TestDnsLookupFn>,
 }
 
 impl CachingDnsResolver {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    fn with_test_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            test_lookup: Some(Arc::new(lookup)),
+        }
+    }
+
+    /// Evict a cached host so the next connection resolves fresh addresses.
+    pub(crate) fn invalidate_host(&self, host: &str) {
+        let key = host.to_ascii_lowercase();
+        if let Ok(mut guard) = self.entries.write() {
+            guard.remove(&key);
+        }
+    }
+
+    /// Evict the domain host of `url`, if any, from the DNS cache.
+    pub(crate) fn invalidate_url(&self, url: &str) {
+        if let Ok(parsed) = Url::parse(url)
+            && let Some(url::Host::Domain(domain)) = parsed.host()
+        {
+            self.invalidate_host(domain);
+        }
     }
 }
 
@@ -56,6 +89,8 @@ impl reqwest::dns::Resolve for CachingDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_ascii_lowercase();
         let entries = Arc::clone(&self.entries);
+        #[cfg(test)]
+        let test_lookup = self.test_lookup.clone();
         Box::pin(async move {
             if let Ok(guard) = entries.read()
                 && let Some((cached_at, addrs)) = guard.get(&host)
@@ -65,6 +100,17 @@ impl reqwest::dns::Resolve for CachingDnsResolver {
                 return Ok(Box::new(cloned.into_iter()) as reqwest::dns::Addrs);
             }
 
+            #[cfg(test)]
+            let resolved: Vec<SocketAddr> = if let Some(lookup) = test_lookup {
+                lookup(&host)
+                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+            } else {
+                tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect()
+            };
+            #[cfg(not(test))]
             let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
@@ -761,10 +807,26 @@ async fn read_stream(
     }
 }
 
+/// Compute a same-origin `Referer` for an HTTP redirect hop, stripping
+/// credentials and fragments so sensitive values are never forwarded across origins.
+fn same_origin_redirect_referer(from: &Url, to: &Url) -> Option<HeaderValue> {
+    if from.origin() != to.origin() {
+        return None;
+    }
+    let mut clean = from.clone();
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.set_fragment(None);
+    HeaderValue::from_str(clean.as_str()).ok()
+}
+
 /// Recursively verify a stream URL, following HLS playlists up to MAX_PLAYLIST_DEPTH.
+#[allow(clippy::too_many_arguments)]
 async fn verify(
     client: &reqwest::Client,
+    dns_resolver: Option<&CachingDnsResolver>,
     target_url: &str,
+    referer: Option<&HeaderValue>,
     timeout_secs: f64,
     deadline: Instant,
     playlist_depth: u32,
@@ -817,15 +879,23 @@ async fn verify(
         metrics.redirect_chain.push(target_url.to_string());
     }
 
-    let request = client
+    let mut request = client
         .get(target_url)
         .header(USER_AGENT, user_agent.clone())
         .timeout(effective_timeout);
+    if let Some(referer) = referer {
+        request = request.header(REFERER, referer.clone());
+    }
 
     let request_started_at = Instant::now();
     let resp = match request.send().await {
         Ok(r) => r,
         Err(e) => {
+            if let Some(resolver) = dns_resolver
+                && !e.is_builder()
+            {
+                resolver.invalidate_url(target_url);
+            }
             if is_retryable_request_error(&e) {
                 return Ok(VerifyResult::Retry {
                     reason: Some(summarize_reqwest_error(&e)),
@@ -847,7 +917,7 @@ async fn verify(
     }
 
     if (300..=399).contains(&status_code) {
-        let next_url = {
+        let (next_url, next_referer) = {
             let location = match resp
                 .headers()
                 .get(LOCATION)
@@ -866,7 +936,10 @@ async fn verify(
             };
 
             match resp.url().join(location) {
-                Ok(url) => String::from(url),
+                Ok(url) => {
+                    let next_referer = same_origin_redirect_referer(resp.url(), &url);
+                    (String::from(url), next_referer)
+                }
                 Err(_) => {
                     drain_tiny_body_for_keepalive(resp).await;
                     return Ok(VerifyResult::Dead {
@@ -882,12 +955,20 @@ async fn verify(
 
         // Drain any tiny redirect body and drop `resp` BEFORE recursing so the
         // first socket returns to the keep-alive pool (or closes on single-conn
-        // servers) instead of staying open across the redirect hop.
-        drain_tiny_body_for_keepalive(resp).await;
+        // servers) instead of staying open across the redirect hop. Skip the
+        // drain when it would eat into the budget reserved for the next hop.
+        let next_hop_reserve = Duration::from_secs_f64(timeout_secs) + DRAIN_KEEPALIVE_TIMEOUT;
+        if deadline.saturating_duration_since(Instant::now()) >= next_hop_reserve {
+            drain_tiny_body_for_keepalive(resp).await;
+        } else {
+            drop(resp);
+        }
 
         return Box::pin(verify(
             client,
+            dns_resolver,
             &next_url,
+            next_referer.as_ref(),
             timeout_secs,
             deadline,
             playlist_depth,
@@ -998,7 +1079,9 @@ async fn verify(
             drop(manifest_bytes);
             return Box::pin(verify(
                 client,
+                dns_resolver,
                 &next_url,
+                None,
                 timeout_secs,
                 deadline,
                 playlist_depth + 1,
@@ -1400,6 +1483,34 @@ pub async fn check_channel_status_with_debug(
     user_agent: &str,
     cancel_token: &tokio_util::sync::CancellationToken,
 ) -> Result<ChannelCheckOutcome, AppError> {
+    check_channel_status_with_dns_cache(
+        client,
+        None,
+        url,
+        timeout,
+        retries,
+        retry_backoff,
+        extended_timeout,
+        user_agent,
+        cancel_token,
+    )
+    .await
+}
+
+/// Check the status of a single channel URL with optional scan DNS cache
+/// invalidation on connection failures before retrying or extending timeout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_channel_status_with_dns_cache(
+    client: &reqwest::Client,
+    dns_resolver: Option<&CachingDnsResolver>,
+    url: &str,
+    timeout: f64,
+    retries: u32,
+    retry_backoff: RetryBackoff,
+    extended_timeout: Option<f64>,
+    user_agent: &str,
+    cancel_token: &tokio_util::sync::CancellationToken,
+) -> Result<ChannelCheckOutcome, AppError> {
     if !timeout.is_finite() || timeout <= 0.0 {
         return Err(AppError::Other(
             "Invalid timeout: must be greater than 0 seconds".to_string(),
@@ -1421,6 +1532,7 @@ pub async fn check_channel_status_with_debug(
 
     let attempt_check = |current_timeout: f64, attempt_offset: u32| {
         let client = client.clone();
+        let dns_resolver = dns_resolver.cloned();
         let user_agent_header = user_agent_header.clone();
         let url = url.to_string();
         let cancel = cancel_token.clone();
@@ -1465,7 +1577,9 @@ pub async fn check_channel_status_with_debug(
                     _ = cancel.cancelled() => return Err(AppError::Cancelled),
                     res = verify(
                         &client,
+                        dns_resolver.as_ref(),
                         &url,
+                        None,
                         current_timeout,
                         deadline,
                         0,
@@ -1791,6 +1905,7 @@ mod tests {
 
     fn test_client() -> reqwest::Client {
         reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("test client should build")
@@ -2566,5 +2681,307 @@ high.m3u8
             started.elapsed()
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn dns_cache_preserves_hits_on_success_and_invalidates_before_retry_and_extended_timeout()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Successful connections keep reusing the cached DNS entry.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        let body = vec![0x47u8; MIN_DATA_THRESHOLD as usize];
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let ok_lookups = Arc::new(AtomicUsize::new(0));
+        let ok_lookups_cb = Arc::clone(&ok_lookups);
+        let ok_resolver = CachingDnsResolver::with_test_lookup(move |_| {
+            ok_lookups_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+        });
+        let ok_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .dns_resolver(Arc::new(ok_resolver.clone()))
+            .build()
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let live_url = format!("http://provider.invalid:{}/live.ts", live_addr.port());
+        for _ in 0..2 {
+            let outcome = check_channel_status_with_dns_cache(
+                &ok_client,
+                Some(&ok_resolver),
+                &live_url,
+                2.0,
+                0,
+                RetryBackoff::None,
+                None,
+                "IPTVCheckerTests/1.0",
+                &cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, ChannelStatus::Alive);
+        }
+        assert_eq!(
+            ok_lookups.load(Ordering::SeqCst),
+            1,
+            "successful connections must reuse cached DNS addresses"
+        );
+        server.abort();
+
+        // 2. Connection failures invalidate the cached host before retries and
+        //    before the extended-timeout pass.
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = unused.local_addr().unwrap().port();
+        drop(unused);
+
+        let fail_lookups = Arc::new(AtomicUsize::new(0));
+        let fail_lookups_cb = Arc::clone(&fail_lookups);
+        let fail_resolver = CachingDnsResolver::with_test_lookup(move |_| {
+            fail_lookups_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+        });
+        let fail_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
+            .dns_resolver(Arc::new(fail_resolver.clone()))
+            .build()
+            .unwrap();
+
+        let dead_url = format!("http://retired.invalid:{closed_port}/live.ts");
+        let outcome = check_channel_status_with_dns_cache(
+            &fail_client,
+            Some(&fail_resolver),
+            &dead_url,
+            1.0,
+            1,
+            RetryBackoff::None,
+            Some(2.0),
+            "IPTVCheckerTests/1.0",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, ChannelStatus::Dead);
+        // Base pass (2 attempts) + extended-timeout pass (2 attempts) = 4 fresh lookups.
+        assert_eq!(
+            fail_lookups.load(Ordering::SeqCst),
+            4,
+            "each connection failure must invalidate the cached DNS entry before retrying"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_body_drain_does_not_exhaust_budget_for_final_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = Arc::new(vec![0x47u8; MIN_DATA_THRESHOLD as usize]);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let body = Arc::clone(&body);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match path {
+                        "/r1" | "/r2" | "/r3" => {
+                            let next = match path {
+                                "/r1" => "/r2",
+                                "/r2" => "/r3",
+                                _ => "/final",
+                            };
+                            // Deliver redirect headers near the per-hop timeout and
+                            // leave the declared 16-byte body pending.
+                            tokio::time::sleep(Duration::from_millis(240)).await;
+                            let head = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {next}\r\nContent-Length: 16\r\nConnection: keep-alive\r\n\r\n"
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        _ => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            let _ = socket.write_all(&body).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        // 0.3s per-hop -> 0.9s total chain budget. 3 * 240ms = 720ms leaves
+        // ~180ms; skipping drains when tight lets /final succeed instead of
+        // burning 300ms on stalled redirect bodies and timing out.
+        let outcome = check_channel_status_with_debug(
+            &test_client(),
+            &format!("http://{addr}/r1"),
+            0.3,
+            0,
+            RetryBackoff::None,
+            None,
+            "IPTVCheckerTests/1.0",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, ChannelStatus::Alive);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn redirects_send_same_origin_referer_and_omit_cross_origin_referer() {
+        // Server A requires a same-origin Referer on /protected.ts and redirects
+        // /cross to Server B.
+        let body = Arc::new(vec![0x47u8; MIN_DATA_THRESHOLD as usize]);
+        let seen_cross_referer = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_cross_referer_b = Arc::clone(&seen_cross_referer);
+        let body_b = Arc::clone(&body);
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let server_b = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener_b.accept().await {
+                let body = Arc::clone(&body_b);
+                let seen = Arc::clone(&seen_cross_referer_b);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let referer = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("referer")
+                            .then(|| v.trim().to_string())
+                    });
+                    *seen.lock().unwrap() = referer;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let body_a = Arc::clone(&body);
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let server_a = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener_a.accept().await {
+                let body = Arc::clone(&body_a);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let referer = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("referer")
+                            .then(|| v.trim().to_string())
+                    });
+                    if path == "/same" {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: /protected.ts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if path == "/protected.ts" {
+                        let expected = format!("http://{addr_a}/same");
+                        if referer.as_deref() == Some(expected.as_str()) {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            let _ = socket.write_all(&body).await;
+                        } else {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else if path == "/cross" {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr_b}/stream.ts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let same_origin = check_channel_status_with_debug(
+            &test_client(),
+            &format!("http://user:secret@{addr_a}/same"),
+            2.0,
+            0,
+            RetryBackoff::None,
+            None,
+            "IPTVCheckerTests/1.0",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            same_origin.status,
+            ChannelStatus::Alive,
+            "same-origin redirect must send stripped Referer"
+        );
+
+        let cross_origin = check_channel_status_with_debug(
+            &test_client(),
+            &format!("http://user:secret@{addr_a}/cross"),
+            2.0,
+            0,
+            RetryBackoff::None,
+            None,
+            "IPTVCheckerTests/1.0",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cross_origin.status, ChannelStatus::Alive);
+        assert_eq!(
+            *seen_cross_referer.lock().unwrap(),
+            None,
+            "cross-origin redirect must never forward Referer"
+        );
+
+        server_a.abort();
+        server_b.abort();
     }
 }
