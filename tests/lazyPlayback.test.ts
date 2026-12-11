@@ -841,6 +841,41 @@ describe("S4: StrictMode double-mount preserves first queued play", () => {
 });
 
 describe("S5: Retryable lazy chunk recovery & reload fallback", () => {
+  test("a preloaded lazy component renders without suspending", async () => {
+    await withMinimalDom(async (container) => {
+      let factoryCalls = 0;
+      const loader = createRetryableLazy(async () => {
+        factoryCalls += 1;
+        return { default: RecoveredView };
+      });
+      await loader.preload();
+      let fallbackRenders = 0;
+      const Fallback = () => {
+        fallbackRenders += 1;
+        return null;
+      };
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(
+              React.Suspense,
+              { fallback: React.createElement(Fallback) },
+              React.createElement(loader.getComponent(), { label: "OK" }),
+            ),
+          );
+        });
+        expect(container.textContent).toBe("Loaded: OK");
+        expect(fallbackRenders).toBe(0);
+        expect(factoryCalls).toBe(1);
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
+  });
+
   test("contains failed chunk import locally and recovers on retry with a fresh React.lazy instance", async () => {
     await withMinimalDom(async (container) => {
       let attempts = 0;
