@@ -2914,7 +2914,8 @@ pub fn check_label_mismatch(channel_name: &str, resolution: &str) -> Vec<String>
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
@@ -2939,7 +2940,6 @@ mod tests {
     #[cfg(unix)]
     use tokio_util::sync::CancellationToken;
 
-    #[cfg(unix)]
     fn temp_dir(prefix: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)

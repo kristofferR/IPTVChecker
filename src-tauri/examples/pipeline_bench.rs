@@ -353,17 +353,21 @@ async fn bench_stream_proxy() -> StreamProxyBenchResult {
     )
     .into_bytes();
 
+    let expected_body_len = ts_body.len();
     let started = Instant::now();
     let mut total_ttfb_ms = 0.0f64;
     let mut total_bytes = 0u64;
     let mut read_buf = vec![0u8; 64 * 1024];
+    let mut response_buf = Vec::with_capacity(expected_body_len + 4096);
 
-    for _ in 0..requests {
+    for req_idx in 0..requests {
+        response_buf.clear();
         let req_started = Instant::now();
         let mut sock = TcpStream::connect(("127.0.0.1", port))
             .await
             .expect("connect stream proxy");
         sock.write_all(&request_bytes).await.expect("write request");
+        let mut ttfb_ms = 0.0f64;
         let mut first = true;
         loop {
             let n = sock.read(&mut read_buf).await.expect("read proxy resp");
@@ -371,11 +375,20 @@ async fn bench_stream_proxy() -> StreamProxyBenchResult {
                 break;
             }
             if first {
-                total_ttfb_ms += req_started.elapsed().as_secs_f64() * 1000.0;
+                ttfb_ms = req_started.elapsed().as_secs_f64() * 1000.0;
                 first = false;
             }
-            total_bytes += n as u64;
+            response_buf.extend_from_slice(&read_buf[..n]);
         }
+        let decoded_len = validate_http_200_body_len(&response_buf).unwrap_or_else(|err| {
+            panic!("stream proxy bench request {req_idx} failed validation: {err}")
+        });
+        assert_eq!(
+            decoded_len, expected_body_len,
+            "stream proxy bench request {req_idx} decoded payload length mismatch"
+        );
+        total_ttfb_ms += ttfb_ms;
+        total_bytes += decoded_len as u64;
     }
 
     let elapsed = started.elapsed();
@@ -390,12 +403,72 @@ async fn bench_stream_proxy() -> StreamProxyBenchResult {
 
     StreamProxyBenchResult {
         requests,
-        payload_bytes,
+        payload_bytes: expected_body_len,
         ensure_port_500x_ms,
         proxy_total_ms: elapsed.as_millis() as u64,
         avg_ttfb_ms: total_ttfb_ms / requests as f64,
         throughput_mb_per_sec,
         total_bytes,
+    }
+}
+
+fn validate_http_200_body_len(raw: &[u8]) -> Result<usize, String> {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "missing HTTP header terminator".to_string())?;
+    let head = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| "non-UTF-8 HTTP response header".to_string())?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP response header".to_string())?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("malformed status line: {status_line}"))?;
+    if status_code != "200" {
+        return Err(format!("expected HTTP 200, got: {status_line}"));
+    }
+    let is_chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let body = &raw[header_end + 4..];
+    if !is_chunked {
+        return Ok(body.len());
+    }
+    let mut pos = 0usize;
+    let mut decoded = 0usize;
+    loop {
+        let crlf = body[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "truncated chunk size line".to_string())?;
+        let size_str = std::str::from_utf8(&body[pos..pos + crlf])
+            .map_err(|_| "invalid UTF-8 chunk size".to_string())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16)
+            .map_err(|_| format!("invalid chunk size: {size_str}"))?;
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            if body.get(pos..pos + 2) != Some(b"\r\n") {
+                return Err("missing terminal CRLF after 0-byte chunk".to_string());
+            }
+            return Ok(decoded);
+        }
+        if pos + chunk_len + 2 > body.len()
+            || &body[pos + chunk_len..pos + chunk_len + 2] != b"\r\n"
+        {
+            return Err("truncated chunk payload".to_string());
+        }
+        decoded += chunk_len;
+        pos += chunk_len + 2;
     }
 }
 
