@@ -14,15 +14,41 @@ export interface RetryableLazy<T extends AnyComponent> {
 export function createRetryableLazy<T extends AnyComponent>(
   factory: () => Promise<{ default: T }>,
 ): RetryableLazy<T> {
-  let current = lazy(factory);
+  let loaded: { default: T } | null = null;
+  let pending: Promise<{ default: T }> | null = null;
+  const load = () => {
+    pending ??= factory().then(
+      (module) => {
+        loaded = module;
+        return module;
+      },
+      (error: unknown) => {
+        pending = null;
+        throw error;
+      },
+    );
+    return pending;
+  };
+  // Once the chunk has loaded (e.g. via `preload`), hand React a thenable that
+  // resolves synchronously. A plain promise makes React.lazy suspend on first
+  // render anyway, and React then holds the fallback for its 300 ms throttle.
+  const ctor = (): Promise<{ default: T }> => {
+    const module = loaded;
+    if (!module) return load();
+    return {
+      // biome-ignore lint/suspicious/noThenProperty: a synchronous thenable is the point.
+      then: (resolve: (value: { default: T }) => unknown) => resolve(module),
+    } as Promise<{ default: T }>;
+  };
+  let current = lazy(ctor);
   return {
     getComponent: () => current,
     reset: () => {
-      current = lazy(factory);
+      current = lazy(ctor);
       return current;
     },
     preload: () =>
-      factory().then(
+      load().then(
         () => undefined,
         () => undefined,
       ),
