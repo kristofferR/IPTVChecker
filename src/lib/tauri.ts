@@ -391,6 +391,33 @@ export async function readScreenshot(path: string): Promise<string> {
   return invoke("read_screenshot", { path });
 }
 
+export async function savePlaybackScreenshot(params: {
+  channelIndex: number;
+  channelName: string;
+  source: string;
+  format: "webp" | "png";
+  dataBase64: string;
+}): Promise<string> {
+  return invoke("save_playback_screenshot", params);
+}
+
+export async function capturePlaybackScreenshot(
+  result: Pick<ChannelResult, "index" | "name" | "url" | "stream_url">,
+  source: string,
+): Promise<string | null> {
+  return invoke("capture_playback_screenshot", {
+    channelIndex: result.index,
+    channelName: result.name,
+    url: result.url,
+    streamUrl: result.stream_url,
+    source,
+  });
+}
+
+export async function cancelPlaybackScreenshot(): Promise<void> {
+  return invoke("cancel_playback_screenshot");
+}
+
 export async function captureSampleClip(
   result: Pick<ChannelResult, "index" | "name" | "url" | "stream_url">,
   source: string,

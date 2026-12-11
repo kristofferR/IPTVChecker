@@ -954,6 +954,15 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
                         {t("player.panel.unscanned")}
                       </span>
                     </>
+                  ) : result.status === "alive" ? (
+                    <>
+                      <CircleHelp className="w-24 h-24 text-white/40" strokeWidth={1.5} />
+                      <span className="text-white/50 text-[14px] font-medium">
+                        {screenshotsEnabled
+                          ? t("player.panel.noThumbnailCaptured")
+                          : t("player.panel.screenshotsDisabled")}
+                      </span>
+                    </>
                   ) : (
                     <X className="w-24 h-24 text-red-500/80" strokeWidth={2.5} />
                   )}

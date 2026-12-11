@@ -136,6 +136,10 @@ pub struct AppState {
     /// Held for a manual sample capture. Process-wide because every window
     /// shares the provider's connection limit and the output folder.
     pub sample_capture_lock: Mutex<()>,
+    /// Cancels an in-flight fallback playback screenshot capture if the user
+    /// starts playing, scanning, or probing on a single-connection provider.
+    pub playback_screenshot_cancel: std::sync::Mutex<Option<(u64, CancellationToken)>>,
+    pub playback_screenshot_seq: std::sync::atomic::AtomicU64,
 }
 
 impl AppState {
@@ -150,6 +154,8 @@ impl AppState {
             theater_layouts: std::sync::Mutex::new(HashMap::new()),
             media_roots: std::sync::Mutex::new(HashSet::new()),
             sample_capture_lock: Mutex::new(()),
+            playback_screenshot_cancel: std::sync::Mutex::new(None),
+            playback_screenshot_seq: std::sync::atomic::AtomicU64::new(0),
             cast_lifecycle_lock: Mutex::new(()),
             window_scan_states: Mutex::new(HashMap::new()),
             quick_check_tokens: Mutex::new(HashMap::new()),
