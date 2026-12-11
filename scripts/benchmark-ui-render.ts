@@ -16,6 +16,7 @@ import {
   Virtualizer,
 } from "@tanstack/virtual-core";
 import { buildResultCollections, getResultChunks } from "../src/hooks/useScan.helpers";
+import { toPendingChannelResult } from "../src/lib/channelResults";
 import { summarizeEpgCoverage } from "../src/lib/epgCoverage";
 import { summarizeLanguageDistribution } from "../src/lib/languageDistribution";
 import {
@@ -139,11 +140,10 @@ function buildSyntheticData(count: number): { channels: Channel[]; results: Chan
       catchup,
       catchup_source: null,
       catchup_days,
-      stream_id: null,
     };
 
     results[i] = {
-      ...channels[i],
+      ...toPendingChannelResult(channels[i]),
       status,
       codec: CODECS[i % CODECS.length],
       resolution,
@@ -151,26 +151,7 @@ function buildSyntheticData(count: number): { channels: Channel[]; results: Chan
       height,
       fps: status === "alive" ? (i % 4 === 0 ? 50 : 25) : null,
       latency_ms: status === "alive" ? 80 + ((i * 37) % 1200) : null,
-      hdr_format: null,
-      video_bitrate: null,
-      audio_bitrate: null,
-      audio_codec: null,
-      audio_channel_layout: null,
-      audio_only: false,
-      screenshot_path: null,
-      screenshot_error_reason: null,
-      label_mismatches: [],
-      low_framerate: false,
-      error_message: null,
       channel_id: `ch-${i}`,
-      ext_x_program_date_time: null,
-      error_reason: null,
-      last_error_reason: null,
-      stream_url: null,
-      retry_count: null,
-      frozen_video: false,
-      low_bitrate: false,
-      sample_clip: null,
     };
   }
   return { channels, results };
@@ -261,26 +242,23 @@ function measureReportAggregation(
   channels: Channel[],
 ): MetricResult {
   let sink = 0;
-  return measure(
-    "PlaylistReportPanel 50k aggregation (live)",
-    () => {
-      const metrics = computePlaylistReportMetrics(resultChunks, channels.length, true);
-      const lang = summarizeLanguageDistribution(channels, 5);
-      const epg = summarizeEpgCoverage(channels);
-      const showLang =
-        lang.totalDetected + lang.unknownCount > 0 &&
-        lang.totalDetected / (lang.totalDetected + lang.unknownCount) > 0.5;
-      sink +=
-        (metrics.latencyStats.average ?? 0) +
-        (metrics.latencyStats.p50 ?? 0) +
-        (metrics.liveScore?.overall ?? 0) +
-        metrics.quality.aliveCount +
-        lang.totalDetected +
-        epg.channelsWithEpg +
-        (showLang ? 1 : 0);
-    },
-    { extra: { sink: Math.round(sink) } },
-  );
+  const result = measure("PlaylistReportPanel 50k aggregation (live)", () => {
+    const metrics = computePlaylistReportMetrics(resultChunks, channels.length, true);
+    const lang = summarizeLanguageDistribution(channels, 5);
+    const epg = summarizeEpgCoverage(channels);
+    const showLang =
+      lang.totalDetected + lang.unknownCount > 0 &&
+      lang.totalDetected / (lang.totalDetected + lang.unknownCount) > 0.5;
+    sink +=
+      (metrics.latencyStats.average ?? 0) +
+      (metrics.latencyStats.p50 ?? 0) +
+      (metrics.liveScore?.overall ?? 0) +
+      metrics.quality.aliveCount +
+      lang.totalDetected +
+      epg.channelsWithEpg +
+      (showLang ? 1 : 0);
+  });
+  return { ...result, extra: { sink: Math.round(sink) } };
 }
 
 async function measureLogoCacheBurst(): Promise<{
