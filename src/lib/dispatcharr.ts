@@ -245,6 +245,7 @@ export function parseDispatcharrIds(extinfLine: string): DispatcharrStreamRef | 
   if (pos === -1) return null;
 
   const len = extinfLine.length;
+  let malformed = false;
   let channelIdRaw: string | null = null;
   let streamIdRaw: string | null = null;
   let streamOrderRaw: string | null = null;
@@ -328,6 +329,16 @@ export function parseDispatcharrIds(extinfLine: string): DispatcharrStreamRef | 
       nextPos = i;
     }
 
+    // A well-formed value is followed by whitespace, the title comma, or the
+    // line end. Anything else means a quote was misread; let the compatibility
+    // parser recover the optional metadata.
+    if (nextPos < len) {
+      const after = extinfLine.charCodeAt(nextPos);
+      if (after !== 32 && after !== 9 && after !== 44 && after !== 10 && after !== 13) {
+        malformed = true;
+      }
+    }
+
     const suffix = extinfLine.slice(suffixStart, eqQuote);
     switch (suffix) {
       case "channel-id":
@@ -371,7 +382,7 @@ export function parseDispatcharrIds(extinfLine: string): DispatcharrStreamRef | 
     pos = extinfLine.indexOf(DISPATCHARR_ATTR_PREFIX, nextPos);
   }
 
-  if (channelIdRaw === null || streamIdRaw === null) {
+  if (malformed || channelIdRaw === null || streamIdRaw === null) {
     return parseDispatcharrIdsFallback(extinfLine);
   }
   const channelId = parseStrictInt(channelIdRaw);

@@ -1448,6 +1448,7 @@ export default {
       loadingGuide: "Chargement du guide...",
       programmesLabel: "Programmes en replay",
       watchFromHere: "Regarder à partir d'ici",
+      waitForPlaylistUpdate: "Attendez la fin de la mise à jour de la playlist",
       waitForScan: "Attendez la fin de l'analyse",
       stopPlaybackFirst: "Arrêtez la lecture avant de tester le replay",
       confirmExternalPlayerClosed:

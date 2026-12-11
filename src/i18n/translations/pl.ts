@@ -1554,6 +1554,7 @@ export default {
       loadingGuide: "Wczytywanie programu TV…",
       programmesLabel: "Audycje catch-up",
       watchFromHere: "Oglądaj od tego miejsca",
+      waitForPlaylistUpdate: "Poczekaj, aż playlista skończy się aktualizować",
       waitForScan: "Poczekaj na zakończenie skanowania",
       stopPlaybackFirst: "Przed testem catch-up zatrzymaj odtwarzanie",
       confirmExternalPlayerClosed:

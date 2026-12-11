@@ -142,11 +142,26 @@ export function verifyArchiveDepthResponse(
 
 let archiveProbeGeneration = 0;
 let archiveProbeSuspendDepth = 0;
+const suspendListeners = new Set<() => void>();
 const inFlightArchiveChecks = new Set<Promise<void>>();
 
 /** True while a playlist or Hide VOD transition is draining probes and resetting state. */
 export function isArchiveProbesSuspended(): boolean {
   return archiveProbeSuspendDepth > 0;
+}
+
+/** Subscribe to suspension changes (for `useSyncExternalStore`). */
+export function subscribeArchiveProbeSuspension(listener: () => void): () => void {
+  suspendListeners.add(listener);
+  return () => suspendListeners.delete(listener);
+}
+
+function setArchiveProbeSuspendDepth(depth: number): void {
+  const wasSuspended = archiveProbeSuspendDepth > 0;
+  archiveProbeSuspendDepth = depth;
+  if (wasSuspended !== depth > 0) {
+    for (const listener of suspendListeners) listener();
+  }
 }
 
 /**
@@ -155,12 +170,12 @@ export function isArchiveProbesSuspended(): boolean {
  * transition resets `runningArchiveProbeCount`. Returns an idempotent release fn.
  */
 export function suspendArchiveProbes(): () => void {
-  archiveProbeSuspendDepth += 1;
+  setArchiveProbeSuspendDepth(archiveProbeSuspendDepth + 1);
   let released = false;
   return () => {
     if (!released) {
       released = true;
-      archiveProbeSuspendDepth = Math.max(0, archiveProbeSuspendDepth - 1);
+      setArchiveProbeSuspendDepth(Math.max(0, archiveProbeSuspendDepth - 1));
     }
   };
 }

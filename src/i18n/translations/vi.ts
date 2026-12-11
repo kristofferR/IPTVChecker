@@ -1264,6 +1264,7 @@ export default {
       loadingGuide: "Đang tải lịch phát sóng...",
       programmesLabel: "Chương trình xem lại",
       watchFromHere: "Xem từ đây",
+      waitForPlaylistUpdate: "Chờ danh sách phát cập nhật xong",
       waitForScan: "Chờ quét xong",
       stopPlaybackFirst: "Dừng phát trước khi kiểm tra xem lại",
       confirmExternalPlayerClosed: "Xác nhận đã đóng trình phát ngoài trước khi kiểm tra xem lại",

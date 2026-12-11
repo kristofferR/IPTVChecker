@@ -204,18 +204,22 @@ export function fetchGuideProgrammes(
       if (programmeCache?.loadKey !== loadKey) {
         programmeCache = { loadKey, entries: new Map() };
       }
+      // Bind to this cache: a reload may clear or replace the global one while
+      // the IPC call is pending, and this answer must not leak into the next.
+      const cache = programmeCache;
       const cacheKey = `${result.playlist}\u0000${tvgId}\u0000${from}\u0000${to}`;
-      const cached = programmeCache.entries.get(cacheKey);
+      const cached = cache.entries.get(cacheKey);
       if (cached) return cached;
       const programmes = await getEpgProgrammes(epgSourcesFor(result), tvgId, from, to);
-      if (programmeCache.entries.size >= PROGRAMME_CACHE_LIMIT) {
+      if (programmeCache !== cache) return programmes;
+      if (cache.entries.size >= PROGRAMME_CACHE_LIMIT) {
         // FIFO eviction avoids wiping all 4,000 cached rows at once.
-        const oldestKey = programmeCache.entries.keys().next().value;
+        const oldestKey = cache.entries.keys().next().value;
         if (oldestKey !== undefined) {
-          programmeCache.entries.delete(oldestKey);
+          cache.entries.delete(oldestKey);
         }
       }
-      programmeCache.entries.set(cacheKey, programmes);
+      cache.entries.set(cacheKey, programmes);
       return programmes;
     })
     .catch(() => [] as EpgProgramme[]);

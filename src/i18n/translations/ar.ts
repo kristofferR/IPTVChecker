@@ -1644,6 +1644,7 @@ export default {
       loadingGuide: "جارٍ تحميل دليل البرامج…",
       programmesLabel: "برامج الإعادة",
       watchFromHere: "المشاهدة من هنا",
+      waitForPlaylistUpdate: "انتظر حتى ينتهي تحديث قائمة التشغيل",
       waitForScan: "انتظر انتهاء الفحص",
       stopPlaybackFirst: "أوقف التشغيل قبل اختبار الإعادة",
       confirmExternalPlayerClosed: "تأكد من إغلاق المشغل الخارجي قبل اختبار الإعادة",

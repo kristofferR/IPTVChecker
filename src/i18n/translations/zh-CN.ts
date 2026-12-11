@@ -1231,6 +1231,7 @@ export default {
       loadingGuide: "正在加载节目单…",
       programmesLabel: "回看节目",
       watchFromHere: "从这里观看",
+      waitForPlaylistUpdate: "请等待播放列表更新完成",
       waitForScan: "请等待扫描完成",
       stopPlaybackFirst: "测试回看前请先停止播放",
       confirmExternalPlayerClosed: "测试回看前请确认外部播放器已关闭",

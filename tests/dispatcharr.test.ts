@@ -149,6 +149,13 @@ describe("dispatcharr helpers", () => {
     expect(parseDispatcharrIds('#EXTINF:-1 tvg-id="a",Plain')).toBeNull();
   });
 
+  it("recovers optional metadata when a quote in another attribute is misread", () => {
+    const line =
+      '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="101" ' +
+      'x-dispatcharr-note="bad x-dispatcharr-account-id="7",Feed';
+    expect(parseDispatcharrIds(line)).toMatchObject({ channelId: 10, streamId: 101, accountId: 7 });
+  });
+
   it("builds one channel per Dispatcharr channel, in failover order", () => {
     const results = [
       ...channelRows(10, "News One", [{ id: 101, status: "dead" }, { id: 102 }]),

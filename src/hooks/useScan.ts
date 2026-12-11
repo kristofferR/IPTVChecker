@@ -654,6 +654,7 @@ export function useScan() {
             ? existing
             : resetChannelResultForRescan(existing),
         (current.version ?? 0) + 1,
+        current.epgScopeVersion,
       );
       if (rafId.current !== null) {
         cancelAnimationFrame(rafId.current);

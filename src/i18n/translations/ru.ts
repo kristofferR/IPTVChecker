@@ -1549,6 +1549,7 @@ export default {
       loadingGuide: "Загрузка телегида…",
       programmesLabel: "Передачи в архиве",
       watchFromHere: "Смотреть отсюда",
+      waitForPlaylistUpdate: "Дождитесь окончания обновления плейлиста",
       waitForScan: "Дождитесь окончания сканирования",
       stopPlaybackFirst: "Остановите воспроизведение перед проверкой архива",
       confirmExternalPlayerClosed:

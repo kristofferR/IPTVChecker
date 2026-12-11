@@ -1283,6 +1283,7 @@ export default {
       loadingGuide: "Memuat jadwal...",
       programmesLabel: "Acara tonton ulang",
       watchFromHere: "Tonton dari sini",
+      waitForPlaylistUpdate: "Tunggu hingga playlist selesai diperbarui",
       waitForScan: "Tunggu pemindaian selesai",
       stopPlaybackFirst: "Hentikan pemutaran sebelum menguji tonton ulang",
       confirmExternalPlayerClosed:
