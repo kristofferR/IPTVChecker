@@ -787,6 +787,7 @@ mod tests {
         original_stalker_command_is_playable, stalker_referer,
     };
     use std::collections::HashMap;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1088,7 +1089,7 @@ mod tests {
             .await
             .expect("mock server should bind");
         let address = listener.local_addr().expect("mock address should exist");
-        let server = tokio::spawn(async move {
+        let mut server = tokio::spawn(async move {
             for _ in 0..3 {
                 let (mut socket, _) = listener.accept().await.expect("request should arrive");
                 let mut request = Vec::new();
@@ -1143,6 +1144,12 @@ mod tests {
         .await
         .expect("channels should stop on repeated page");
         assert_eq!(channels.len(), 1);
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), &mut server)
+            .await
+            .unwrap_or_else(|_| {
+                server.abort();
+                panic!("mock server timed out waiting for repeated-page request");
+            })
+            .unwrap();
     }
 }

@@ -825,7 +825,7 @@ fn record_extinf_attr<'a>(fields: &mut ExtinfFields<'a>, key: &'a str, value: Co
                 fields.catchup_source = Some(value);
             }
         }
-        25 if key == crate::engine::dispatcharr::ATTR_MAX_STREAMS => {
+        25 if key.eq_ignore_ascii_case(crate::engine::dispatcharr::ATTR_MAX_STREAMS) => {
             fields.saw_dispatcharr_max_streams = true;
         }
         _ => {}
@@ -2285,6 +2285,20 @@ http://example.com/series/one.mkv
         assert_eq!(
             empty_dispatcharr.channels[0].content_type,
             ContentType::Live
+        );
+
+        // Uppercase Dispatcharr max-streams attribute must still trigger the
+        // connection-limit check whenever `dispatcharr_connection_limit` matches.
+        let uppercase_limit = parse_m3u(
+            b"#EXTINF:-1 x-dispatcharr-account-id=\"7\" X-DISPATCHARR-MAX-STREAMS=\"1\",Title x-dispatcharr-max-streams\nhttp://example.com/live/7.ts\n",
+            "disp-upper.m3u8",
+            &None,
+            &None,
+        )
+        .expect("uppercase dispatcharr limit parse");
+        assert!(
+            uppercase_limit.dispatcharr_limited_accounts,
+            "single-file preview should detect uppercase X-DISPATCHARR-MAX-STREAMS"
         );
     }
 

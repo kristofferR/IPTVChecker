@@ -33,6 +33,7 @@ const DISPATCHARR_STREAMS_PER_CHANNEL: usize = 2;
 #[derive(Debug, Serialize)]
 struct IngestBenchReport {
     iterations: usize,
+    history_iterations: usize,
     m3u_parse_100k_unfiltered_ms: f64,
     m3u_parse_100k_group_filtered_ms: f64,
     m3u_parse_100k_regex_filtered_ms: f64,
@@ -691,6 +692,7 @@ async fn run_benchmarks(temp_root: &Path, iters: usize) -> Result<IngestBenchRep
 
     Ok(IngestBenchReport {
         iterations: iters,
+        history_iterations: hist_iters,
         m3u_parse_100k_unfiltered_ms,
         m3u_parse_100k_group_filtered_ms,
         m3u_parse_100k_regex_filtered_ms,

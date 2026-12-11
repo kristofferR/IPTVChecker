@@ -1592,20 +1592,10 @@ pub fn build_m3u(
             .then_with(|| a.display_name().cmp(b.display_name()))
     });
 
-    // Precompute per-account metadata once instead of recomputing per row.
-    let account_meta: HashMap<i64, (&str, u32, Option<&str>)> = accounts
-        .iter()
-        .map(|(&id, account)| {
-            (
-                id,
-                (
-                    account.name.as_str(),
-                    account.connection_limit(),
-                    account.timezone(),
-                ),
-            )
-        })
-        .collect();
+    // Memoize per-account metadata on first playable row use instead of
+    // recomputing per row or evaluating accounts with no linked playable streams.
+    let mut account_meta: HashMap<i64, (&str, u32, Option<&str>)> =
+        HashMap::with_capacity(accounts.len());
 
     // Dispatcharr's guide leaves out ended programmes unless asked for them
     // (`prev_days`, capped by the server). Ask for the deepest catch-up archive
@@ -1657,9 +1647,19 @@ pub fn build_m3u(
             let Some(url) = stream.checkable_url() else {
                 continue;
             };
-            let account = stream
-                .m3u_account
-                .and_then(|id| account_meta.get(&id).copied().map(|meta| (id, meta)));
+            let account = stream.m3u_account.and_then(|id| {
+                if let Some(&meta) = account_meta.get(&id) {
+                    return Some((id, meta));
+                }
+                let account = accounts.get(&id)?;
+                let meta = (
+                    account.name.as_str(),
+                    account.connection_limit(),
+                    account.timezone(),
+                );
+                account_meta.insert(id, meta);
+                Some((id, meta))
+            });
 
             m3u.push_str("#EXTINF:-1 tvg-id=\"");
             channel.push_guide_id(&mut m3u);
@@ -2838,6 +2838,79 @@ mod tests {
             ],
         };
         assert_eq!(unlimited_after_large.connection_limit(), 0);
+    }
+
+    #[test]
+    fn build_m3u_skips_unused_accounts_when_computing_connection_limits() {
+        let base = Url::parse("http://dispatcharr.example.invalid:9191/").unwrap();
+        let channels = vec![DispatcharrChannel {
+            id: 1,
+            name: "Ch 1".into(),
+            channel_number: Some(1.0),
+            streams: vec![10, 11],
+            ..DispatcharrChannel::default()
+        }];
+        let streams = HashMap::from([
+            (
+                10,
+                DispatcharrStream {
+                    id: 10,
+                    name: "Stream 10".into(),
+                    url: Some("http://stream.example.invalid/live/10.ts".into()),
+                    m3u_account: Some(1),
+                    ..DispatcharrStream::default()
+                },
+            ),
+            // Unplayable stream (no URL) referencing account 2 must not trigger its limit calculation.
+            (
+                11,
+                DispatcharrStream {
+                    id: 11,
+                    name: "Unplayable Stream 11".into(),
+                    url: None,
+                    m3u_account: Some(2),
+                    ..DispatcharrStream::default()
+                },
+            ),
+        ]);
+        let accounts = HashMap::from([
+            (
+                1,
+                DispatcharrM3uAccount {
+                    id: 1,
+                    name: "Used Provider".into(),
+                    max_streams: 2,
+                    profiles: vec![],
+                },
+            ),
+            // Unused account whose active profile limits would overflow u32::sum in debug builds.
+            (
+                2,
+                DispatcharrM3uAccount {
+                    id: 2,
+                    name: "Unused Provider".into(),
+                    max_streams: 1,
+                    profiles: vec![
+                        DispatcharrM3uProfile {
+                            id: 21,
+                            max_streams: u32::MAX,
+                            is_active: true,
+                            ..Default::default()
+                        },
+                        DispatcharrM3uProfile {
+                            id: 22,
+                            max_streams: 1,
+                            is_active: true,
+                            ..Default::default()
+                        },
+                    ],
+                },
+            ),
+        ]);
+
+        let m3u = build_m3u(&base, &channels, &streams, &HashMap::new(), &accounts);
+        assert!(m3u.contains("x-dispatcharr-account=\"Used Provider\""));
+        assert!(m3u.contains("x-dispatcharr-max-streams=\"2\""));
     }
 
     #[tokio::test]
