@@ -27,6 +27,7 @@ function createFakeElement(getRect: () => RectLike) {
         keyframes,
         options,
         cancelled: false,
+        effect: { getKeyframes: () => keyframes } as unknown as KeyframeEffect,
         cancel() {
           anim.cancelled = true;
           listeners.clear();
@@ -204,5 +205,34 @@ describe("lightboxFlip", () => {
       { opacity: 1, transform: "none" },
       { opacity: 0, transform: "scale(0.95)" },
     ]);
+  });
+
+  test("reverses an interrupted fallback fade from its current opacity", () => {
+    const lightboxRect: RectLike = { left: 220, top: 100, width: 1000, height: 562.5 };
+    const { element, animations } = createFakeElement(() => lightboxRect);
+    const originalGetComputedStyle = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (() => ({
+      opacity: "0.4",
+    })) as unknown as typeof getComputedStyle;
+    try {
+      const closing = runLightboxFlip({
+        element,
+        direction: "close",
+        sidebarRect: null,
+        previousAnimation: null,
+      });
+      expect(animations[0].keyframes[0]).toEqual({ opacity: 1, transform: "none" });
+
+      runLightboxFlip({
+        element,
+        direction: "open",
+        sidebarRect: null,
+        previousAnimation: closing,
+      });
+      expect(animations[0].cancelled).toBe(true);
+      expect(animations[1].keyframes[0]).toEqual({ opacity: 0.4, transform: "scale(0.95)" });
+    } finally {
+      globalThis.getComputedStyle = originalGetComputedStyle;
+    }
   });
 });
