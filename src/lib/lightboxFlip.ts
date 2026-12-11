@@ -69,6 +69,22 @@ export function prefersReducedMotion(): boolean {
   }
 }
 
+/**
+ * The opacity an interrupted fade had reached, so a reversed fallback fade
+ * continues from it instead of jumping to fully hidden or fully shown. Null
+ * when the animation did not animate opacity.
+ */
+function animatedOpacity(element: HTMLElement, animation: Animation | null): number | null {
+  const effect = animation?.effect;
+  if (!effect || !("getKeyframes" in effect)) return null;
+  if (!(effect as KeyframeEffect).getKeyframes().some((frame) => frame.opacity != null)) {
+    return null;
+  }
+  if (typeof getComputedStyle !== "function") return null;
+  const opacity = Number.parseFloat(getComputedStyle(element).opacity);
+  return Number.isFinite(opacity) ? opacity : null;
+}
+
 export interface RunLightboxFlipOptions {
   element: HTMLElement;
   direction: "open" | "close";
@@ -98,6 +114,7 @@ export function runLightboxFlip(options: RunLightboxFlipOptions): Animation | nu
   } = options;
 
   const midFlightRect = previousAnimation ? element.getBoundingClientRect() : null;
+  const midFlightOpacity = animatedOpacity(element, previousAnimation);
   previousAnimation?.cancel();
 
   if (typeof element.animate !== "function") {
@@ -143,11 +160,14 @@ export function runLightboxFlip(options: RunLightboxFlipOptions): Animation | nu
     keyframes =
       direction === "open"
         ? [
-            { opacity: 0, transform: reducedMotion ? "none" : "scale(0.95)" },
+            {
+              opacity: midFlightOpacity ?? 0,
+              transform: reducedMotion ? "none" : "scale(0.95)",
+            },
             { opacity: 1, transform: "none" },
           ]
         : [
-            { opacity: 1, transform: "none" },
+            { opacity: midFlightOpacity ?? 1, transform: "none" },
             { opacity: 0, transform: reducedMotion ? "none" : "scale(0.95)" },
           ];
   }
