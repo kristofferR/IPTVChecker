@@ -38,7 +38,7 @@ import { flattenResultChunks, resultAtIndex } from "../hooks/useScan.helpers";
 import { formatCount, getLocale, localeDirection, type MessageKey, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
 import { type ArchiveVerifyMode, archiveVerdict } from "../lib/archiveVerification";
-import type { ArchiveVerifyOutcome } from "../lib/archiveVerifyRun";
+import type { ArchiveVerifyBlocker, ArchiveVerifyOutcome } from "../lib/archiveVerifyRun";
 import {
   type DispatcharrStatusFilter,
   hasDispatcharrSource,
@@ -55,10 +55,9 @@ import {
 import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { measureUiPerf } from "../lib/perf";
 import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
-import { isScanActive } from "../lib/scanState";
 import { validateSourceFilterPattern } from "../lib/sourceFilter";
 import type { ChannelResult } from "../lib/types";
-import { type AppStore, useAppStore } from "../store";
+import { useAppStore } from "../store";
 import { LazyFeature } from "./FeatureErrorBoundary";
 import {
   SFChevronDown,
@@ -105,14 +104,23 @@ function storeArchiveVerifyMode(mode: ArchiveVerifyMode): void {
   }
 }
 
-/** Why a verification request found the provider busy once its module loaded. */
-function verifyBlockedReason(state: AppStore): string {
-  if (state.archiveVerifyRun) return t("toolbar.verify.busyVerifying");
-  if (isScanActive(state.scanState)) return t("toolbar.verify.busyScanning");
-  if (state.archiveGuideTestRunning || state.runningArchiveProbeCount > 0) {
-    return t("toolbar.verify.busyOtherTest");
+function verifyBlockedReason(blocker: ArchiveVerifyBlocker | null): string {
+  switch (blocker) {
+    case "verifying":
+      return t("toolbar.verify.busyVerifying");
+    case "updating":
+      return t("archive.card.waitForPlaylistUpdate");
+    case "scanning":
+      return t("toolbar.verify.busyScanning");
+    case "otherTest":
+      return t("toolbar.verify.busyOtherTest");
+    case "download":
+      return t("toolbar.verify.busyDownloading");
+    case "capture":
+      return t("toolbar.verify.busyCapturing");
+    default:
+      return t("report.catchup.stopPlaybackFirst");
   }
-  return t("report.catchup.stopPlaybackFirst");
 }
 
 type VerifyTargets = Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0];
@@ -122,18 +130,21 @@ async function runVerifyArchives(
   mode: ArchiveVerifyMode,
   expectedGeneration: number,
   expectedScanToken: number,
-): Promise<{ ok: true; outcome: ArchiveVerifyOutcome } | { ok: false; error: unknown }> {
+): Promise<
+  | { ok: true; outcome: ArchiveVerifyOutcome; blocker: ArchiveVerifyBlocker | null }
+  | { ok: false; error: unknown }
+> {
   try {
-    const { verifyArchives } = await import("../lib/archiveVerifyRun");
+    const { archiveVerifyBlocker, verifyArchives } = await import("../lib/archiveVerifyRun");
     const state = useAppStore.getState();
     if (
       state.archiveProbeGeneration !== expectedGeneration ||
       state.scanRunToken !== expectedScanToken
     ) {
-      return { ok: true, outcome: "stale" };
+      return { ok: true, outcome: "stale", blocker: null };
     }
     const outcome = await verifyArchives(targets, mode, expectedGeneration, expectedScanToken);
-    return { ok: true, outcome };
+    return { ok: true, outcome, blocker: outcome === "blocked" ? archiveVerifyBlocker() : null };
   } catch (error) {
     console.warn("[Toolbar] Failed to load archive verification module:", error);
     return { ok: false, error };
@@ -256,6 +267,8 @@ const ToolbarFull = memo(function ToolbarFull({
     kind: "load" | "blocked";
     scope: ExportScope;
     targets: VerifyTargets;
+    /** Dispatcharr stream order the targets were resolved against. */
+    dispatcharrOrders: Record<number, number[]>;
     mode: ArchiveVerifyMode;
     expectedGeneration: number;
     expectedScanToken: number;
@@ -317,7 +330,9 @@ const ToolbarFull = memo(function ToolbarFull({
     (groupFilter !== "" && groupFilter !== "all") ||
     (statusFilter !== "" && statusFilter !== "all");
 
-  const dispatcharrPending = hasDispatcharr && !dispatcharrView;
+  // Only an unloaded (or failed) engine blocks Dispatcharr-aware scopes. A
+  // loaded engine returns no view for a mixed playlist; those use plain rows.
+  const dispatcharrPending = hasDispatcharr && !dispatcharrMod;
   // Defer O(N) filtered/Dispatcharr row materialization until either Verify or Export
   // menu is open, so active scan flushes do zero redundant filtering in Toolbar.
   const scopeMenusOpen = verifyMenuVisible || exportMenuOpen;
@@ -509,11 +524,12 @@ const ToolbarFull = memo(function ToolbarFull({
         kind: result.ok ? "blocked" : "load",
         scope,
         targets,
+        dispatcharrOrders: latest.dispatcharrOrders,
         mode,
         expectedGeneration,
         expectedScanToken,
         attempts,
-        message: result.ok ? verifyBlockedReason(latest) : errorToString(result.error),
+        message: result.ok ? verifyBlockedReason(result.blocker) : errorToString(result.error),
       });
     });
   };
@@ -661,7 +677,7 @@ const ToolbarFull = memo(function ToolbarFull({
     const context = exportContextRef.current;
     // Never fall back to raw stream rows for a detected Dispatcharr source
     // whose engine module has not loaded (or failed to load).
-    if (context.hasDispatcharr && (!context.dispatcharrView || !context.dispatcharrMod)) {
+    if (context.hasDispatcharr && !context.dispatcharrMod) {
       return [];
     }
     // Dispatcharr exports follow the channels' current order and leave out
@@ -781,15 +797,16 @@ const ToolbarFull = memo(function ToolbarFull({
   const paused = scanState === "paused";
   const cancelling = scanState === "cancelling";
   const inScanSession = scanning || paused || cancelling;
-  const hasResults = hasDispatcharr
-    ? (dispatcharrView?.channels.some((channel) => channel.streams.length > 0) ?? false)
-    : resultCount > 0;
-  const exportDisabledReason =
-    hasDispatcharr && !dispatcharrView
-      ? dispatcharrError
-        ? t("app.errorBoundary.title")
-        : t("common.loading")
-      : null;
+  const hasResults = dispatcharrPending
+    ? false
+    : dispatcharrView
+      ? dispatcharrView.channels.some((channel) => channel.streams.length > 0)
+      : resultCount > 0;
+  const exportDisabledReason = dispatcharrPending
+    ? dispatcharrError
+      ? t("app.errorBoundary.title")
+      : t("common.loading")
+    : null;
   const scanLabel =
     selectedIndices.length > 0
       ? t("toolbar.scan.scanSelected", { count: selectedIndices.length })
@@ -1279,6 +1296,14 @@ const ToolbarFull = memo(function ToolbarFull({
                       setVerifyLoadFailure(null);
                       return;
                     }
+                    if (latest.dispatcharrOrders !== verifyLoadFailure.dispatcharrOrders) {
+                      // Streams were linked or unlinked since; the saved rows
+                      // may be stale, so confirm the scope again.
+                      setVerifyScope(verifyLoadFailure.scope);
+                      setVerifyLoadFailure(null);
+                      setVerifyMenuVisible(true);
+                      return;
+                    }
                     launchVerification(
                       verifyLoadFailure.scope,
                       verifyLoadFailure.targets,
@@ -1484,7 +1509,10 @@ const ToolbarFull = memo(function ToolbarFull({
                 disabled: !hasResults,
                 disabledReason: exportDisabledReason,
                 showButtonText,
-                menuRequest: menuExportRequest,
+                // Hold a File-menu export until the Dispatcharr engine loads;
+                // a failed load still delivers it so the error is shown.
+                menuRequest:
+                  dispatcharrPending && dispatcharrError === null ? null : menuExportRequest,
                 onConsumeMenuRequest: consumeMenuExportRequest,
                 scanState,
                 isMac,

@@ -514,6 +514,8 @@ export default {
       busyVerifying: "التحقق قيد التشغيل؛ ألغه من صف التقدم",
       busyScanning: "انتظر انتهاء الفحص",
       busyOtherTest: "يجري اختبار إعادة آخر",
+      busyDownloading: "انتظر حتى ينتهي تنزيل الإعادة",
+      busyCapturing: "انتظر حتى ينتهي تسجيل العينة",
       mode: "الوضع",
       modeQuick: "سريع · حقيقية أم وهمية",
       modeQuickCost: "طلب واحد / قناة",

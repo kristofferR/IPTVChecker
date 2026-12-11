@@ -83,6 +83,29 @@ export function verifyAllArchives(
   return verifyArchives(state.resultChunks, mode, expectedGeneration, expectedScanToken);
 }
 
+/** What keeps a verification run from starting right now. */
+export type ArchiveVerifyBlocker =
+  | "verifying"
+  | "updating"
+  | "scanning"
+  | "otherTest"
+  | "download"
+  | "capture"
+  | "playback";
+
+export function archiveVerifyBlocker(state = useAppStore.getState()): ArchiveVerifyBlocker | null {
+  if (bulkRunActive) return "verifying";
+  if (isArchiveProbesSuspended()) return "updating";
+  if (isScanActive(state.scanState)) return "scanning";
+  if (state.archiveGuideTestRunning || state.runningArchiveProbeCount > 0) return "otherTest";
+  // The rest only hold the provider's single connection.
+  if (!isSingleConnectionPlaylist(state.playlist)) return null;
+  if (isArchiveDownloadRunning(state.archiveDownloads)) return "download";
+  if (state.sampleCaptureActive) return "capture";
+  if (state.playIntentActive || state.castActive || hasPendingExternalLaunch()) return "playback";
+  return null;
+}
+
 /**
  * How a verification request ended: it ran (possibly with nothing to verify),
  * its playlist or scan was replaced, the provider was busy, or the user kept
@@ -110,19 +133,7 @@ export async function verifyArchives(
     return "stale";
   }
   const singleConnection = isSingleConnectionPlaylist(playlist);
-  if (
-    bulkRunActive ||
-    isArchiveProbesSuspended() ||
-    isScanActive(initialState.scanState) ||
-    initialState.archiveGuideTestRunning ||
-    initialState.runningArchiveProbeCount > 0 ||
-    (isArchiveDownloadRunning(initialState.archiveDownloads) && singleConnection) ||
-    ((initialState.playIntentActive ||
-      initialState.castActive ||
-      initialState.sampleCaptureActive ||
-      hasPendingExternalLaunch()) &&
-      singleConnection)
-  ) {
+  if (archiveVerifyBlocker(initialState) !== null) {
     return "blocked";
   }
   if (

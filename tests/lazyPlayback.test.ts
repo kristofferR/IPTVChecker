@@ -21,6 +21,7 @@ import { verifyAllArchives, verifyArchives } from "../src/lib/archiveVerifyRun";
 import {
   type DispatcharrModule,
   finalizeScanLaunch,
+  hasDispatcharrExtinf,
   hasDispatcharrSource,
   isDispatcharrPlaceholderFast,
   resolveDispatcharrLinkedForScan,
@@ -588,6 +589,21 @@ describe("S1: Menu export request consumption & source scoping", () => {
       ),
     ).toBe(true);
   });
+
+  test("fast Dispatcharr checks agree with the full parser", () => {
+    // Signed IDs parse in the full parser, so the fast path must also treat the row as a placeholder.
+    expect(
+      isDispatcharrPlaceholderFast(
+        makeChannel(
+          0,
+          '#EXTINF:-1 x-dispatcharr-channel-id="+5" x-dispatcharr-stream-id="0" x-dispatcharr-empty="1",Channel',
+        ),
+      ),
+    ).toBe(true);
+    // Attribute-like text in a title is not a Dispatcharr attribute.
+    expect(hasDispatcharrExtinf("#EXTINF:-1,About x-dispatcharr-streams")).toBe(false);
+    expect(hasDispatcharrExtinf('#EXTINF:-1 x-dispatcharr-channel-id="1",Feed')).toBe(true);
+  });
 });
 
 describe("S2: Delayed archive verification generation guard", () => {
@@ -840,6 +856,12 @@ describe("S4: StrictMode double-mount preserves first queued play", () => {
   });
 });
 
+const suspenseFallbackRenders = { count: 0 };
+function CountingSuspenseFallback() {
+  suspenseFallbackRenders.count += 1;
+  return null;
+}
+
 describe("S5: Retryable lazy chunk recovery & reload fallback", () => {
   test("a preloaded lazy component renders without suspending", async () => {
     await withMinimalDom(async (container) => {
@@ -849,24 +871,20 @@ describe("S5: Retryable lazy chunk recovery & reload fallback", () => {
         return { default: RecoveredView };
       });
       await loader.preload();
-      let fallbackRenders = 0;
-      const Fallback = () => {
-        fallbackRenders += 1;
-        return null;
-      };
+      suspenseFallbackRenders.count = 0;
       const root = createRoot(container);
       try {
         await act(async () => {
           root.render(
             React.createElement(
               React.Suspense,
-              { fallback: React.createElement(Fallback) },
+              { fallback: React.createElement(CountingSuspenseFallback) },
               React.createElement(loader.getComponent(), { label: "OK" }),
             ),
           );
         });
         expect(container.textContent).toBe("Loaded: OK");
-        expect(fallbackRenders).toBe(0);
+        expect(suspenseFallbackRenders.count).toBe(0);
         expect(factoryCalls).toBe(1);
       } finally {
         await act(async () => {
@@ -2580,21 +2598,13 @@ describe("Review feedback regressions", () => {
         getCastStatusCalls += 1;
         if (getCastStatusCalls === 1) return null;
         return {
-          device: {
-            id: "cc-1",
-            name: "Living Room",
-            host: "192.168.1.50",
-            port: 8009,
-            model: "Chromecast",
-          },
-          channel_name: "Channel 1",
+          deviceId: "cc-1",
+          deviceName: "Living Room",
           state: "playing",
-          mode: "live",
-          media_type: "video/mp4",
-          position_secs: null,
-          duration_secs: null,
-          volume: 1,
-          muted: false,
+          streamUrl: "https://example.com/1.m3u8",
+          channelName: "Channel 1",
+          channelLogo: null,
+          errorMessage: null,
         };
       };
 
@@ -2621,25 +2631,23 @@ describe("Review feedback regressions", () => {
     await withMinimalDom(async (container) => {
       const device: ChromecastDevice = {
         id: "cc-1",
-        name: "Living Room",
+        friendlyName: "Living Room",
+        model: "Chromecast",
         host: "192.168.1.50",
         port: 8009,
-        model: "Chromecast",
       };
       const liveSession: CastSession = {
-        device,
-        channel_name: "Channel 1",
+        deviceId: device.id,
+        deviceName: device.friendlyName,
         state: "playing",
-        mode: "live",
-        media_type: "video/mp4",
-        position_secs: null,
-        duration_secs: null,
-        volume: 1,
-        muted: false,
+        streamUrl: "https://example.com/1.m3u8",
+        channelName: "Channel 1",
+        channelLogo: null,
+        errorMessage: null,
       };
       // Reconciliation after the failed redirect reads a distinct session, so
       // the test sees whether the hook publishes it rather than the mount one.
-      const restoredSession: CastSession = { ...liveSession, channel_name: "Channel 1 (restored)" };
+      const restoredSession: CastSession = { ...liveSession, channelName: "Channel 1 (restored)" };
       let statusReads = 0;
       const hookBox: { current: UseChromecastResult | null } = { current: null };
       const deps: UseChromecastDeps = {
@@ -2664,15 +2672,18 @@ describe("Review feedback regressions", () => {
         expect(hookBox.current?.hasActiveSession?.()).toBe(true);
         await expect(
           hookBox.current!.cast(device, {
-            url: "https://example.com/2.m3u8",
-            channel_name: "Channel 2",
-          } as CastMediaRequest),
+            originalUrl: "https://example.com/2.m3u8",
+            channelName: "Channel 2",
+            channelLogo: null,
+            streamKind: "hls",
+            isFinite: false,
+          } satisfies CastMediaRequest),
         ).rejects.toThrow("redirect failed");
         await act(async () => {
           await Promise.resolve();
         });
         expect(statusReads).toBe(2);
-        expect(hookBox.current?.session?.channel_name).toBe("Channel 1 (restored)");
+        expect(hookBox.current?.session?.channelName).toBe("Channel 1 (restored)");
         expect(hookBox.current?.hasActiveSession?.()).toBe(true);
       } finally {
         await act(async () => {
