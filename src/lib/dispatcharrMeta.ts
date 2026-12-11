@@ -400,6 +400,7 @@ export interface FinalizeScanLaunchState {
   channelSearch: string;
   groupFilter: string;
   settings: AppSettings;
+  lastAppliedSourceFilter: string;
 }
 
 export type FinalizeScanLaunchResult<TState extends FinalizeScanLaunchState> =
@@ -425,6 +426,8 @@ export function finalizeScanLaunch<TState extends FinalizeScanLaunchState>(optio
   initialSourceGeneration: number;
   initialSourceIdentity: string | null;
   explicitSelection: number[];
+  /** The applied source filter the explicit selection's indices came from. */
+  selectionSourceFilter: string;
   dispatcharrMod: Pick<DispatcharrModule, "dispatcharrLinkedIndices"> | null;
   getState: () => TState;
   isScanActive: (scanState: TState["scanState"]) => boolean;
@@ -441,7 +444,11 @@ export function finalizeScanLaunch<TState extends FinalizeScanLaunchState>(optio
       state.archiveVerifyRun != null ||
       state.archiveGuideTestRunning ||
       state.runningArchiveProbeCount > 0 ||
-      state.sampleCaptureActive
+      state.sampleCaptureActive ||
+      // Another action applied a different source view during launch; the
+      // selected indices belong to the old one.
+      (options.explicitSelection.length > 0 &&
+        state.lastAppliedSourceFilter !== options.selectionSourceFilter)
     ) {
       return "stale";
     }

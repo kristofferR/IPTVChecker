@@ -72,16 +72,23 @@ export function verifyAllArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
   expectedGeneration?: number,
   expectedScanToken?: number,
-): Promise<void> {
+): Promise<ArchiveVerifyOutcome> {
   const state = useAppStore.getState();
   if (expectedGeneration !== undefined && state.archiveProbeGeneration !== expectedGeneration) {
-    return Promise.resolve();
+    return Promise.resolve("stale");
   }
   if (expectedScanToken !== undefined && state.scanRunToken !== expectedScanToken) {
-    return Promise.resolve();
+    return Promise.resolve("stale");
   }
   return verifyArchives(state.resultChunks, mode, expectedGeneration, expectedScanToken);
 }
+
+/**
+ * How a verification request ended: it ran (possibly with nothing to verify),
+ * its playlist or scan was replaced, the provider was busy, or the user kept
+ * an external player open.
+ */
+export type ArchiveVerifyOutcome = "ran" | "stale" | "blocked" | "declined";
 
 /**
  * Verify the catch-up channels among `candidates` sequentially (provider
@@ -92,15 +99,15 @@ export async function verifyArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
   expectedGeneration?: number,
   expectedScanToken?: number,
-): Promise<void> {
+): Promise<ArchiveVerifyOutcome> {
   const initialState = useAppStore.getState();
   const playlist = initialState.playlist;
   const generation = initialState.archiveProbeGeneration;
   if (expectedGeneration !== undefined && generation !== expectedGeneration) {
-    return;
+    return "stale";
   }
   if (expectedScanToken !== undefined && initialState.scanRunToken !== expectedScanToken) {
-    return;
+    return "stale";
   }
   const singleConnection = isSingleConnectionPlaylist(playlist);
   if (
@@ -116,14 +123,14 @@ export async function verifyArchives(
       hasPendingExternalLaunch()) &&
       singleConnection)
   ) {
-    return;
+    return "blocked";
   }
   if (
     initialState.externalPlaybackActive &&
     singleConnection &&
     !window.confirm(t("archive.confirmCloseExternalPlayerVerify"))
   ) {
-    return;
+    return "declined";
   }
   initialState.setVerifyCatchupAfterScan(false);
   if (singleConnection) {
@@ -143,7 +150,7 @@ export async function verifyArchives(
     }
   }
   if (targets.length === 0) {
-    return;
+    return "ran";
   }
   bulkRunActive = true;
   bulkCancelRequested = false;
@@ -294,4 +301,5 @@ export async function verifyArchives(
       bulkAbortController = null;
     }
   }
+  return "ran";
 }

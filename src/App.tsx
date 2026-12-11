@@ -24,6 +24,7 @@ import type { UseChromecastResult } from "./hooks/useChromecast";
 import { useDispatcharrStatsPush } from "./hooks/useDispatcharrStatsPush";
 import { useLazyPlayback } from "./hooks/useLazyPlayback";
 import { useMenuEventBridge } from "./hooks/useMenuEventBridge";
+import { usePlaybackAutoStop } from "./hooks/usePlaybackAutoStop";
 import { usePlaylistSources } from "./hooks/usePlaylistSources";
 import { useScan } from "./hooks/useScan";
 import { firstResultInChunks } from "./hooks/useScan.helpers";
@@ -539,6 +540,7 @@ export default function App() {
   const castActive = useAppStore((s) => s.castActive);
   const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
   const externalLaunchPendingCount = useAppStore((s) => s.externalLaunchPendingCount);
+  const rowArchiveProbeActive = useAppStore((s) => s.runningArchiveProbeCount > 0);
   const verifyCatchupScanStartedRef = useRef(false);
   const [postScanVerifyFailure, setPostScanVerifyFailure] = useState<{
     expectedGeneration: number;
@@ -585,7 +587,8 @@ export default function App() {
 
   // Opt-in "Scan + Verify Catch-up": run the verification pass once the scan
   // finishes; a cancelled or reset scan drops the request. Also re-check when
-  // sample capture or a pending external-player launch releases a single-connection provider.
+  // sample capture, a pending external-player launch or a row's catch-up test
+  // releases the provider. The verifier keeps the request when it is busy.
   useEffect(() => {
     if (!verifyCatchupAfterScan) {
       verifyCatchupScanStartedRef.current = false;
@@ -593,6 +596,7 @@ export default function App() {
     }
     if (!verifyCatchupScanStartedRef.current) return;
     if (scanState === "complete") {
+      if (rowArchiveProbeActive) return;
       if (
         (playIntentActive || castActive || sampleCaptureActive || externalLaunchPendingCount > 0) &&
         isSingleConnectionPlaylist(playlist)
@@ -611,6 +615,7 @@ export default function App() {
     castActive,
     sampleCaptureActive,
     externalLaunchPendingCount,
+    rowArchiveProbeActive,
     playlist,
     startPostScanVerification,
   ]);
@@ -1175,6 +1180,7 @@ export default function App() {
       const state = getStore();
       const initialSourceGeneration = state.playlistSourceGeneration;
       const initialSourceIdentity = sourceIdentityOf(state.playlist);
+      const selectionSourceFilter = state.lastAppliedSourceFilter;
       if (!state.playlist) {
         return false;
       }
@@ -1282,6 +1288,7 @@ export default function App() {
         initialSourceGeneration,
         initialSourceIdentity,
         explicitSelection,
+        selectionSourceFilter,
         dispatcharrMod,
         getState: getStore,
         isScanActive,
@@ -2008,14 +2015,7 @@ export default function App() {
     },
     [],
   );
-  // Auto-stop player when selected channel changes or is deselected
-  useEffect(() => {
-    if (playbackChannelIndex === null) return;
-    if (selectedChannelIndex === null || selectedChannelIndex !== playbackChannelIndex) {
-      getStore().setPlayIntentActive(false);
-      stopStream();
-    }
-  }, [selectedChannelIndex, playbackChannelIndex, stopStream]);
+  usePlaybackAutoStop(selectedChannelIndex, playbackChannelIndex, stopStream);
 
   const headerPortalRef = useRef<HTMLDivElement>(null);
   const [toolbarHeight, setToolbarHeight] = useState(0);

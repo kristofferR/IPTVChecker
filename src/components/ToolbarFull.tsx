@@ -38,6 +38,7 @@ import { flattenResultChunks, resultAtIndex } from "../hooks/useScan.helpers";
 import { formatCount, getLocale, localeDirection, type MessageKey, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
 import { type ArchiveVerifyMode, archiveVerdict } from "../lib/archiveVerification";
+import type { ArchiveVerifyOutcome } from "../lib/archiveVerifyRun";
 import {
   type DispatcharrStatusFilter,
   hasDispatcharrSource,
@@ -54,9 +55,10 @@ import {
 import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { measureUiPerf } from "../lib/perf";
 import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
+import { isScanActive } from "../lib/scanState";
 import { validateSourceFilterPattern } from "../lib/sourceFilter";
 import type { ChannelResult } from "../lib/types";
-import { useAppStore } from "../store";
+import { type AppStore, useAppStore } from "../store";
 import { LazyFeature } from "./FeatureErrorBoundary";
 import {
   SFChevronDown,
@@ -103,12 +105,24 @@ function storeArchiveVerifyMode(mode: ArchiveVerifyMode): void {
   }
 }
 
+/** Why a verification request found the provider busy once its module loaded. */
+function verifyBlockedReason(state: AppStore): string {
+  if (state.archiveVerifyRun) return t("toolbar.verify.busyVerifying");
+  if (isScanActive(state.scanState)) return t("toolbar.verify.busyScanning");
+  if (state.archiveGuideTestRunning || state.runningArchiveProbeCount > 0) {
+    return t("toolbar.verify.busyOtherTest");
+  }
+  return t("report.catchup.stopPlaybackFirst");
+}
+
+type VerifyTargets = Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0];
+
 async function runVerifyArchives(
-  targets: Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0],
+  targets: VerifyTargets,
   mode: ArchiveVerifyMode,
   expectedGeneration: number,
   expectedScanToken: number,
-): Promise<{ ok: true } | { ok: false; error: unknown }> {
+): Promise<{ ok: true; outcome: ArchiveVerifyOutcome } | { ok: false; error: unknown }> {
   try {
     const { verifyArchives } = await import("../lib/archiveVerifyRun");
     const state = useAppStore.getState();
@@ -116,10 +130,10 @@ async function runVerifyArchives(
       state.archiveProbeGeneration !== expectedGeneration ||
       state.scanRunToken !== expectedScanToken
     ) {
-      return { ok: true };
+      return { ok: true, outcome: "stale" };
     }
-    await verifyArchives(targets, mode, expectedGeneration, expectedScanToken);
-    return { ok: true };
+    const outcome = await verifyArchives(targets, mode, expectedGeneration, expectedScanToken);
+    return { ok: true, outcome };
   } catch (error) {
     console.warn("[Toolbar] Failed to load archive verification module:", error);
     return { ok: false, error };
@@ -235,8 +249,13 @@ const ToolbarFull = memo(function ToolbarFull({
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [verifyMode, setVerifyMode] = useState<ArchiveVerifyMode>(readArchiveVerifyMode);
   const [verifyScope, setVerifyScope] = useState<ExportScope>("all");
+  // A request that did not start: the module failed to load, or the provider
+  // became busy while it loaded. Keeps the resolved targets so a retry
+  // verifies the same rows.
   const [verifyLoadFailure, setVerifyLoadFailure] = useState<{
+    kind: "load" | "blocked";
     scope: ExportScope;
+    targets: VerifyTargets;
     mode: ArchiveVerifyMode;
     expectedGeneration: number;
     expectedScanToken: number;
@@ -449,9 +468,7 @@ const ToolbarFull = memo(function ToolbarFull({
     resultPositions,
     selectedIndices,
   ]);
-  const resolveVerifyTargets = (
-    scope: ExportScope,
-  ): Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0] | null => {
+  const resolveVerifyTargets = (scope: ExportScope): VerifyTargets | null => {
     if (scope === "all") {
       return resultChunks;
     }
@@ -472,40 +489,43 @@ const ToolbarFull = memo(function ToolbarFull({
   };
   const launchVerification = (
     scope: ExportScope,
+    targets: VerifyTargets,
     mode: ArchiveVerifyMode,
     expectedGeneration: number,
     expectedScanToken: number,
     attempts = 0,
   ) => {
-    const targets = resolveVerifyTargets(scope);
-    if (!targets) return;
     setVerifyLoadFailure(null);
-    void runVerifyArchives(targets, mode, expectedGeneration, expectedScanToken).then((outcome) => {
-      if (!outcome.ok) {
-        const latest = useAppStore.getState();
-        if (
-          latest.archiveProbeGeneration === expectedGeneration &&
-          latest.scanRunToken === expectedScanToken
-        ) {
-          setVerifyLoadFailure({
-            scope,
-            mode,
-            expectedGeneration,
-            expectedScanToken,
-            attempts,
-            message: errorToString(outcome.error),
-          });
-        }
+    void runVerifyArchives(targets, mode, expectedGeneration, expectedScanToken).then((result) => {
+      if (result.ok && result.outcome !== "blocked") return;
+      const latest = useAppStore.getState();
+      if (
+        latest.archiveProbeGeneration !== expectedGeneration ||
+        latest.scanRunToken !== expectedScanToken
+      ) {
+        return;
       }
+      setVerifyLoadFailure({
+        kind: result.ok ? "blocked" : "load",
+        scope,
+        targets,
+        mode,
+        expectedGeneration,
+        expectedScanToken,
+        attempts,
+        message: result.ok ? verifyBlockedReason(latest) : errorToString(result.error),
+      });
     });
   };
   const startVerification = () => {
     if (verifyDisabledReason !== null) return;
     if (verifyScope === "filtered" && dispatcharrPending) return;
     setVerifyMenuVisible(false);
+    const targets = resolveVerifyTargets(verifyScope);
+    if (!targets) return;
     const { archiveProbeGeneration: expectedGeneration, scanRunToken: expectedScanToken } =
       useAppStore.getState();
-    launchVerification(verifyScope, verifyMode, expectedGeneration, expectedScanToken, 0);
+    launchVerification(verifyScope, targets, verifyMode, expectedGeneration, expectedScanToken, 0);
   };
 
   // The table already expands a selected channel to its streams (and keeps a
@@ -1238,15 +1258,16 @@ const ToolbarFull = memo(function ToolbarFull({
                 data-no-window-drag
                 title={verifyLoadFailure.message}
               >
-                <span>{t("app.errorBoundary.title")}</span>
+                <span>
+                  {verifyLoadFailure.kind === "blocked"
+                    ? verifyLoadFailure.message
+                    : t("app.errorBoundary.title")}
+                </span>
                 <button
                   type="button"
-                  disabled={
-                    verifyDisabledReason !== null ||
-                    (verifyLoadFailure.scope === "filtered" && dispatcharrPending)
-                  }
+                  disabled={verifyDisabledReason !== null}
                   onClick={() => {
-                    if (verifyLoadFailure.attempts >= 1) {
+                    if (verifyLoadFailure.kind === "load" && verifyLoadFailure.attempts >= 1) {
                       window.location.reload();
                       return;
                     }
@@ -1260,15 +1281,18 @@ const ToolbarFull = memo(function ToolbarFull({
                     }
                     launchVerification(
                       verifyLoadFailure.scope,
+                      verifyLoadFailure.targets,
                       verifyLoadFailure.mode,
                       verifyLoadFailure.expectedGeneration,
                       verifyLoadFailure.expectedScanToken,
-                      verifyLoadFailure.attempts + 1,
+                      verifyLoadFailure.kind === "load"
+                        ? verifyLoadFailure.attempts + 1
+                        : verifyLoadFailure.attempts,
                     );
                   }}
                   className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors disabled:opacity-40"
                 >
-                  {verifyLoadFailure.attempts >= 1
+                  {verifyLoadFailure.kind === "load" && verifyLoadFailure.attempts >= 1
                     ? t("banners.providerDown.reload")
                     : t("app.errorBoundary.tryAgain")}
                 </button>

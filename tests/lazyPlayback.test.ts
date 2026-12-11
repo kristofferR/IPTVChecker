@@ -10,6 +10,7 @@ import {
 } from "../src/hooks/useChromecast";
 import { useDispatcharrModule } from "../src/hooks/useDispatcharrModule";
 import { type UseLazyPlaybackOptions, useLazyPlayback } from "../src/hooks/useLazyPlayback";
+import { usePlaybackAutoStop } from "../src/hooks/usePlaybackAutoStop";
 import type { UseStreamPlayerReturn } from "../src/hooks/useStreamPlayer";
 import { useStrictModeSafeDrain } from "../src/hooks/useStrictModeSafeDrain";
 import {
@@ -1583,6 +1584,33 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
         handle.drainQueuedCommands();
         expect(calls).toEqual([]);
         expect(useAppStore.getState().playIntentActive).toBe(false);
+
+        // Case 3: Play queues, then a scan starts and fails back to idle before the drain.
+        useAppStore.getState().applyScanRuntime({ scanState: "idle" });
+        useAppStore.getState().setPlayIntentActive(true);
+        handle.syncRuntime(null);
+        await act(async () => {
+          handle.streamPlayer.play(makeChannel(1));
+          await Promise.resolve();
+        });
+        useAppStore.getState().applyScanRuntime({ scanState: "scanning" });
+        useAppStore.getState().applyScanRuntime({ scanState: "idle" });
+        handle.syncRuntime({
+          streamPlayer: player,
+          chromecast: {
+            devices: [],
+            discovering: false,
+            session: null,
+            error: null,
+            statusSynced: true,
+            statusListenerActive: true,
+            refreshDevices: async () => {},
+            cast: async () => {},
+            stop: async () => {},
+          },
+        });
+        handle.drainQueuedCommands();
+        expect(calls).toEqual([]);
       } finally {
         useAppStore.getState().applyScanRuntime({ scanState: "idle" });
         useAppStore.getState().setPlayIntentActive(false);
@@ -2024,6 +2052,7 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
       initialSourceGeneration: genB,
       initialSourceIdentity: "dispatcharr:b",
       explicitSelection: [],
+      selectionSourceFilter: useAppStore.getState().lastAppliedSourceFilter,
       dispatcharrMod: modStub,
       getState: () => useAppStore.getState(),
       isScanActive,
@@ -2049,6 +2078,7 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
       initialSourceGeneration: genA2,
       initialSourceIdentity: "dispatcharr:a",
       explicitSelection: [],
+      selectionSourceFilter: useAppStore.getState().lastAppliedSourceFilter,
       dispatcharrMod: modStub,
       getState: () => useAppStore.getState(),
       isScanActive,
@@ -2063,6 +2093,7 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
       initialSourceGeneration: genA2,
       initialSourceIdentity: "dispatcharr:a",
       explicitSelection: [],
+      selectionSourceFilter: useAppStore.getState().lastAppliedSourceFilter,
       dispatcharrMod: modStub,
       getState: () => useAppStore.getState(),
       isScanActive,
@@ -2097,6 +2128,7 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
       initialSourceGeneration: genA2,
       initialSourceIdentity: "dispatcharr:a",
       explicitSelection: [],
+      selectionSourceFilter: useAppStore.getState().lastAppliedSourceFilter,
       dispatcharrMod: freshMod,
       getState: () => useAppStore.getState(),
       isScanActive,
@@ -2107,6 +2139,22 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
       expect(finalizedOk.effectiveSelection).toEqual([1]);
       expect(seenArgs[0]).toBe(freshChunks);
     }
+
+    // An explicit selection from a view another action replaced during launch is rejected.
+    const selectionFilter = useAppStore.getState().lastAppliedSourceFilter;
+    useAppStore.setState({ lastAppliedSourceFilter: `${selectionFilter}|other` });
+    const finalizedReplacedView = finalizeScanLaunch({
+      initialSourceGeneration: genA2,
+      initialSourceIdentity: "dispatcharr:a",
+      explicitSelection: [0],
+      selectionSourceFilter: selectionFilter,
+      dispatcharrMod: freshMod,
+      getState: () => useAppStore.getState(),
+      isScanActive,
+      playbackHoldsProvider: () => false,
+    });
+    expect(finalizedReplacedView.kind).toBe("stale");
+    useAppStore.setState({ lastAppliedSourceFilter: selectionFilter });
     useAppStore.getState().setPlaylist(null);
   });
 
@@ -2250,7 +2298,7 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
     const ch1 = makeChannel(1);
     const ch2 = makeChannel(2);
     const calls: string[] = [];
-    const leakedMetadataWrites: Array<{ idx: number; width: number | null }> = [];
+    const playingSnapshots: Array<{ idx: number; width: number | null }> = [];
     const apiBox: { current: ReturnType<typeof useLazyPlayback> | null } = { current: null };
 
     useAppStore.setState({
@@ -2269,7 +2317,7 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
           root.render(
             React.createElement(ArrowSurfAppHarness, {
               calls,
-              leakedMetadataWrites,
+              playingSnapshots,
               apiBox,
             }),
           );
@@ -2283,11 +2331,13 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
           useAppStore.getState().setPlayIntentActive(true);
           apiBox.current?.streamPlayer.play(ch1);
         });
+        // The runtime still reports channel 0's playing snapshot; the facade
+        // publishes channel 1 as loading without that stale metadata.
         expect(calls).toEqual(["play:1"]);
         expect(apiBox.current?.streamPlayer.activeChannelIndex).toBe(1);
         expect(apiBox.current?.streamPlayer.playerState).toBe("loading");
+        expect(apiBox.current?.streamPlayer.streamMetadata).toBeNull();
         expect(useAppStore.getState().playIntentActive).toBe(true);
-        expect(leakedMetadataWrites).toEqual([]);
 
         // Rapid ArrowDown from ch1 -> ch2 while still loading.
         await act(async () => {
@@ -2298,6 +2348,19 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
         expect(calls).toEqual(["play:1", "play:2"]);
         expect(apiBox.current?.streamPlayer.activeChannelIndex).toBe(2);
         expect(useAppStore.getState().playIntentActive).toBe(true);
+
+        // The runtime catches up; channel 2's own snapshot is accepted.
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        });
+        expect(apiBox.current?.streamPlayer.activeChannelIndex).toBe(2);
+        expect(apiBox.current?.streamPlayer.playerState).toBe("playing");
+        expect(apiBox.current?.streamPlayer.streamMetadata).toEqual({ width: 1280 });
+        expect(calls).toEqual(["play:1", "play:2"]);
+        expect(playingSnapshots.filter((snap) => snap.idx !== 0 && snap.width === 1920)).toEqual(
+          [],
+        );
+        expect(playingSnapshots).toContainEqual({ idx: 2, width: 1280 });
 
         // Plain single-click onto ch0 (no play call) still triggers App auto-stop.
         await act(async () => {
@@ -2333,12 +2396,16 @@ function MockArrowSurfRuntime({
     width: number | null;
   } | null>({ width: 1920 });
 
+  // Like the real runtime, keep reporting the previous stream's snapshot
+  // (channel 0, playing, 1920 wide) until the new stream reports its own.
   const play = React.useCallback(
     (result: ChannelResult) => {
       calls.push(`play:${result.index}`);
-      setStreamMetadata(null);
-      setPlayerState("loading");
-      setActiveChannelIndex(result.index);
+      setTimeout(() => {
+        setActiveChannelIndex(result.index);
+        setPlayerState("playing");
+        setStreamMetadata({ width: 1280 });
+      }, 0);
     },
     [calls],
   );
@@ -2388,11 +2455,11 @@ function MockArrowSurfRuntime({
 
 function ArrowSurfAppHarness({
   calls,
-  leakedMetadataWrites,
+  playingSnapshots,
   apiBox,
 }: {
   calls: string[];
-  leakedMetadataWrites: Array<{ idx: number; width: number | null }>;
+  playingSnapshots: Array<{ idx: number; width: number | null }>;
   apiBox: { current: ReturnType<typeof useLazyPlayback> | null };
 }) {
   const selectedChannelIndex = useAppStore((s) => s.selectedChannel?.index ?? null);
@@ -2403,29 +2470,19 @@ function ArrowSurfAppHarness({
   apiBox.current = api;
   const { activeChannelIndex: playbackChannelIndex, stop: stopStream } = api.streamPlayer;
 
-  // Mirrors App.tsx successful-playback metadata sync guard.
+  // Every "playing" snapshot App's playback-result sync would merge.
   useEffect(() => {
     const idx = api.streamPlayer.activeChannelIndex;
     if (idx === null || api.streamPlayer.playerState !== "playing") return;
-    const width = api.streamPlayer.streamMetadata?.width ?? null;
-    if (idx !== 0 && width === 1920) {
-      leakedMetadataWrites.push({ idx, width });
-    }
+    playingSnapshots.push({ idx, width: api.streamPlayer.streamMetadata?.width ?? null });
   }, [
     api.streamPlayer.activeChannelIndex,
     api.streamPlayer.playerState,
     api.streamPlayer.streamMetadata,
-    leakedMetadataWrites,
+    playingSnapshots,
   ]);
 
-  // Mirrors App.tsx auto-stop effect on selection change.
-  useEffect(() => {
-    if (playbackChannelIndex === null) return;
-    if (selectedChannelIndex === null || selectedChannelIndex !== playbackChannelIndex) {
-      useAppStore.getState().setPlayIntentActive(false);
-      stopStream();
-    }
-  }, [selectedChannelIndex, playbackChannelIndex, stopStream]);
+  usePlaybackAutoStop(selectedChannelIndex, playbackChannelIndex, stopStream);
 
   return React.createElement(MockArrowSurfRuntime, {
     calls,
@@ -2482,8 +2539,11 @@ describe("Review feedback regressions", () => {
     await withMinimalDom(async (container) => {
       let getCastStatusCalls = 0;
       const apiBox: { current: ReturnType<typeof useLazyPlayback> | null } = { current: null };
+      // The first check finds no session, which primes readiness to "stopped".
+      // A forced refresh must still re-probe while the listener is inactive.
       const onGetCastStatus = async (): Promise<CastSession | null> => {
         getCastStatusCalls += 1;
+        if (getCastStatusCalls === 1) return null;
         return {
           device: {
             id: "cc-1",
@@ -2508,9 +2568,12 @@ describe("Review feedback regressions", () => {
         await act(async () => {
           root.render(React.createElement(ListenerDegradedHarness, { onGetCastStatus, apiBox }));
         });
-        const result = await apiBox.current!.checkNativeCastActiveForConnection();
+        const first = await apiBox.current!.checkNativeCastActiveForConnection();
         expect(getCastStatusCalls).toBe(1);
-        expect(result.kind).toBe("active");
+        expect(first.kind).not.toBe("active");
+        const second = await apiBox.current!.checkNativeCastActiveForConnection();
+        expect(getCastStatusCalls).toBe(2);
+        expect(second.kind).toBe("active");
       } finally {
         await act(async () => {
           root.unmount();
@@ -2539,13 +2602,20 @@ describe("Review feedback regressions", () => {
         volume: 1,
         muted: false,
       };
+      // Reconciliation after the failed redirect reads a distinct session, so
+      // the test sees whether the hook publishes it rather than the mount one.
+      const restoredSession: CastSession = { ...liveSession, channel_name: "Channel 1 (restored)" };
+      let statusReads = 0;
       const hookBox: { current: UseChromecastResult | null } = { current: null };
       const deps: UseChromecastDeps = {
         castToDevice: async () => {
           throw new Error("redirect failed");
         },
         stopCast: async () => {},
-        getCastStatus: async () => liveSession,
+        getCastStatus: async () => {
+          statusReads += 1;
+          return statusReads === 1 ? liveSession : restoredSession;
+        },
         listen: (async () => () => {}) as unknown as UseChromecastDeps["listen"],
       };
 
@@ -2563,6 +2633,11 @@ describe("Review feedback regressions", () => {
             channel_name: "Channel 2",
           } as CastMediaRequest),
         ).rejects.toThrow("redirect failed");
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(statusReads).toBe(2);
+        expect(hookBox.current?.session?.channel_name).toBe("Channel 1 (restored)");
         expect(hookBox.current?.hasActiveSession?.()).toBe(true);
       } finally {
         await act(async () => {
