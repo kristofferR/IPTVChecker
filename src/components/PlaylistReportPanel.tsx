@@ -133,31 +133,40 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel(
   const scanState = useAppStore((s) => s.scanState);
   const scanning = isScanActive(scanState);
 
-  // Throttle live scan recomputes (~500ms) while scanning; update immediately once idle/complete.
+  // Throttle live scan recomputes (~500ms) while scanning; update immediately once idle/complete
+  // and on the first frame of a new scan so previous-scan rows never bleed into a rescan.
   const [throttledChunks, setThrottledChunks] = useState(resultChunks);
+  const [throttledForActiveScan, setThrottledForActiveScan] = useState(scanning);
   const lastReportUpdateRef = useRef(0);
   const latestChunksRef = useRef(resultChunks);
+  const wasScanningRef = useRef(scanning);
   useEffect(() => {
     latestChunksRef.current = resultChunks;
     if (!scanning) {
-      lastReportUpdateRef.current = Date.now();
+      wasScanningRef.current = false;
+      lastReportUpdateRef.current = 0;
+      setThrottledForActiveScan(false);
       setThrottledChunks(resultChunks);
       return;
     }
+    const enteringScan = !wasScanningRef.current;
+    wasScanningRef.current = true;
     const elapsed = Date.now() - lastReportUpdateRef.current;
-    if (elapsed >= REPORT_SCAN_THROTTLE_MS) {
+    if (enteringScan || elapsed >= REPORT_SCAN_THROTTLE_MS) {
       lastReportUpdateRef.current = Date.now();
+      setThrottledForActiveScan(true);
       setThrottledChunks(resultChunks);
       return;
     }
     const timer = window.setTimeout(() => {
       lastReportUpdateRef.current = Date.now();
+      setThrottledForActiveScan(true);
       setThrottledChunks(latestChunksRef.current);
     }, REPORT_SCAN_THROTTLE_MS - elapsed);
     return () => window.clearTimeout(timer);
   }, [resultChunks, scanning]);
 
-  const effectiveChunks = scanning ? throttledChunks : resultChunks;
+  const effectiveChunks = scanning && throttledForActiveScan ? throttledChunks : resultChunks;
 
   // Every hook below must run unconditionally: the "no playlist" early return
   // lives after them, because bailing out first would change the hook count
