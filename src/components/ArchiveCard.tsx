@@ -16,7 +16,7 @@ import { ensureEpgLoaded, epgSourcesFor } from "../lib/epgLoader";
 import { isSingleConnectionPlaylist } from "../lib/playback";
 import { isScanActive } from "../lib/scanState";
 import { getEpgProgrammes } from "../lib/tauri";
-import { dayLabel, timeLabel } from "../lib/timeFormat";
+import { dayLabel, localeTimeLabel } from "../lib/timeFormat";
 import type { ChannelResult, EpgProgramme } from "../lib/types";
 import { useAppStore } from "../store";
 
@@ -382,7 +382,7 @@ export function ArchiveCard({
                       }`}
                     >
                       <span className="shrink-0 tabular-nums text-text-tertiary">
-                        {timeLabel(programme.start)}
+                        {localeTimeLabel(programme.start)}
                       </span>
                       <span className="min-w-0 flex-1 truncate" dir="auto">
                         {programme.title}
