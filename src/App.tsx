@@ -541,6 +541,7 @@ export default function App() {
   const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
   const externalLaunchPendingCount = useAppStore((s) => s.externalLaunchPendingCount);
   const rowArchiveProbeActive = useAppStore((s) => s.runningArchiveProbeCount > 0);
+  const guideArchiveTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
   const verifyCatchupScanStartedRef = useRef(false);
   const [postScanVerifyFailure, setPostScanVerifyFailure] = useState<{
     expectedGeneration: number;
@@ -587,8 +588,8 @@ export default function App() {
 
   // Opt-in "Scan + Verify Catch-up": run the verification pass once the scan
   // finishes; a cancelled or reset scan drops the request. Also re-check when
-  // sample capture, a pending external-player launch or a row's catch-up test
-  // releases the provider. The verifier keeps the request when it is busy.
+  // sample capture, a pending external-player launch, or a row or Guide
+  // catch-up test releases the provider. The verifier keeps the request when it is busy.
   useEffect(() => {
     if (!verifyCatchupAfterScan) {
       verifyCatchupScanStartedRef.current = false;
@@ -596,7 +597,7 @@ export default function App() {
     }
     if (!verifyCatchupScanStartedRef.current) return;
     if (scanState === "complete") {
-      if (rowArchiveProbeActive) return;
+      if (rowArchiveProbeActive || guideArchiveTestRunning) return;
       if (
         (playIntentActive || castActive || sampleCaptureActive || externalLaunchPendingCount > 0) &&
         isSingleConnectionPlaylist(playlist)
@@ -616,6 +617,7 @@ export default function App() {
     sampleCaptureActive,
     externalLaunchPendingCount,
     rowArchiveProbeActive,
+    guideArchiveTestRunning,
     playlist,
     startPostScanVerification,
   ]);

@@ -461,6 +461,8 @@ export default {
       busyVerifying: "Verifikasi sedang berjalan; batalkan dari baris progres",
       busyScanning: "Tunggu pemindaian selesai",
       busyOtherTest: "Uji tonton ulang lain sedang berjalan",
+      busyDownloading: "Tunggu hingga unduhan catch-up selesai",
+      busyCapturing: "Tunggu hingga perekaman sampel selesai",
       mode: "Mode",
       modeQuick: "Cepat · asli atau palsu",
       modeQuickCost: "1 permintaan / saluran",

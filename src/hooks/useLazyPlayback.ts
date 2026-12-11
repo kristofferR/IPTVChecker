@@ -297,7 +297,9 @@ export function useLazyPlayback(
       void readiness
         .ensureStoppedForAction({
           getCastStatus: getCastStatusFn,
-          stopCast: stopCastFn,
+          // The mounted runtime's stop also clears its cast session; raw IPC
+          // would leave it reporting the stopped cast.
+          stopCast: () => runtimeRef.current?.chromecast.stop() ?? stopCastFn(),
           isStillCurrent,
         })
         .then((outcome) => {

@@ -476,6 +476,8 @@ export default {
       busyVerifying: "Doğrulama sürüyor; ilerleme satırından iptal edin",
       busyScanning: "Taramanın bitmesini bekleyin",
       busyOtherTest: "Başka bir geri izleme testi sürüyor",
+      busyDownloading: "Catch-up indirmesinin bitmesini bekleyin",
+      busyCapturing: "Örnek kaydın bitmesini bekleyin",
       mode: "Mod",
       modeQuick: "Hızlı · gerçek mi sahte mi",
       modeQuickCost: "Kanal başına 1 istek",

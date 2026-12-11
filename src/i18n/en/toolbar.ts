@@ -24,6 +24,8 @@ export default {
     busyVerifying: "Verification running; cancel it from the progress row",
     busyScanning: "Wait for the scan to finish",
     busyOtherTest: "Another catch-up test is running",
+    busyDownloading: "Wait for the catch-up download to finish",
+    busyCapturing: "Wait for the sample capture to finish",
     mode: "Mode",
     modeQuick: "Quick · real vs fake",
     modeQuickCost: "1 request / channel",

@@ -491,6 +491,8 @@ export default {
       busyVerifying: "Verifica in corso; annullala dalla riga di avanzamento",
       busyScanning: "Attendi il termine della scansione",
       busyOtherTest: "È in corso un altro test del replay",
+      busyDownloading: "Attendi la fine del download del catch-up",
+      busyCapturing: "Attendi la fine della registrazione del campione",
       mode: "Modalità",
       modeQuick: "Rapida · reale o falso",
       modeQuickCost: "1 richiesta / canale",

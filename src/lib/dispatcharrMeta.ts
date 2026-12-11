@@ -217,8 +217,25 @@ export function dispatcharrServerOfProxyPlaylist(preview: PlaylistPreview | null
   return server;
 }
 
+// An `x-dispatcharr-*="…"` attribute, not the same text inside a channel title.
+const DISPATCHARR_ATTR_RE = /(?:^|\s)x-dispatcharr-[a-z-]+="/;
+
 export function hasDispatcharrExtinf(extinfLine: string): boolean {
-  return extinfLine.includes(DISPATCHARR_ATTR_PREFIX);
+  return extinfLine.includes(DISPATCHARR_ATTR_PREFIX) && DISPATCHARR_ATTR_RE.test(extinfLine);
+}
+
+/** First value of an `x-dispatcharr-*` attribute, unescaped like the full parser. */
+function firstDispatcharrAttr(extinfLine: string, name: string): string | null {
+  const match = new RegExp(`(?:^|\\s)x-dispatcharr-${name}="((?:\\\\.|[^"\\\\])*)"`).exec(
+    extinfLine,
+  );
+  return match ? match[1].replace(/\\(.)/g, "$1") : null;
+}
+
+/** Same integer rules as the full parser's `parseStrictInt`. */
+function isStrictInt(raw: string | null): boolean {
+  if (raw === null || raw.trim().length === 0) return false;
+  return Number.isInteger(Number(raw.trim()));
 }
 
 const previewHasDispatcharrCache = new WeakMap<PlaylistPreview, boolean>();
@@ -260,13 +277,13 @@ export function isDispatcharrPlaceholderFast(result: Pick<ChannelResult, "extinf
   if (!result.extinf_line.includes("x-dispatcharr-empty")) return false;
   const loaded = getLoadedDispatcharrModule();
   if (loaded) return loaded.isDispatcharrPlaceholder(result);
-  // Match the full parser's first-match semantics so duplicate flags like
-  // `x-dispatcharr-empty="0" x-dispatcharr-empty="1"` keep the first value.
-  const emptyMatch = /(?:^|\s)x-dispatcharr-empty="((?:\\.|[^"\\])*)"/.exec(result.extinf_line);
-  if (emptyMatch?.[1].replace(/\\(.)/g, "$1") !== "1") return false;
+  // Match the full parser: first value wins for duplicate attributes, and IDs
+  // follow its integer rules.
+  const line = result.extinf_line;
+  if (firstDispatcharrAttr(line, "empty") !== "1") return false;
   return (
-    /(?:^|\s)x-dispatcharr-channel-id="\d+"/.test(result.extinf_line) &&
-    /(?:^|\s)x-dispatcharr-stream-id="\d+"/.test(result.extinf_line)
+    isStrictInt(firstDispatcharrAttr(line, "channel-id")) &&
+    isStrictInt(firstDispatcharrAttr(line, "stream-id"))
   );
 }
 

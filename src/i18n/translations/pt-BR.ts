@@ -494,6 +494,8 @@ export default {
       busyVerifying: "Verificação em andamento; cancele-a na linha de progresso",
       busyScanning: "Aguarde o fim da varredura",
       busyOtherTest: "Outro teste de catch-up está em andamento",
+      busyDownloading: "Aguarde o download do catch-up terminar",
+      busyCapturing: "Aguarde a captura da amostra terminar",
       mode: "Modo",
       modeQuick: "Rápido · real ou falso",
       modeQuickCost: "1 requisição / canal",

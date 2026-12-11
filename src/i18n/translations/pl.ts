@@ -506,6 +506,8 @@ export default {
       busyVerifying: "Trwa weryfikacja; anuluj ją w wierszu postępu",
       busyScanning: "Poczekaj na zakończenie skanowania",
       busyOtherTest: "Trwa inny test catch-up",
+      busyDownloading: "Poczekaj na zakończenie pobierania catch-up",
+      busyCapturing: "Poczekaj na zakończenie nagrywania próbki",
       mode: "Tryb",
       modeQuick: "Szybki · prawdziwy czy fałszywy",
       modeQuickCost: "1 żądanie / kanał",

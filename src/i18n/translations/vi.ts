@@ -456,6 +456,8 @@ export default {
       busyVerifying: "Đang xác minh; hủy từ hàng tiến trình",
       busyScanning: "Chờ quét xong",
       busyOtherTest: "Đang chạy một lượt kiểm tra xem lại khác",
+      busyDownloading: "Chờ tải xuống xem lại xong",
+      busyCapturing: "Chờ ghi mẫu xong",
       mode: "Chế độ",
       modeQuick: "Nhanh · thật hay giả",
       modeQuickCost: "1 yêu cầu / kênh",

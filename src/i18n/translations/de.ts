@@ -472,6 +472,8 @@ export default {
       busyVerifying: "Prüfung läuft; brich sie in der Fortschrittszeile ab",
       busyScanning: "Warte, bis der Scan fertig ist",
       busyOtherTest: "Ein anderer Catch-up-Test läuft",
+      busyDownloading: "Warte, bis der Catch-up-Download fertig ist",
+      busyCapturing: "Warte, bis die Probeaufnahme fertig ist",
       mode: "Modus",
       modeQuick: "Schnell · echt oder fake",
       modeQuickCost: "1 Anfrage / Sender",
