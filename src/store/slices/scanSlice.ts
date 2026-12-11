@@ -1,5 +1,9 @@
 import type { StateCreator } from "zustand";
-import { computeStatusCounts, emptyStatusCounts } from "../../hooks/useScan.helpers";
+import {
+  computeStatusCounts,
+  EMPTY_POSITION_INDEX,
+  emptyStatusCounts,
+} from "../../hooks/useScan.helpers";
 import type {
   AppStore,
   ScanCollectionsUpdate,
@@ -18,6 +22,7 @@ function buildCollectionPatch(state: AppStore, update: ScanCollectionsUpdate): P
     resultChunks: update.resultChunks,
     resultCount: update.resultCount,
     resultsVersion: update.resultsVersion ?? state.resultsVersion + 1,
+    epgScopeVersion: update.epgScopeVersion ?? state.epgScopeVersion,
     resultPositions: update.resultPositions,
     uiMetrics: update.uiMetrics,
     statusCounts: update.statusCounts ?? computeStatusCounts(update.resultChunks),
@@ -28,7 +33,8 @@ export const createScanSlice: StateCreator<AppStore, [], [], ScanSlice> = (set) 
   resultChunks: [],
   resultCount: 0,
   resultsVersion: 0,
-  resultPositions: new Map(),
+  epgScopeVersion: 0,
+  resultPositions: EMPTY_POSITION_INDEX,
   uiMetrics: { presentCount: 0, lowFpsCount: 0, mislabeledCount: 0 },
   statusCounts: emptyStatusCounts(),
   duplicateIndices: new Set(),

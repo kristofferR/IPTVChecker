@@ -175,52 +175,69 @@ describe("format helpers", () => {
       ],
     };
 
-    const row0 = makeResult({ index: 0, tvg_id: "ch-1" });
-    useAppStore.setState({
-      playlist: preview,
-      resultChunks: chunksFromFlat([row0]),
-      resultCount: 1,
-      resultPositions: new Map([[0, 0]]),
-      dispatcharrAddedRows: [],
-    });
-    const req1 = getEpgLoadRequest();
-    expect(req1.tvgIds).toEqual(["ch-1"]);
+    const prev = useAppStore.getState();
+    const savedStore = {
+      playlist: prev.playlist,
+      resultChunks: prev.resultChunks,
+      resultCount: prev.resultCount,
+      resultPositions: prev.resultPositions,
+      epgScopeVersion: prev.epgScopeVersion,
+      dispatcharrAddedRows: prev.dispatcharrAddedRows,
+    };
 
-    // Replacing resultChunks (as on every scan flush) reuses the cached request object.
-    useAppStore.setState({
-      resultChunks: chunksFromFlat([makeResult({ index: 0, tvg_id: "ch-1", latency_ms: 42 })]),
-      resultCount: 1,
-    });
-    const req2 = getEpgLoadRequest();
-    expect(req2).toBe(req1);
+    try {
+      const row0 = makeResult({ index: 0, tvg_id: "ch-1" });
+      useAppStore.setState({
+        playlist: preview,
+        resultChunks: chunksFromFlat([row0]),
+        resultCount: 1,
+        resultPositions: new Map([[0, 0]]),
+        epgScopeVersion: 1,
+        dispatcharrAddedRows: [],
+      });
+      const req1 = getEpgLoadRequest();
+      expect(req1.tvgIds).toEqual(["ch-1"]);
 
-    // Linked Dispatcharr rows for visible channels are included, while hidden
-    // rows filtered out by a reapplied source filter are excluded.
-    const visibleAdded = makeResult({
-      index: 1,
-      tvg_id: "ch-visible-added",
-      extinf_line:
-        '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="101" x-dispatcharr-stream-order="1" x-dispatcharr-stream-count="2",Channel',
-    });
-    const hiddenAdded = makeResult({
-      index: 2,
-      tvg_id: "ch-hidden-added",
-      extinf_line:
-        '#EXTINF:-1 x-dispatcharr-channel-id="99" x-dispatcharr-stream-id="990" x-dispatcharr-stream-order="0" x-dispatcharr-stream-count="1",Hidden Channel',
-    });
-    useAppStore.setState({
-      dispatcharrAddedRows: [visibleAdded, hiddenAdded],
-    });
-    const req3 = getEpgLoadRequest();
-    expect(req3).not.toBe(req1);
-    expect(req3.tvgIds).toEqual(["ch-1", "ch-visible-added"]);
+      // Replacing resultChunks on a status-only scan flush reuses the cached request object.
+      useAppStore.setState({
+        resultChunks: chunksFromFlat([makeResult({ index: 0, tvg_id: "ch-1", latency_ms: 42 })]),
+        resultCount: 1,
+      });
+      const req2 = getEpgLoadRequest();
+      expect(req2).toBe(req1);
 
-    useAppStore.setState({
-      playlist: null,
-      resultChunks: [],
-      resultCount: 0,
-      resultPositions: new Map(),
-      dispatcharrAddedRows: [],
-    });
+      // A reparsed scan result introducing a new tvg_id advances epgScopeVersion and invalidates the cache.
+      useAppStore.setState({
+        resultChunks: chunksFromFlat([makeResult({ index: 0, tvg_id: "ch-updated" })]),
+        resultCount: 1,
+        epgScopeVersion: 2,
+      });
+      const reqUpdated = getEpgLoadRequest();
+      expect(reqUpdated).not.toBe(req1);
+      expect(reqUpdated.tvgIds).toEqual(["ch-updated"]);
+
+      // Linked Dispatcharr rows for visible channels are included, while hidden
+      // rows filtered out by a reapplied source filter are excluded.
+      const visibleAdded = makeResult({
+        index: 1,
+        tvg_id: "ch-visible-added",
+        extinf_line:
+          '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="101" x-dispatcharr-stream-order="1" x-dispatcharr-stream-count="2",Channel',
+      });
+      const hiddenAdded = makeResult({
+        index: 2,
+        tvg_id: "ch-hidden-added",
+        extinf_line:
+          '#EXTINF:-1 x-dispatcharr-channel-id="99" x-dispatcharr-stream-id="990" x-dispatcharr-stream-order="0" x-dispatcharr-stream-count="1",Hidden Channel',
+      });
+      useAppStore.setState({
+        dispatcharrAddedRows: [visibleAdded, hiddenAdded],
+      });
+      const req3 = getEpgLoadRequest();
+      expect(req3).not.toBe(reqUpdated);
+      expect(req3.tvgIds).toEqual(["ch-updated", "ch-visible-added"]);
+    } finally {
+      useAppStore.setState(savedStore);
+    }
   });
 });

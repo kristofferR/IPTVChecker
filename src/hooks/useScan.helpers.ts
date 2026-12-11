@@ -50,6 +50,73 @@ export const RESULT_CHUNK_SHIFT = 8;
 export const RESULT_CHUNK_SIZE = 1 << RESULT_CHUNK_SHIFT; // 256
 export const RESULT_CHUNK_MASK = RESULT_CHUNK_SIZE - 1;
 
+const POSITION_BUCKET_COUNT = 256;
+const POSITION_BUCKET_MASK = POSITION_BUCKET_COUNT - 1;
+
+/**
+ * Snapshot-safe channel-index -> vector-position index.
+ *
+ * Satisfied by both `PartitionedPositionIndex` and plain `Map<number, number>`
+ * (used in tests). Appends copy only the outer 256-slot bucket array and the
+ * touched buckets — O(batch + 256) instead of copying all N entries — while
+ * preserving complete immutability for earlier snapshots.
+ */
+export interface ResultPositionIndex {
+  readonly size: number;
+  get(index: number): number | undefined;
+  has(index: number): boolean;
+}
+
+function positionBucketFor(index: number): number {
+  return (index >>> RESULT_CHUNK_SHIFT) & POSITION_BUCKET_MASK;
+}
+
+class PartitionedPositionIndex implements ResultPositionIndex {
+  readonly buckets: readonly (Map<number, number> | undefined)[];
+  readonly size: number;
+
+  constructor(buckets: readonly (Map<number, number> | undefined)[], size: number) {
+    this.buckets = buckets;
+    this.size = size;
+  }
+
+  get(index: number): number | undefined {
+    return this.buckets[positionBucketFor(index)]?.get(index);
+  }
+
+  has(index: number): boolean {
+    return this.buckets[positionBucketFor(index)]?.has(index) ?? false;
+  }
+}
+
+const EMPTY_POSITION_BUCKETS: readonly (Map<number, number> | undefined)[] = new Array<
+  Map<number, number> | undefined
+>(POSITION_BUCKET_COUNT);
+export const EMPTY_POSITION_INDEX: ResultPositionIndex = new PartitionedPositionIndex(
+  EMPTY_POSITION_BUCKETS,
+  0,
+);
+
+function buildPartitionedPositionIndex(
+  entries: Iterable<[number, number]>,
+): PartitionedPositionIndex {
+  const buckets = new Array<Map<number, number> | undefined>(POSITION_BUCKET_COUNT);
+  let size = 0;
+  for (const [index, position] of entries) {
+    const b = positionBucketFor(index);
+    let bucket = buckets[b];
+    if (!bucket) {
+      bucket = new Map<number, number>();
+      buckets[b] = bucket;
+    }
+    if (!bucket.has(index)) {
+      size += 1;
+    }
+    bucket.set(index, position);
+  }
+  return new PartitionedPositionIndex(buckets, size);
+}
+
 /** Immutable 256-element chunks backing live scan results in the store. */
 export type ResultChunks = readonly (readonly ChannelResult[])[];
 
@@ -125,17 +192,20 @@ export function chunksFromFlat(flat: readonly ChannelResult[]): ChannelResult[][
 export interface ScanResultCollections {
   flatResults: ChannelResult[];
   /**
-   * Channel index -> position in the result vector.
+   * Immutable snapshot-safe channel index -> position in the result vector.
    *
-   * Append-only and mutated in place: a result keeps its position for the
-   * lifetime of a scan, so this never needs copying. Readers must therefore
-   * depend on `resultChunks` / `resultsVersion` (or `flatResults`) — whose
-   * identity/value changes per batch — rather than on this map's identity.
+   * Backed by 256 copy-on-write buckets (`PartitionedPositionIndex`): updates to
+   * existing indices reuse the same index reference with zero copies, and
+   * appends copy only the outer 256-slot array plus the touched buckets.
    */
-  positions: Map<number, number>;
+  positions: ResultPositionIndex;
   metrics: ScanUiMetrics;
   statusCounts?: ScanStatusCounts;
   version?: number;
+  /** Monotonic counter incremented only when a row's `tvg_id` or `content_type`
+   *  changes (or a new live row with a `tvg_id` is added), so EPG request caches
+   *  stay valid across status-only flushes while picking up reparsed guide IDs. */
+  epgScopeVersion?: number;
 }
 
 interface FlatPatch {
@@ -246,10 +316,11 @@ function materializeFlat(state: ChunkState): ChannelResult[] {
 
 function createChunkedCollections(
   state: ChunkState,
-  positions: Map<number, number>,
+  positions: ResultPositionIndex,
   metrics: ScanUiMetrics,
   statusCounts: ScanStatusCounts,
   version: number,
+  epgScopeVersion = 0,
 ): ScanResultCollections {
   const collections: ScanResultCollections = {
     get flatResults(): ChannelResult[] {
@@ -259,6 +330,7 @@ function createChunkedCollections(
     metrics,
     statusCounts,
     version,
+    epgScopeVersion,
   };
   CHUNK_STATE.set(collections, state);
   return collections;
@@ -273,9 +345,10 @@ export function emptyResultCollections(): ScanResultCollections {
       baseFlat: null,
       patches: null,
     },
-    new Map(),
+    EMPTY_POSITION_INDEX,
     { presentCount: 0, lowFpsCount: 0, mislabeledCount: 0 },
     emptyStatusCounts(),
+    0,
     0,
   );
 }
@@ -286,10 +359,11 @@ export function emptyResultCollections(): ScanResultCollections {
  */
 export function collectionsFromStoreChunks(
   chunks: ResultChunks,
-  positions: Map<number, number>,
+  positions: ResultPositionIndex,
   metrics: ScanUiMetrics,
   statusCounts: ScanStatusCounts,
   version: number,
+  epgScopeVersion = 0,
 ): ScanResultCollections {
   let validChunkLayout = true;
   let total = 0;
@@ -319,21 +393,24 @@ export function collectionsFromStoreChunks(
     metrics,
     statusCounts,
     version,
+    epgScopeVersion,
   );
 }
 
 /**
  * Builds an initialized `ScanResultCollections` from arbitrary source items
- * in a single pass (256-chunks, position map, metrics, statusCounts) without
- * allocating an extra flat array.
+ * in a single pass (256-chunks, partitioned position index, metrics,
+ * statusCounts) without allocating an extra flat array.
  */
 export function buildResultCollectionsFrom<T>(
   source: readonly T[],
   mapItem: (item: T) => ChannelResult,
   version = 0,
+  epgScopeVersion = 0,
 ): ScanResultCollections {
   const length = source.length;
-  const positions = new Map<number, number>();
+  const positionBuckets = new Array<Map<number, number> | undefined>(POSITION_BUCKET_COUNT);
+  let positionSize = 0;
   const statusCounts = emptyStatusCounts();
   let lowFpsCount = 0;
 
@@ -346,7 +423,16 @@ export function buildResultCollectionsFrom<T>(
     for (let i = start; i < end; i += 1) {
       const result = mapItem(source[i]);
       chunk[i - start] = result;
-      positions.set(result.index, i);
+      const b = positionBucketFor(result.index);
+      let bucket = positionBuckets[b];
+      if (!bucket) {
+        bucket = new Map<number, number>();
+        positionBuckets[b] = bucket;
+      }
+      if (!bucket.has(result.index)) {
+        positionSize += 1;
+      }
+      bucket.set(result.index, i);
       if (result.low_framerate) {
         lowFpsCount += 1;
       }
@@ -363,7 +449,9 @@ export function buildResultCollectionsFrom<T>(
       baseFlat: null,
       patches: null,
     },
-    positions,
+    length === 0
+      ? EMPTY_POSITION_INDEX
+      : new PartitionedPositionIndex(positionBuckets, positionSize),
     {
       presentCount: length,
       lowFpsCount,
@@ -371,6 +459,7 @@ export function buildResultCollectionsFrom<T>(
     },
     statusCounts,
     version,
+    epgScopeVersion,
   );
 }
 
@@ -382,8 +471,10 @@ export function buildResultCollectionsFromChunks(
   sourceChunks: ResultChunks,
   mapItem: (item: ChannelResult) => ChannelResult,
   version = 0,
+  epgScopeVersion = 0,
 ): ScanResultCollections {
-  const positions = new Map<number, number>();
+  const positionBuckets = new Array<Map<number, number> | undefined>(POSITION_BUCKET_COUNT);
+  let positionSize = 0;
   const statusCounts = emptyStatusCounts();
   let lowFpsCount = 0;
   let total = 0;
@@ -400,7 +491,16 @@ export function buildResultCollectionsFromChunks(
         currentChunk = [];
       }
       currentChunk.push(result);
-      positions.set(result.index, total);
+      const b = positionBucketFor(result.index);
+      let bucket = positionBuckets[b];
+      if (!bucket) {
+        bucket = new Map<number, number>();
+        positionBuckets[b] = bucket;
+      }
+      if (!bucket.has(result.index)) {
+        positionSize += 1;
+      }
+      bucket.set(result.index, total);
       total += 1;
       if (result.low_framerate) {
         lowFpsCount += 1;
@@ -420,7 +520,9 @@ export function buildResultCollectionsFromChunks(
       baseFlat: null,
       patches: null,
     },
-    positions,
+    total === 0
+      ? EMPTY_POSITION_INDEX
+      : new PartitionedPositionIndex(positionBuckets, positionSize),
     {
       presentCount: total,
       lowFpsCount,
@@ -428,19 +530,23 @@ export function buildResultCollectionsFromChunks(
     },
     statusCounts,
     version,
+    epgScopeVersion,
   );
 }
 
 /**
  * Builds an initialized `ScanResultCollections` (including 256-chunked
- * backing, position map, UI metrics, and status counts) in a single pass.
+ * backing, partitioned position index, UI metrics, and status counts) in a
+ * single pass.
  */
 export function buildResultCollections(
   source: ChannelResult[],
   version = 0,
+  epgScopeVersion = 0,
 ): ScanResultCollections {
   const length = source.length;
-  const positions = new Map<number, number>();
+  const positionBuckets = new Array<Map<number, number> | undefined>(POSITION_BUCKET_COUNT);
+  let positionSize = 0;
   const statusCounts = emptyStatusCounts();
   let lowFpsCount = 0;
 
@@ -453,7 +559,16 @@ export function buildResultCollections(
     for (let i = start; i < end; i += 1) {
       const result = source[i];
       chunk[i - start] = result;
-      positions.set(result.index, i);
+      const b = positionBucketFor(result.index);
+      let bucket = positionBuckets[b];
+      if (!bucket) {
+        bucket = new Map<number, number>();
+        positionBuckets[b] = bucket;
+      }
+      if (!bucket.has(result.index)) {
+        positionSize += 1;
+      }
+      bucket.set(result.index, i);
       if (result.low_framerate) {
         lowFpsCount += 1;
       }
@@ -470,7 +585,9 @@ export function buildResultCollections(
       baseFlat: null,
       patches: null,
     },
-    positions,
+    length === 0
+      ? EMPTY_POSITION_INDEX
+      : new PartitionedPositionIndex(positionBuckets, positionSize),
     {
       presentCount: length,
       lowFpsCount,
@@ -478,6 +595,7 @@ export function buildResultCollections(
     },
     statusCounts,
     version,
+    epgScopeVersion,
   );
 }
 
@@ -495,11 +613,11 @@ export type ResultLookupSource =
   | ScanResultCollections
   | {
       resultChunks: ResultChunks;
-      positions: ReadonlyMap<number, number>;
+      positions: ResultPositionIndex;
     }
   | {
       flatResults: readonly ChannelResult[];
-      positions: ReadonlyMap<number, number>;
+      positions: ResultPositionIndex;
     };
 
 /** The result for a channel index, or null if it has not been checked yet. */
@@ -552,7 +670,9 @@ export function applyResultUpdates(
   const prevChunks = prevState.chunks;
   const prevChunkCount = prevChunks.length;
   const prevPositions = previous.positions;
-  let positions = prevPositions;
+  const prevPartitioned = prevPositions instanceof PartitionedPositionIndex ? prevPositions : null;
+  let nextPositionBuckets: (Map<number, number> | undefined)[] | null = null;
+  let nextPositionSize = prevPositions.size;
   const prevStatusCounts = previous.statusCounts ?? computeStatusCounts(prevChunks);
 
   let chunks = prevChunks;
@@ -561,6 +681,7 @@ export function applyResultUpdates(
   let lowFpsCount = previous.metrics.lowFpsCount;
   let mislabeledCount = previous.metrics.mislabeledCount;
   let metricsChanged = false;
+  let epgScopeChanged = false;
   let statusCounts: ScanStatusCounts | null = null;
   let patches: FlatPatch[] | null = null;
   const canUseFlatPatch = prevState.cachedFlat !== null;
@@ -580,11 +701,38 @@ export function applyResultUpdates(
     return owned[chunkIndex];
   };
 
-  const ensureOwnPositions = (): Map<number, number> => {
-    if (positions === prevPositions) {
-      positions = new Map(prevPositions);
+  const lookupPosition = (index: number): number | undefined => {
+    if (nextPositionBuckets !== null) {
+      return nextPositionBuckets[positionBucketFor(index)]?.get(index);
     }
-    return positions;
+    return prevPositions.get(index);
+  };
+
+  const setPosition = (index: number, position: number): void => {
+    if (nextPositionBuckets === null) {
+      if (prevPartitioned !== null) {
+        nextPositionBuckets = prevPartitioned.buckets.slice();
+      } else if (prevPositions instanceof Map) {
+        const partitioned = buildPartitionedPositionIndex(prevPositions.entries());
+        nextPositionBuckets = partitioned.buckets.slice();
+        nextPositionSize = partitioned.size;
+      } else {
+        nextPositionBuckets = new Array<Map<number, number> | undefined>(POSITION_BUCKET_COUNT);
+      }
+    }
+    const b = positionBucketFor(index);
+    let bucket = nextPositionBuckets[b];
+    if (!bucket) {
+      bucket = new Map<number, number>();
+      nextPositionBuckets[b] = bucket;
+    } else if (prevPartitioned !== null && bucket === prevPartitioned.buckets[b]) {
+      bucket = new Map(bucket);
+      nextPositionBuckets[b] = bucket;
+    }
+    if (!bucket.has(index)) {
+      nextPositionSize += 1;
+    }
+    bucket.set(index, position);
   };
 
   const ensureOwnStatusCounts = (): ScanStatusCounts => {
@@ -604,7 +752,7 @@ export function applyResultUpdates(
 
   for (let i = 0; i < batch.length; i += 1) {
     const result = batch[i];
-    const position = positions.get(result.index);
+    const position = lookupPosition(result.index);
     // Read through the working chunks, not `previous`: an index first seen
     // earlier in this same batch already has a position past the end of the
     // old vector, and reading there would count it as new twice.
@@ -620,6 +768,14 @@ export function applyResultUpdates(
     if (!previousResult) {
       presentCount += 1;
       metricsChanged = true;
+      if (result.content_type === "live" && result.tvg_id) {
+        epgScopeChanged = true;
+      }
+    } else if (
+      previousResult.tvg_id !== result.tvg_id ||
+      previousResult.content_type !== result.content_type
+    ) {
+      epgScopeChanged = true;
     }
 
     const previousLowFps = previousResult?.low_framerate ?? false;
@@ -650,7 +806,7 @@ export function applyResultUpdates(
       } else {
         ensureOwnChunk(chunkIndex).push(result);
       }
-      ensureOwnPositions().set(result.index, nextPos);
+      setPosition(result.index, nextPos);
       length += 1;
       recordPatch(nextPos, result);
       continue;
@@ -665,6 +821,11 @@ export function applyResultUpdates(
     return previous;
   }
 
+  const nextPositions: ResultPositionIndex =
+    nextPositionBuckets !== null
+      ? new PartitionedPositionIndex(nextPositionBuckets, nextPositionSize)
+      : prevPositions;
+
   return createChunkedCollections(
     {
       chunks,
@@ -673,9 +834,10 @@ export function applyResultUpdates(
       baseFlat: canUseFlatPatch ? prevState.cachedFlat : null,
       patches,
     },
-    positions,
+    nextPositions,
     metricsChanged ? { presentCount, lowFpsCount, mislabeledCount } : previous.metrics,
     statusCounts ?? prevStatusCounts,
     (previous.version ?? 0) + 1,
+    (previous.epgScopeVersion ?? 0) + (epgScopeChanged ? 1 : 0),
   );
 }

@@ -3,7 +3,9 @@ import { runGuardedPlaylistSync } from "../src/hooks/useScan";
 import {
   applyResultUpdates,
   buildResultCollections,
+  collectionsFromStoreChunks,
   emptyResultCollections,
+  emptyStatusCounts,
   flattenResultChunks,
   getResultChunks,
   getResultCount,
@@ -410,5 +412,31 @@ describe("useScan chunked immutability and incremental statusCounts", () => {
     expect(second.flatResults).toHaveLength(1);
     expect(second.flatResults[0].status).toBe("dead");
     expect(first.flatResults[0].status).toBe("alive");
+  });
+
+  it("advances epgScopeVersion only when tvg_id or content_type changes, and preserves version on empty restore", () => {
+    const base = buildResultCollections([
+      buildResult(0, { status: "pending", tvg_id: "old-id", content_type: "live" }),
+    ]);
+    const statusOnly = applyResultUpdates(base, [
+      buildResult(0, { status: "alive", tvg_id: "old-id", content_type: "live" }),
+    ]);
+    expect(statusOnly.epgScopeVersion).toBe(base.epgScopeVersion);
+
+    const reparsed = applyResultUpdates(statusOnly, [
+      buildResult(0, { status: "alive", tvg_id: "new-id", content_type: "live" }),
+    ]);
+    expect(reparsed.epgScopeVersion).toBe((statusOnly.epgScopeVersion ?? 0) + 1);
+
+    const restoredEmpty = collectionsFromStoreChunks(
+      [],
+      emptyResultCollections().positions,
+      { presentCount: 0, lowFpsCount: 0, mislabeledCount: 0 },
+      emptyStatusCounts(),
+      7,
+      3,
+    );
+    expect(restoredEmpty.version).toBe(7);
+    expect(restoredEmpty.epgScopeVersion).toBe(3);
   });
 });

@@ -208,6 +208,33 @@ export function unlinkedStreams(
   return entries;
 }
 
+function extinfAttribute(extinfLine: string, key: string): string | null {
+  const match = new RegExp(`\\s${key}="((?:\\\\.|[^"\\\\])*)"`).exec(extinfLine);
+  return match ? match[1].replace(/\\(.)/g, "$1") : null;
+}
+
+function parseDispatcharrIdsFallback(extinfLine: string): DispatcharrStreamRef | null {
+  if (!extinfLine.includes("x-dispatcharr-stream-id")) return null;
+  const channelId = parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-channel-id"));
+  const streamId = parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-stream-id"));
+  if (channelId === null || streamId === null) return null;
+  const channelStreamsRaw = extinfAttribute(extinfLine, "x-dispatcharr-channel-streams");
+  return {
+    channelId,
+    streamId,
+    streamOrder: parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-stream-order")) ?? 0,
+    streamCount: parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-stream-count")) ?? 1,
+    channelUuid: extinfAttribute(extinfLine, "x-dispatcharr-channel-uuid") || null,
+    account: extinfAttribute(extinfLine, "x-dispatcharr-account") || null,
+    accountId: parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-account-id")),
+    added: extinfAttribute(extinfLine, ADDED_ATTR) === "1",
+    empty: extinfAttribute(extinfLine, "x-dispatcharr-empty") === "1",
+    streamName: extinfAttribute(extinfLine, "x-dispatcharr-stream-name") || null,
+    server: extinfAttribute(extinfLine, "x-dispatcharr-server") || null,
+    channelStreams: channelStreamsRaw !== null ? parseChannelStreamsList(channelStreamsRaw) : null,
+  };
+}
+
 /**
  * Single-pass scanner for `x-dispatcharr-*` EXTINF attributes. Avoids compiling
  * 12 per-key regexes per line while preserving exact quote-unescaping and
@@ -238,22 +265,26 @@ export function parseDispatcharrIds(extinfLine: string): DispatcharrStreamRef | 
     }
 
     const suffixStart = pos + DISPATCHARR_ATTR_PREFIX_LEN;
-    const eqQuote = extinfLine.indexOf('="', suffixStart);
-    if (eqQuote === -1) break;
-
-    // Ensure the attribute key contains no whitespace or quotes before `="`.
-    let validKey = true;
-    for (let k = suffixStart; k < eqQuote; k += 1) {
+    // Scan only through the current attribute key (never scanning past an
+    // unquoted extension to the rest of the line).
+    let k = suffixStart;
+    while (k < len) {
       const code = extinfLine.charCodeAt(k);
-      if (code === 32 || code === 34 || code === 61 || code === 9) {
-        validKey = false;
+      if (code === 61 || code === 32 || code === 34 || code === 9 || code === 10 || code === 13) {
         break;
       }
+      k += 1;
     }
-    if (!validKey) {
-      pos = extinfLine.indexOf(DISPATCHARR_ATTR_PREFIX, suffixStart);
+    if (
+      k === suffixStart ||
+      k + 1 >= len ||
+      extinfLine.charCodeAt(k) !== 61 ||
+      extinfLine.charCodeAt(k + 1) !== 34
+    ) {
+      pos = extinfLine.indexOf(DISPATCHARR_ATTR_PREFIX, k);
       continue;
     }
+    const eqQuote = k;
 
     const valueStart = eqQuote + 2;
     const firstQuote = extinfLine.indexOf('"', valueStart);
@@ -340,10 +371,14 @@ export function parseDispatcharrIds(extinfLine: string): DispatcharrStreamRef | 
     pos = extinfLine.indexOf(DISPATCHARR_ATTR_PREFIX, nextPos);
   }
 
-  if (channelIdRaw === null || streamIdRaw === null) return null;
+  if (channelIdRaw === null || streamIdRaw === null) {
+    return parseDispatcharrIdsFallback(extinfLine);
+  }
   const channelId = parseStrictInt(channelIdRaw);
   const streamId = parseStrictInt(streamIdRaw);
-  if (channelId === null || streamId === null) return null;
+  if (channelId === null || streamId === null) {
+    return parseDispatcharrIdsFallback(extinfLine);
+  }
 
   return {
     channelId,

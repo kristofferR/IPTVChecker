@@ -3,7 +3,7 @@ import { t } from "../i18n";
 import { useAppStore } from "../store";
 import { hasArchive } from "./archive";
 import { isArchiveDownloadRunning } from "./archiveDownload";
-import type { ArchiveProbeEntry } from "./archiveProbe";
+import { type ArchiveProbeEntry, isArchiveProbesSuspended } from "./archiveProbe";
 import {
   type ArchiveVerifyMode,
   archiveVerdict,
@@ -84,6 +84,7 @@ export async function verifyArchives(
   const singleConnection = isSingleConnectionPlaylist(playlist);
   if (
     bulkRunActive ||
+    isArchiveProbesSuspended() ||
     isScanActive(initialState.scanState) ||
     initialState.archiveGuideTestRunning ||
     initialState.runningArchiveProbeCount > 0 ||

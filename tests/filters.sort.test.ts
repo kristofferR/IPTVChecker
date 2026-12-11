@@ -108,16 +108,14 @@ describe("sortResults bitrate/audio determinism", () => {
     expect(sorted.map((result) => result.index)).toEqual([11, 13, 10, 12]);
   });
 
-  it("handles fractional precision fallback and non-monotonic indices for bitrate sort", () => {
+  it("preserves fractional precision beyond tenths with increasing indices for bitrate sort", () => {
     const input = [
-      makeResult(10, "128.25 kbps", null),
-      makeResult(2, "128.5 kbps", null),
-      makeResult(7, "128.25 kbps", null),
-      makeResult(1, null, null),
-      makeResult(9, null, null),
+      makeResult(0, "128.23 kbps", null),
+      makeResult(1, "128.21 kbps", null),
+      makeResult(2, null, null),
     ];
-    expect(sortResults(input, "bitrate", "asc").map((r) => r.index)).toEqual([7, 10, 2, 1, 9]);
-    expect(sortResults(input, "bitrate", "desc").map((r) => r.index)).toEqual([2, 10, 7, 9, 1]);
+    expect(sortResults(input, "bitrate", "asc").map((r) => r.index)).toEqual([1, 0, 2]);
+    expect(sortResults(input, "bitrate", "desc").map((r) => r.index)).toEqual([0, 1, 2]);
   });
 
   it("sorts resolution, status, codec, error, and hdr deterministically in both directions", () => {

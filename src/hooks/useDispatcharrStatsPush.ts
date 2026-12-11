@@ -90,7 +90,11 @@ export function subscribeDispatcharrStatsPush(
     }
     const scanned = collectChangedChunkResults(state.resultChunks, snapshot);
     const scanStartedAt = startedAt;
-    pushQueue = pushQueue.then(() => onPush(target, scanned, scanStartedAt));
+    pushQueue = pushQueue
+      .then(() => onPush(target, scanned, scanStartedAt))
+      .catch((error) => {
+        logger.warn("[Dispatcharr] Stats push failed:", errorToString(error));
+      });
   });
 }
 

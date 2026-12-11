@@ -5,6 +5,7 @@ import {
   isResultChunks,
   type ResultChunks,
   type ResultList,
+  type ResultPositionIndex,
   type ScanStatusCounts,
 } from "../hooks/useScan.helpers";
 import { archiveSortValue, hasArchive } from "./archive";
@@ -80,7 +81,7 @@ export interface StatusOptionCounts {
 
 export interface PrecomputedStatusCountContext {
   statusCounts: ScanStatusCounts;
-  positions?: ReadonlyMap<number, number>;
+  positions?: ResultPositionIndex;
 }
 
 const STATUS_BUCKET: Record<ChannelStatus, number> = {
@@ -739,6 +740,8 @@ export function filterResults(
   const hasSearch = normalizedSearch.length > 0;
   const hasGroupFilter = groupFilter !== "" && groupFilter !== "all";
   const hasStatusFilter = statusFilter !== "" && statusFilter !== "all";
+  const isArchiveVerdictFilter = hasStatusFilter && statusFilter in CATCHUP_VERDICT_FILTERS;
+  const hasCheapStatusFilter = hasStatusFilter && !isArchiveVerdictFilter;
 
   if (!hasSearch && !hasGroupFilter && !hasStatusFilter) {
     return isResultChunks(results) ? flattenResultChunks(results) : (results as ChannelResult[]);
@@ -750,12 +753,13 @@ export function filterResults(
       const chunk = results[c];
       for (let i = 0; i < chunk.length; i += 1) {
         const r = chunk[i];
-        // Evaluate O(1) exact group & status filters before building search haystacks.
+        // Evaluate O(1) group & cheap status checks before search, and run
+        // search before archive verdict evaluation.
         if (hasGroupFilter && r.group !== groupFilter) {
           continue;
         }
         if (
-          hasStatusFilter &&
+          hasCheapStatusFilter &&
           !matchesStatusFilter(
             r,
             statusFilter,
@@ -772,6 +776,18 @@ export function filterResults(
             continue;
           }
         }
+        if (
+          isArchiveVerdictFilter &&
+          !matchesStatusFilter(
+            r,
+            statusFilter,
+            duplicateIndices,
+            separatePlaceholder,
+            archiveProbes,
+          )
+        ) {
+          continue;
+        }
         out.push(r);
       }
     }
@@ -780,12 +796,13 @@ export function filterResults(
 
   for (let i = 0; i < results.length; i += 1) {
     const r = results[i];
-    // Evaluate O(1) exact group & status filters before building search haystacks.
+    // Evaluate O(1) group & cheap status checks before search, and run
+    // search before archive verdict evaluation.
     if (hasGroupFilter && r.group !== groupFilter) {
       continue;
     }
     if (
-      hasStatusFilter &&
+      hasCheapStatusFilter &&
       !matchesStatusFilter(r, statusFilter, duplicateIndices, separatePlaceholder, archiveProbes)
     ) {
       continue;
@@ -795,6 +812,12 @@ export function filterResults(
       if (!haystack.includes(normalizedSearch)) {
         continue;
       }
+    }
+    if (
+      isArchiveVerdictFilter &&
+      !matchesStatusFilter(r, statusFilter, duplicateIndices, separatePlaceholder, archiveProbes)
+    ) {
+      continue;
     }
     out.push(r);
   }
@@ -977,7 +1000,7 @@ export function countStatusOptionsFromStatusCounts(
   statusCounts: ScanStatusCounts,
   results: ResultList,
   options: {
-    positions?: ReadonlyMap<number, number>;
+    positions?: ResultPositionIndex;
     duplicateIndices?: Set<number>;
     separatePlaceholder?: boolean;
     archiveProbes?: ArchiveProbes;

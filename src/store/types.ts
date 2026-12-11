@@ -1,4 +1,9 @@
-import type { ResultChunks, ScanStatusCounts, ScanUiMetrics } from "../hooks/useScan.helpers";
+import type {
+  ResultChunks,
+  ResultPositionIndex,
+  ScanStatusCounts,
+  ScanUiMetrics,
+} from "../hooks/useScan.helpers";
 import type { ArchiveDownload } from "../lib/archiveDownload";
 import type { ArchiveProbeEntry } from "../lib/archiveProbe";
 import type { ArchiveVerifyRun } from "../lib/archiveVerifyRun";
@@ -62,10 +67,11 @@ export interface ScanTelemetry {
 export interface ScanCollectionsUpdate {
   resultChunks: ResultChunks;
   resultCount: number;
-  resultPositions: Map<number, number>;
+  resultPositions: ResultPositionIndex;
   uiMetrics: ScanUiMetrics;
   statusCounts?: ScanStatusCounts;
   resultsVersion?: number;
+  epgScopeVersion?: number;
 }
 
 export interface ScanRuntimeUpdate {
@@ -87,9 +93,13 @@ export interface ScanSlice {
   resultCount: number;
   /** Monotonic counter incremented whenever scan results change. */
   resultsVersion: number;
-  /** Channel index -> position in `resultChunks`. Mutated in place as results
-   *  arrive, so subscribe to `resultChunks` or `resultsVersion` to observe changes. */
-  resultPositions: Map<number, number>;
+  /** Monotonic counter incremented when published rows change `tvg_id` or `content_type`. */
+  epgScopeVersion: number;
+  /** Immutable, snapshot-safe channel index -> position in `resultChunks`.
+   *  Updates to existing rows reuse the same reference; appends copy only touched
+   *  256-entry partitions, so subscribe to `resultChunks` or `resultsVersion` to
+   *  observe every batch update. */
+  resultPositions: ResultPositionIndex;
   uiMetrics: ScanUiMetrics;
   /** Incremental status & flag tallies maintained in O(batch). */
   statusCounts: ScanStatusCounts;

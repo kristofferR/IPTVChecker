@@ -29,7 +29,6 @@ import {
   buildResultCollectionsFrom,
   buildResultCollectionsFromChunks,
   collectionsFromStoreChunks,
-  emptyResultCollections,
   getResultChunks,
   getResultCount,
   isRunScopedEventForActiveRun,
@@ -164,6 +163,7 @@ function toCollectionsUpdate(collections: ScanResultCollections): ScanCollection
     resultChunks: getResultChunks(collections),
     resultCount: getResultCount(collections),
     resultsVersion: collections.version,
+    epgScopeVersion: collections.epgScopeVersion,
     resultPositions: collections.positions,
     uiMetrics: collections.metrics,
     statusCounts: collections.statusCounts,
@@ -175,15 +175,13 @@ function toCollectionsUpdate(collections: ScanResultCollections): ScanCollection
 const getStore = () => useAppStore.getState();
 
 function collectionsFromStore(store: AppStore): ScanResultCollections {
-  if (store.resultCount === 0) {
-    return emptyResultCollections();
-  }
   return collectionsFromStoreChunks(
     store.resultChunks,
     store.resultPositions,
     store.uiMetrics,
     store.statusCounts,
     store.resultsVersion,
+    store.epgScopeVersion,
   );
 }
 
@@ -270,6 +268,7 @@ export function useScan() {
                 resultChunks: collectionsUpdate.resultChunks,
                 resultCount: collectionsUpdate.resultCount,
                 resultsVersion: collectionsUpdate.resultsVersion ?? state.resultsVersion + 1,
+                epgScopeVersion: collectionsUpdate.epgScopeVersion ?? state.epgScopeVersion,
                 resultPositions: collectionsUpdate.resultPositions,
                 uiMetrics: collectionsUpdate.uiMetrics,
                 statusCounts: collectionsUpdate.statusCounts ?? state.statusCounts,
@@ -796,6 +795,7 @@ export function useScan() {
               return toPendingChannelResult(channel);
             },
             (prevCollections.version ?? 0) + 1,
+            (prevCollections.epgScopeVersion ?? 0) + 1,
           );
           if (options?.extraRows) {
             const extra = options.extraRows(rebuilt);

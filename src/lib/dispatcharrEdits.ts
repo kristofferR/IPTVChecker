@@ -234,12 +234,14 @@ export function appendStreamRows(rows: ChannelResult[]): void {
     store.uiMetrics,
     store.statusCounts,
     store.resultsVersion,
+    store.epgScopeVersion,
   );
   const updated = applyResultUpdates(base, added);
   store.applyScanCollections({
     resultChunks: getResultChunks(updated),
     resultCount: getResultCount(updated),
     resultsVersion: updated.version,
+    epgScopeVersion: updated.epgScopeVersion,
     resultPositions: updated.positions,
     uiMetrics: updated.metrics,
     statusCounts: updated.statusCounts,

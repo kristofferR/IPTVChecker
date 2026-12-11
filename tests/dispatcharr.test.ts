@@ -987,4 +987,13 @@ describe("dispatcharr helpers", () => {
       });
     }
   });
+
+  it("recovers Dispatcharr IDs after malformed or unquoted extension attributes", () => {
+    const malformed =
+      '#EXTINF:-1 x-dispatcharr-note="bad x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="101",Name';
+    expect(parseDispatcharrIds(malformed)).toMatchObject({ channelId: 10, streamId: 101 });
+
+    const unquotedPrefix = `${"#EXTINF:-1"} ${"x-dispatcharr-note=0 ".repeat(200)}x-dispatcharr-channel-id="12" x-dispatcharr-stream-id="202",Name`;
+    expect(parseDispatcharrIds(unquotedPrefix)).toMatchObject({ channelId: 12, streamId: 202 });
+  });
 });

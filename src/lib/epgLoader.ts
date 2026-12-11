@@ -1,7 +1,7 @@
 import { useAppStore } from "../store";
 import { cachedDispatcharrIdsForResult } from "./dispatcharr";
 import { logger } from "./logger";
-import { getEpgProgrammes, loadEpg } from "./tauri";
+import { cancelEpgLoad, getEpgProgrammes, loadEpg } from "./tauri";
 import type { ChannelResult, EpgLoadSummary, EpgProgramme } from "./types";
 
 // Shared by the sidebar Archive card and the Guide view so one XMLTV download
@@ -12,15 +12,29 @@ let epgLoad: {
   summary: EpgLoadSummary | null;
   loadedAt: number | null;
 } | null = null;
+let pendingEpgCancel: Promise<void> = Promise.resolve();
 const EPG_LOAD_TTL_MS = 6 * 60 * 60 * 1_000;
 
+/**
+ * Cancels any in-flight backend EPG load and clears cached frontend state.
+ * New loads started afterward serialize behind this cancellation so cancelling
+ * an outgoing playlist never cancels the incoming playlist's load.
+ */
+export function cancelEpgLoads(): Promise<void> {
+  epgLoad = null;
+  programmeCache = null;
+  pendingEpgCancel = pendingEpgCancel.then(() => cancelEpgLoad().catch(() => {}));
+  return pendingEpgCancel;
+}
+
 // Every guide row asks for the load key on mount; deriving it means walking
-// tens of thousands of channels, so it is cached on playlist + Dispatcharr
-// added rows (which own `tvg_id` and `content_type`), avoiding invalidation
-// on every scan flush.
+// tens of thousands of channels, so it is cached on playlist, added rows, and
+// `epgScopeVersion` (which only advances when a live row changes `tvg_id` or
+// `content_type`), avoiding invalidation on status-only scan flushes.
 let requestCache: {
   playlist: unknown;
   addedRows: unknown;
+  epgScopeVersion: number;
   fallbackChunks: unknown;
   value: { key: string; sources: string[]; tvgIds: string[] };
 } | null = null;
@@ -32,6 +46,7 @@ export function getEpgLoadRequest() {
     requestCache &&
     requestCache.playlist === state.playlist &&
     requestCache.addedRows === state.dispatcharrAddedRows &&
+    requestCache.epgScopeVersion === state.epgScopeVersion &&
     requestCache.fallbackChunks === fallbackChunks
   ) {
     return requestCache.value;
@@ -40,44 +55,7 @@ export function getEpgLoadRequest() {
   const sources = state.playlist?.epg_sources ?? [];
   const tvgIdSet = new Set<string>();
 
-  if (state.playlist) {
-    const channels = state.playlist.channels;
-    for (let i = 0; i < channels.length; i += 1) {
-      const channel = channels[i];
-      if (channel.content_type === "live" && channel.tvg_id) {
-        tvgIdSet.add(channel.tvg_id);
-      }
-    }
-
-    // Reapplying a source filter leaves hidden linked Dispatcharr rows in
-    // `dispatcharrAddedRows` so clearing the filter can restore them; only
-    // include rows whose channel is actually present in the visible playlist.
-    const addedRows = state.dispatcharrAddedRows;
-    if (addedRows.length > 0) {
-      let visibleDispatcharrChannels: Set<number> | null = null;
-      for (let i = 0; i < addedRows.length; i += 1) {
-        const row = addedRows[i];
-        if (row.content_type !== "live" || !row.tvg_id || tvgIdSet.has(row.tvg_id)) {
-          continue;
-        }
-        const ref = cachedDispatcharrIdsForResult(row);
-        if (ref) {
-          if (visibleDispatcharrChannels === null) {
-            visibleDispatcharrChannels = new Set<number>();
-            for (let j = 0; j < channels.length; j += 1) {
-              const chRef = cachedDispatcharrIdsForResult(channels[j]);
-              if (chRef) visibleDispatcharrChannels.add(chRef.channelId);
-            }
-          }
-          if (visibleDispatcharrChannels.has(ref.channelId)) {
-            tvgIdSet.add(row.tvg_id);
-          }
-        } else if (state.resultPositions.has(row.index)) {
-          tvgIdSet.add(row.tvg_id);
-        }
-      }
-    }
-  } else {
+  if (state.resultCount > 0) {
     const chunks = state.resultChunks;
     for (let c = 0; c < chunks.length; c += 1) {
       const chunk = chunks[c];
@@ -86,6 +64,44 @@ export function getEpgLoadRequest() {
         if (result.content_type === "live" && result.tvg_id) {
           tvgIdSet.add(result.tvg_id);
         }
+      }
+    }
+  } else if (state.playlist) {
+    const channels = state.playlist.channels;
+    for (let i = 0; i < channels.length; i += 1) {
+      const channel = channels[i];
+      if (channel.content_type === "live" && channel.tvg_id) {
+        tvgIdSet.add(channel.tvg_id);
+      }
+    }
+  }
+
+  // Reapplying a source filter leaves hidden linked Dispatcharr rows in
+  // `dispatcharrAddedRows` so clearing the filter can restore them; only
+  // include rows whose channel is actually present in the visible playlist.
+  if (state.playlist && state.dispatcharrAddedRows.length > 0) {
+    const channels = state.playlist.channels;
+    const addedRows = state.dispatcharrAddedRows;
+    let visibleDispatcharrChannels: Set<number> | null = null;
+    for (let i = 0; i < addedRows.length; i += 1) {
+      const row = addedRows[i];
+      if (row.content_type !== "live" || !row.tvg_id || tvgIdSet.has(row.tvg_id)) {
+        continue;
+      }
+      const ref = cachedDispatcharrIdsForResult(row);
+      if (ref) {
+        if (visibleDispatcharrChannels === null) {
+          visibleDispatcharrChannels = new Set<number>();
+          for (let j = 0; j < channels.length; j += 1) {
+            const chRef = cachedDispatcharrIdsForResult(channels[j]);
+            if (chRef) visibleDispatcharrChannels.add(chRef.channelId);
+          }
+        }
+        if (visibleDispatcharrChannels.has(ref.channelId)) {
+          tvgIdSet.add(row.tvg_id);
+        }
+      } else if (state.resultPositions.has(row.index)) {
+        tvgIdSet.add(row.tvg_id);
       }
     }
   }
@@ -100,6 +116,7 @@ export function getEpgLoadRequest() {
   requestCache = {
     playlist: state.playlist,
     addedRows: state.dispatcharrAddedRows,
+    epgScopeVersion: state.epgScopeVersion,
     fallbackChunks,
     value,
   };
@@ -117,39 +134,45 @@ export function ensureEpgLoaded(): Promise<void> {
     }
     return epgLoad.promise;
   }
-  const promise = loadEpg(sources, tvgIds).then(
-    (summary) => {
-      if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
-        return;
-      }
-      epgLoad.summary = summary;
-      epgLoad.loadedAt = Date.now();
-      useAppStore.getState().setEpgLoadSummary(summary);
-      logger.info(
-        "[EPG] Loaded",
-        summary.programme_count,
-        "programmes for",
-        summary.channels_matched,
-        "channels",
-      );
-      if (summary.failed_sources.length > 0) {
-        logger.warn("[EPG] Some sources failed to load:", summary.failed_sources.length);
-        if (summary.sources_loaded === 0 && epgLoad?.key === key) {
+  const waitForCancel = pendingEpgCancel;
+  const promise = waitForCancel.then(() => {
+    if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
+      return;
+    }
+    return loadEpg(sources, tvgIds).then(
+      (summary) => {
+        if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
+          return;
+        }
+        epgLoad.summary = summary;
+        epgLoad.loadedAt = Date.now();
+        useAppStore.getState().setEpgLoadSummary(summary);
+        logger.info(
+          "[EPG] Loaded",
+          summary.programme_count,
+          "programmes for",
+          summary.channels_matched,
+          "channels",
+        );
+        if (summary.failed_sources.length > 0) {
+          logger.warn("[EPG] Some sources failed to load:", summary.failed_sources.length);
+          if (summary.sources_loaded === 0 && epgLoad?.key === key) {
+            epgLoad = null;
+          }
+        }
+      },
+      (error) => {
+        if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
+          return;
+        }
+        logger.warn("[EPG] Load failed:", error);
+        if (epgLoad?.key === key) {
           epgLoad = null;
         }
-      }
-    },
-    (error) => {
-      if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
-        return;
-      }
-      logger.warn("[EPG] Load failed:", error);
-      if (epgLoad?.key === key) {
-        epgLoad = null;
-      }
-      throw error;
-    },
-  );
+        throw error;
+      },
+    );
+  });
   epgLoad = { key, promise, summary: null, loadedAt: null };
   return promise;
 }

@@ -141,12 +141,34 @@ export function verifyArchiveDepthResponse(
 }
 
 let archiveProbeGeneration = 0;
+let archiveProbeSuspendDepth = 0;
 const inFlightArchiveChecks = new Set<Promise<void>>();
+
+/** True while a playlist or Hide VOD transition is draining probes and resetting state. */
+export function isArchiveProbesSuspended(): boolean {
+  return archiveProbeSuspendDepth > 0;
+}
+
+/**
+ * Blocks new archive probes from starting during a playlist/Hide VOD transition
+ * so a probe started mid-reset cannot open a backend connection after the
+ * transition resets `runningArchiveProbeCount`. Returns an idempotent release fn.
+ */
+export function suspendArchiveProbes(): () => void {
+  archiveProbeSuspendDepth += 1;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      archiveProbeSuspendDepth = Math.max(0, archiveProbeSuspendDepth - 1);
+    }
+  };
+}
 
 /** Keep a multi-channel sequence tied to the generation in which it started. */
 export function createArchiveProbeSequenceGuard(): () => boolean {
   const generation = archiveProbeGeneration;
-  return () => generation === archiveProbeGeneration;
+  return () => archiveProbeSuspendDepth === 0 && generation === archiveProbeGeneration;
 }
 
 /** Stop probe sequences and wait for their current backend checks to release the provider. */
@@ -254,7 +276,8 @@ export async function probeChannelArchive(
   shouldContinue: () => boolean = () => true,
 ): Promise<ArchiveProbeEntry> {
   const generation = archiveProbeGeneration;
-  const canContinue = () => generation === archiveProbeGeneration && shouldContinue();
+  const canContinue = () =>
+    archiveProbeSuspendDepth === 0 && generation === archiveProbeGeneration && shouldContinue();
   if (!canContinue()) {
     return { running: false, outcomes: [], checkedAt: null };
   }
