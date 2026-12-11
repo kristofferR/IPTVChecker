@@ -78,6 +78,7 @@ export interface ScanCollectionsUpdate {
 
 export interface ScanRuntimeUpdate {
   duplicateIndices?: Set<number>;
+  duplicateCheckError?: string | null;
   progress?: ScanProgress | null;
   summary?: ScanSummary | null;
   scanState?: ScanState;
@@ -106,6 +107,7 @@ export interface ScanSlice {
   /** Incremental status & flag tallies maintained in O(batch). */
   statusCounts: ScanStatusCounts;
   duplicateIndices: Set<number>;
+  duplicateCheckError: string | null;
   progress: ScanProgress | null;
   summary: ScanSummary | null;
   scanState: ScanState;

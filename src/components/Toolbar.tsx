@@ -166,6 +166,12 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
     onOpenUrl();
   };
 
+  useEffect(() => {
+    if (inScanSession) {
+      setOpenMenuVisible(false);
+    }
+  }, [inScanSession]);
+
   const dragRegionAttr = useWindowDragRegion ? true : undefined;
   const btn = showButtonText
     ? isMac
@@ -268,10 +274,13 @@ const StartScreenToolbar = memo(function StartScreenToolbar({
           <div className="relative" ref={openMenuRef} data-no-window-drag>
             <button
               type="button"
-              onClick={() => setOpenMenuVisible((visible) => !visible)}
+              disabled={inScanSession}
+              onClick={() => {
+                if (!inScanSession) setOpenMenuVisible((visible) => !visible);
+              }}
               onContextMenu={(event) => {
                 event.preventDefault();
-                setOpenMenuVisible(true);
+                if (!inScanSession) setOpenMenuVisible(true);
               }}
               className={btnWithOptionalText("gap-1.5")}
               title={t("toolbar.open.title")}

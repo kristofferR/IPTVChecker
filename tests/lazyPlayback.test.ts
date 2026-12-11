@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from "bun:test";
 import React, { act, StrictMode, useEffect, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
-import { shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
+import { ExportMenu, shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
 import { LazyFeature } from "../src/components/FeatureErrorBoundary";
 import {
   type UseChromecastDeps,
@@ -12,6 +12,10 @@ import { useDispatcharrModule } from "../src/hooks/useDispatcharrModule";
 import { type UseLazyPlaybackOptions, useLazyPlayback } from "../src/hooks/useLazyPlayback";
 import type { UseStreamPlayerReturn } from "../src/hooks/useStreamPlayer";
 import { useStrictModeSafeDrain } from "../src/hooks/useStrictModeSafeDrain";
+import {
+  cancelArchiveVerificationBridge,
+  registerArchiveVerifyCancelHandler,
+} from "../src/lib/archiveVerifyCancelBridge";
 import { verifyAllArchives, verifyArchives } from "../src/lib/archiveVerifyRun";
 import {
   type DispatcharrModule,
@@ -67,8 +71,14 @@ function makeChannel(index: number, extinfLine = "#EXTINF:-1,Channel"): ChannelR
     audio_codec: null,
     audio_only: false,
     screenshot_path: null,
+    screenshot_error_reason: null,
+    probe_error_reason: null,
+    sample_clip_path: null,
+    sample_clip_format: null,
     label_mismatches: [],
     low_framerate: false,
+    frozen_video: false,
+    low_bitrate: false,
     error_message: null,
     channel_id: String(index),
     extinf_line: extinfLine,
@@ -77,18 +87,11 @@ function makeChannel(index: number, extinfLine = "#EXTINF:-1,Channel"): ChannelR
     retry_count: null,
     error_reason: null,
     drm_system: null,
-    drm_key_id: null,
-    drm_license_url: null,
     audio_channel_layout: null,
     hdr_format: null,
     catchup: null,
     catchup_days: null,
     catchup_source: null,
-    timeshift: null,
-    sample_clip: null,
-    frozen_frame: false,
-    low_bitrate: false,
-    video_codec_profile: null,
   };
 }
 
@@ -154,7 +157,11 @@ function withMinimalDom<T>(fn: (container: HTMLElement) => Promise<T>): Promise<
       style: {},
       dataset: {},
       setAttribute() {},
+      setAttributeNS() {},
       removeAttribute() {},
+      removeAttributeNS() {},
+      getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+      contains: () => false,
       addEventListener() {},
       removeEventListener() {},
       appendChild(child: Record<string, unknown>) {
@@ -204,6 +211,7 @@ function withMinimalDom<T>(fn: (container: HTMLElement) => Promise<T>): Promise<
   const doc: Record<string, unknown> = {
     nodeType: 9,
     createElement: (tag: string) => makeNode(1, tag.toUpperCase(), doc),
+    createElementNS: (_ns: string, tag: string) => makeNode(1, tag.toUpperCase(), doc),
     createTextNode: (text: string) => ({ ...makeNode(3, "#text", doc), nodeValue: text }),
     createComment: (text: string) => ({ ...makeNode(8, "#comment", doc), nodeValue: text }),
     addEventListener() {},
@@ -461,45 +469,123 @@ describe("LazyCastActionQueue & S6 native cast probe", () => {
 });
 
 describe("S1: Menu export request consumption & source scoping", () => {
-  test("executes pre-existing request on initial mount, never double-fires, and ignores stale sources", () => {
-    const store = useAppStore.getState();
-    const playlistA = {
-      file_path: "/tmp/a.m3u",
-      file_name: "a.m3u",
-      source_identity: "source-a",
-      channels: [makeChannel(0)],
-      groups: ["News"],
-      total_channels: 1,
-      single_provider: false,
-    } as unknown as PlaylistPreview;
-    const playlistB = {
-      ...playlistA,
-      file_path: "/tmp/b.m3u",
-      file_name: "b.m3u",
-      source_identity: "source-b",
-    } as unknown as PlaylistPreview;
+  test("mounted ExportMenu runs a pre-queued request once, consumes it, and does not replay on remount", async () => {
+    await withMinimalDom(async (container) => {
+      const store = useAppStore.getState();
+      const ch0 = makeChannel(0);
+      const playlistA = {
+        file_path: "/tmp/a.m3u",
+        file_name: "a.m3u",
+        source_identity: "source-a",
+        channels: [ch0],
+        groups: ["News"],
+        total_channels: 1,
+        single_provider: false,
+      } as unknown as PlaylistPreview;
+      const playlistB = {
+        ...playlistA,
+        file_path: "/tmp/b.m3u",
+        file_name: "b.m3u",
+        source_identity: "source-b",
+      } as unknown as PlaylistPreview;
 
-    store.setPlaylist(playlistA);
-    store.queueMenuExportRequest("csv");
-    const req = useAppStore.getState().menuExportRequest;
-    expect(req?.action).toBe("csv");
-    expect(req?.sourceIdentity).toBe("source-a");
+      const tauriCalls: Array<{ cmd: string; args: unknown }> = [];
+      const globalAny = globalThis as unknown as {
+        window: Record<string, unknown>;
+      };
+      const prevInternals = globalAny.window.__TAURI_INTERNALS__;
+      globalAny.window.__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args: unknown) => {
+          tauriCalls.push({ cmd, args });
+          if (cmd === "plugin:dialog|save") return "/tmp/exported.csv";
+          return null;
+        },
+        transformCallback: () => 0,
+      };
 
-    // Pre-existing request executes on initial mount (lastHandledId starts null).
-    expect(shouldExecuteMenuExportRequest(req, null, "source-a", false, false)).toBe(true);
-    // Consuming clears it from store and prevents replay.
-    store.consumeMenuExportRequest(req!.id);
-    expect(useAppStore.getState().menuExportRequest).toBeNull();
-    expect(shouldExecuteMenuExportRequest(req, req!.id, "source-a", false, false)).toBe(false);
-    // Stale request from source-a must not execute when source-b is active.
-    expect(shouldExecuteMenuExportRequest(req, null, "source-b", false, false)).toBe(false);
+      const renderMenu = () => {
+        const current = useAppStore.getState();
+        return React.createElement(ExportMenu, {
+          scopeCounts: { all: 1, filtered: 1, selected: 0 },
+          defaultScope: "all",
+          resolveScopeResults: () => [ch0],
+          playlistName: "a.m3u",
+          playlistPath: "/tmp/a.m3u",
+          sourceIdentity: "source-a",
+          disabled: false,
+          menuRequest: current.menuExportRequest,
+          onConsumeMenuRequest: (id: number) => current.consumeMenuExportRequest(id),
+          scanState: "idle",
+        });
+      };
 
-    // Switching playlist clears any pending export request in the store.
-    store.queueMenuExportRequest("m3u");
-    expect(useAppStore.getState().menuExportRequest).not.toBeNull();
-    store.setPlaylist(playlistB);
-    expect(useAppStore.getState().menuExportRequest).toBeNull();
-    store.setPlaylist(null);
+      const root = createRoot(container);
+      try {
+        store.setPlaylist(playlistA);
+        store.queueMenuExportRequest("csv");
+        const req = useAppStore.getState().menuExportRequest;
+        expect(req?.action).toBe("csv");
+        expect(req?.sourceIdentity).toBe("source-a");
+
+        // Mount ExportMenu while request is already queued -> runs once and consumes.
+        await act(async () => {
+          root.render(renderMenu());
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(useAppStore.getState().menuExportRequest).toBeNull();
+        expect(tauriCalls.filter((c) => c.cmd === "export_csv")).toHaveLength(1);
+
+        // Unmount and remount ExportMenu -> must NOT replay the consumed request.
+        await act(async () => {
+          root.unmount();
+        });
+        const root2 = createRoot(container);
+        try {
+          await act(async () => {
+            root2.render(renderMenu());
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+          expect(tauriCalls.filter((c) => c.cmd === "export_csv")).toHaveLength(1);
+        } finally {
+          await act(async () => {
+            root2.unmount();
+          });
+        }
+
+        // Stale request from source-a must not execute when source-b is active.
+        expect(shouldExecuteMenuExportRequest(req, null, "source-b", false, false)).toBe(false);
+
+        // Switching playlist clears any pending export request in the store.
+        store.queueMenuExportRequest("m3u");
+        expect(useAppStore.getState().menuExportRequest).not.toBeNull();
+        store.setPlaylist(playlistB);
+        expect(useAppStore.getState().menuExportRequest).toBeNull();
+      } finally {
+        store.setPlaylist(null);
+        globalAny.window.__TAURI_INTERNALS__ = prevInternals;
+      }
+    });
+  });
+
+  test("isDispatcharrPlaceholderFast honors first-match empty flag before module loads", () => {
+    expect(
+      isDispatcharrPlaceholderFast(
+        makeChannel(
+          0,
+          '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="100" x-dispatcharr-empty="0" x-dispatcharr-empty="1",Channel',
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isDispatcharrPlaceholderFast(
+        makeChannel(
+          0,
+          '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="0" x-dispatcharr-empty="1",Channel',
+        ),
+      ),
+    ).toBe(true);
   });
 });
 
@@ -1390,6 +1476,7 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
           session: null,
           error: null,
           statusSynced: true,
+          statusListenerActive: true,
           refreshDevices: async () => {},
           cast: async () => {},
           stop: async () => {},
@@ -1467,6 +1554,7 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
             session: null,
             error: null,
             statusSynced: true,
+            statusListenerActive: true,
             refreshDevices: async () => {},
             cast: async () => {},
             stop: async () => {},
@@ -1486,6 +1574,7 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
             session: null,
             error: null,
             statusSynced: true,
+            statusListenerActive: true,
             refreshDevices: async () => {},
             cast: async () => {},
             stop: async () => {},
@@ -1754,8 +1843,12 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
       expect(hasPendingExternalLaunch()).toBe(true);
       expect(useAppStore.getState().externalPlaybackActive).toBe(false);
       launchFail1.reject(new Error("External player failed 1"));
-      launchFail2.reject(new Error("External player failed 2"));
       expect(await failPromise1).toBe(false);
+      // Second launch is still in flight, so occupancy must stay pending until it settles.
+      expect(hasPendingExternalLaunch()).toBe(true);
+      expect(useAppStore.getState().externalPlaybackActive).toBe(false);
+
+      launchFail2.reject(new Error("External player failed 2"));
       expect(await failPromise2).toBe(false);
       expect(hasPendingExternalLaunch()).toBe(false);
       expect(useAppStore.getState().externalPlaybackActive).toBe(false);
@@ -2277,6 +2370,7 @@ function MockArrowSurfRuntime({
       session: null,
       error: null,
       statusSynced: true,
+      statusListenerActive: true,
       refreshDevices: async () => {},
       cast: async () => {},
       stop: async () => {},
@@ -2339,3 +2433,155 @@ function ArrowSurfAppHarness({
     onDrain: api.drainQueuedCommands,
   });
 }
+
+function ListenerDegradedHarness({
+  onGetCastStatus,
+  apiBox,
+}: {
+  onGetCastStatus: () => Promise<CastSession | null>;
+  apiBox: { current: ReturnType<typeof useLazyPlayback> | null };
+}) {
+  const api = useLazyPlayback("playlist-listener-down", {
+    getCastStatus: onGetCastStatus,
+    stopCast: async () => {},
+  });
+  apiBox.current = api;
+  useLayoutEffect(() => {
+    api.syncRuntime({
+      streamPlayer: makeMockPlayer().player,
+      chromecast: {
+        devices: [],
+        discovering: false,
+        session: null,
+        error: null,
+        statusSynced: true,
+        statusListenerActive: false,
+        hasActiveSession: () => false,
+        refreshDevices: async () => {},
+        cast: async () => {},
+        stop: async () => {},
+      },
+    });
+  }, [api.syncRuntime]);
+  return null;
+}
+
+function ChromecastHookHarness({
+  deps,
+  hookBox,
+}: {
+  deps: UseChromecastDeps;
+  hookBox: { current: UseChromecastResult | null };
+}) {
+  hookBox.current = useChromecast(deps);
+  return null;
+}
+
+describe("Review feedback regressions", () => {
+  test("useLazyPlayback re-probes getCastStatus when statusListenerActive is false", async () => {
+    await withMinimalDom(async (container) => {
+      let getCastStatusCalls = 0;
+      const apiBox: { current: ReturnType<typeof useLazyPlayback> | null } = { current: null };
+      const onGetCastStatus = async (): Promise<CastSession | null> => {
+        getCastStatusCalls += 1;
+        return {
+          device: {
+            id: "cc-1",
+            name: "Living Room",
+            host: "192.168.1.50",
+            port: 8009,
+            model: "Chromecast",
+          },
+          channel_name: "Channel 1",
+          state: "playing",
+          mode: "live",
+          media_type: "video/mp4",
+          position_secs: null,
+          duration_secs: null,
+          volume: 1,
+          muted: false,
+        };
+      };
+
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(React.createElement(ListenerDegradedHarness, { onGetCastStatus, apiBox }));
+        });
+        const result = await apiBox.current!.checkNativeCastActiveForConnection();
+        expect(getCastStatusCalls).toBe(1);
+        expect(result.kind).toBe("active");
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
+  });
+
+  test("useChromecast preserves hasActiveSession() when a second cast fails", async () => {
+    await withMinimalDom(async (container) => {
+      const device: ChromecastDevice = {
+        id: "cc-1",
+        name: "Living Room",
+        host: "192.168.1.50",
+        port: 8009,
+        model: "Chromecast",
+      };
+      const liveSession: CastSession = {
+        device,
+        channel_name: "Channel 1",
+        state: "playing",
+        mode: "live",
+        media_type: "video/mp4",
+        position_secs: null,
+        duration_secs: null,
+        volume: 1,
+        muted: false,
+      };
+      const hookBox: { current: UseChromecastResult | null } = { current: null };
+      const deps: UseChromecastDeps = {
+        castToDevice: async () => {
+          throw new Error("redirect failed");
+        },
+        stopCast: async () => {},
+        getCastStatus: async () => liveSession,
+        listen: (async () => () => {}) as unknown as UseChromecastDeps["listen"],
+      };
+
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(React.createElement(ChromecastHookHarness, { deps, hookBox }));
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(hookBox.current?.hasActiveSession?.()).toBe(true);
+        await expect(
+          hookBox.current!.cast(device, {
+            url: "https://example.com/2.m3u8",
+            channel_name: "Channel 2",
+          } as CastMediaRequest),
+        ).rejects.toThrow("redirect failed");
+        expect(hookBox.current?.hasActiveSession?.()).toBe(true);
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
+  });
+
+  test("archiveVerifyCancelBridge invokes registered cancel callback synchronously", () => {
+    const onCancel = mock(() => {});
+    const unregister = registerArchiveVerifyCancelHandler(onCancel);
+    try {
+      cancelArchiveVerificationBridge();
+      expect(onCancel).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
+    cancelArchiveVerificationBridge();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+});

@@ -6,6 +6,7 @@ import {
   resetChannelResultForRescan,
   toPendingChannelResult,
 } from "../lib/channelResults";
+import { errorToString } from "../lib/errors";
 import { logger } from "../lib/logger";
 import { pendingScanErrorMessageForRun, runScopedScanErrorMessage } from "../lib/scanErrorEvents";
 import { cancelScan, pauseScan, resetScan, resumeScan, startScan } from "../lib/tauri";
@@ -827,6 +828,7 @@ export function useScan() {
             rebuilt,
             {
               duplicateIndices: new Set(),
+              duplicateCheckError: null,
               progress: null,
               summary: null,
               scanError: null,
@@ -854,11 +856,17 @@ export function useScan() {
             });
           } catch (error) {
             logger.warn("[useScan] Failed to load duplicate detector:", error);
-            return new Set<number>();
+            if (!shouldCancel()) {
+              getStore().applyScanRuntime({ duplicateCheckError: errorToString(error) });
+            }
+            return null;
           }
         },
         onDuplicatesReady: (duplicates) => {
-          getStore().applyScanRuntime({ duplicateIndices: duplicates });
+          getStore().applyScanRuntime({
+            duplicateIndices: duplicates,
+            duplicateCheckError: null,
+          });
           logger.debug(
             `[useScan] duplicate scan complete: ${duplicates.size} flagged indices in ${(performance.now() - duplicateStartedAt.current).toFixed(1)}ms`,
           );

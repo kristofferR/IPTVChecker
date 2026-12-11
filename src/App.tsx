@@ -98,6 +98,7 @@ const SavedPlaylistsDialog = lazy(() => import("./components/SavedPlaylistsDialo
 const SavedPlaylistEditorDialog = lazy(() => import("./components/SavedPlaylistEditorDialog"));
 
 import { AlertTriangle } from "lucide-react";
+import { cancelArchiveVerificationBridge } from "./lib/archiveVerifyCancelBridge";
 import { mergeSuccessfulPlaybackResult, toPendingChannelResult } from "./lib/channelResults";
 import { errorToString } from "./lib/errors";
 import { HapticFeedbackPattern, PerformanceTime, triggerHaptic } from "./lib/haptics";
@@ -119,7 +120,7 @@ async function loadWebviewWindow() {
 async function runVerifyAllArchives(
   expectedGeneration: number,
   expectedScanToken: number,
-): Promise<void> {
+): Promise<{ ok: true } | { ok: false; error: unknown }> {
   try {
     const { verifyAllArchives } = await import("./lib/archiveVerifyRun");
     const state = getStore();
@@ -128,11 +129,13 @@ async function runVerifyAllArchives(
       state.scanRunToken !== expectedScanToken ||
       isScanActive(state.scanState)
     ) {
-      return;
+      return { ok: true };
     }
     await verifyAllArchives(undefined, expectedGeneration, expectedScanToken);
+    return { ok: true };
   } catch (error) {
     logger.warn("[App] Failed to load archive verification module:", error);
+    return { ok: false, error };
   }
 }
 
@@ -162,6 +165,52 @@ async function restoreAndFocusWindow(window: {
   await window.unminimize().catch(() => {});
   await window.show().catch(() => {});
   await window.setFocus();
+}
+
+async function openSecondaryWindow(kind: "settings" | "log", platform: string): Promise<void> {
+  const title = kind === "settings" ? t("app.windows.settings") : t("app.windows.log");
+  try {
+    const WebviewWindow = await loadWebviewWindow();
+    const existing = await WebviewWindow.getByLabel(kind);
+    if (existing) {
+      await restoreAndFocusWindow(existing);
+      return;
+    }
+    const devUrl = "http://localhost:1420";
+    const baseUrl = import.meta.env.DEV ? devUrl : window.location.origin;
+    const geometry =
+      kind === "settings"
+        ? {
+            width: 620,
+            height: 680,
+            minWidth: 520,
+            minHeight: 400,
+            minimizable: false,
+            maximizable: false,
+          }
+        : {
+            width: 900,
+            height: 600,
+            minWidth: 500,
+            minHeight: 300,
+            minimizable: true,
+            maximizable: true,
+          };
+    new WebviewWindow(kind, {
+      url: `${baseUrl}?window=${kind}`,
+      ...(platform === "windows" ? { dataDirectory: `${kind}-webview` } : {}),
+      ...(platform === "linux" ? { decorations: await getTitleBarVisibility() } : {}),
+      title,
+      ...geometry,
+      resizable: true,
+      center: true,
+      hiddenTitle: true,
+      titleBarStyle: "overlay",
+    });
+  } catch (error) {
+    logger.warn(`[App] Failed to open ${kind} window:`, error);
+    getStore().setMenuInfo(`${title}: ${errorToString(error)}`, "warn");
+  }
 }
 
 function isPlaylistLikePath(path: string): boolean {
@@ -484,15 +533,59 @@ export default function App() {
   const viewMode = useAppStore((s) => s.viewMode);
   const verifyCatchupAfterScan = useAppStore((s) => s.verifyCatchupAfterScan);
   const scanState = useAppStore((s) => s.scanState);
+  const archiveProbeGeneration = useAppStore((s) => s.archiveProbeGeneration);
+  const scanRunToken = useAppStore((s) => s.scanRunToken);
   const playIntentActive = useAppStore((s) => s.playIntentActive);
   const castActive = useAppStore((s) => s.castActive);
   const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
+  const externalLaunchPendingCount = useAppStore((s) => s.externalLaunchPendingCount);
   const verifyCatchupScanStartedRef = useRef(false);
+  const [postScanVerifyFailure, setPostScanVerifyFailure] = useState<{
+    expectedGeneration: number;
+    expectedScanToken: number;
+    attempts: number;
+    message: string;
+  } | null>(null);
   useDispatcharrStatsPush();
+
+  useEffect(() => {
+    setPostScanVerifyFailure((prev) =>
+      prev &&
+      prev.expectedGeneration === archiveProbeGeneration &&
+      prev.expectedScanToken === scanRunToken &&
+      !isScanActive(scanState)
+        ? prev
+        : null,
+    );
+  }, [archiveProbeGeneration, scanRunToken, scanState]);
+
+  const startPostScanVerification = useCallback(
+    (expectedGeneration: number, expectedScanToken: number, attempts = 0) => {
+      setPostScanVerifyFailure(null);
+      void runVerifyAllArchives(expectedGeneration, expectedScanToken).then((outcome) => {
+        if (!outcome.ok) {
+          const latest = getStore();
+          if (
+            latest.archiveProbeGeneration === expectedGeneration &&
+            latest.scanRunToken === expectedScanToken &&
+            !isScanActive(latest.scanState)
+          ) {
+            setPostScanVerifyFailure({
+              expectedGeneration,
+              expectedScanToken,
+              attempts,
+              message: errorToString(outcome.error),
+            });
+          }
+        }
+      });
+    },
+    [],
+  );
 
   // Opt-in "Scan + Verify Catch-up": run the verification pass once the scan
   // finishes; a cancelled or reset scan drops the request. Also re-check when
-  // sample capture releases a single-connection provider.
+  // sample capture or a pending external-player launch releases a single-connection provider.
   useEffect(() => {
     if (!verifyCatchupAfterScan) {
       verifyCatchupScanStartedRef.current = false;
@@ -501,13 +594,13 @@ export default function App() {
     if (!verifyCatchupScanStartedRef.current) return;
     if (scanState === "complete") {
       if (
-        (playIntentActive || castActive || sampleCaptureActive) &&
+        (playIntentActive || castActive || sampleCaptureActive || externalLaunchPendingCount > 0) &&
         isSingleConnectionPlaylist(playlist)
       ) {
         return;
       }
       const current = getStore();
-      void runVerifyAllArchives(current.archiveProbeGeneration, current.scanRunToken);
+      startPostScanVerification(current.archiveProbeGeneration, current.scanRunToken, 0);
     } else if (scanState === "idle" || scanState === "cancelled") {
       getStore().setVerifyCatchupAfterScan(false);
     }
@@ -517,7 +610,9 @@ export default function App() {
     playIntentActive,
     castActive,
     sampleCaptureActive,
+    externalLaunchPendingCount,
     playlist,
+    startPostScanVerification,
   ]);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const showReportPanel = useAppStore((s) => s.showReportPanel);
@@ -584,6 +679,7 @@ export default function App() {
     failPendingCommands,
     prepareExternalPlayback,
     checkNativeCastActiveForConnection,
+    getPlaybackActionToken,
     streamPlayer,
     baseChromecast,
   } = useLazyPlayback(playlistSourceIdentity, {
@@ -642,6 +738,12 @@ export default function App() {
   // scans even while a cast is live. Stash the device every time we cast so
   // redirect attempts can fall back to it instead of giving up.
   const lastCastDeviceRef = useRef<ChromecastDevice | null>(null);
+  const pendingCastCountRef = useRef(0);
+  const [castPendingCount, setCastPendingCount] = useState(0);
+  const baseChromecastRef = useRef(baseChromecast);
+  useEffect(() => {
+    baseChromecastRef.current = baseChromecast;
+  }, [baseChromecast]);
   const baseCastFn = baseChromecast.cast;
   const wrappedCast = useCallback<UseChromecastResult["cast"]>(
     async (device, request) => {
@@ -649,12 +751,27 @@ export default function App() {
         throw new Error(t("app.playback.blockedByArchiveVerification"));
       }
       lastCastDeviceRef.current = device;
+      const nextCount = pendingCastCountRef.current + 1;
+      pendingCastCountRef.current = nextCount;
+      setCastPendingCount(nextCount);
       getStore().setCastActive(true);
+      let castError: unknown = null;
+      let failed = false;
       try {
         await baseCastFn(device, request);
-      } catch (error) {
-        getStore().setCastActive(false);
-        throw error;
+      } catch (err) {
+        failed = true;
+        castError = err;
+      }
+      const remaining = Math.max(0, pendingCastCountRef.current - 1);
+      pendingCastCountRef.current = remaining;
+      setCastPendingCount(remaining);
+      const receiverOccupied =
+        baseChromecastRef.current.hasActiveSession?.() ??
+        isCastSessionActive(baseChromecastRef.current.session);
+      getStore().setCastActive(remaining > 0 || receiverOccupied);
+      if (failed) {
+        throw castError;
       }
     },
     [baseCastFn],
@@ -683,8 +800,8 @@ export default function App() {
   }, [isCasting, setArchiveSession, streamPlayer.archiveSession]);
 
   useEffect(() => {
-    getStore().setCastActive(isCasting);
-  }, [isCasting]);
+    getStore().setCastActive(isCasting || castPendingCount > 0);
+  }, [isCasting, castPendingCount]);
 
   const { settings, save: saveSettings, applyExternal: applyExternalSettings } = useSettings();
   const {
@@ -1198,7 +1315,13 @@ export default function App() {
         );
         return false;
       }
-      const currentChannelSearch = normalizeSourceFilter(finalState.channelSearch);
+      const appliedChannelSearch = normalizeSourceFilter(finalState.lastAppliedSourceFilter);
+      const draftChannelSearch = normalizeSourceFilter(finalState.channelSearch);
+      if (draftChannelSearch !== appliedChannelSearch) {
+        getStore().setScanInputError(t("filters.applyHint"));
+        return false;
+      }
+      const currentChannelSearch = appliedChannelSearch;
       const currentGroupFilter = finalState.groupFilter;
       const currentSettings = finalState.settings;
 
@@ -1379,57 +1502,11 @@ export default function App() {
   }, []);
 
   const handleOpenSettings = useCallback(async () => {
-    const WebviewWindow = await loadWebviewWindow();
-    const existing = await WebviewWindow.getByLabel("settings");
-    if (existing) {
-      await restoreAndFocusWindow(existing);
-      return;
-    }
-    const devUrl = "http://localhost:1420";
-    const baseUrl = import.meta.env.DEV ? devUrl : window.location.origin;
-    new WebviewWindow("settings", {
-      url: `${baseUrl}?window=settings`,
-      ...(platform === "windows" ? { dataDirectory: "settings-webview" } : {}),
-      ...(platform === "linux" ? { decorations: await getTitleBarVisibility() } : {}),
-      title: t("app.windows.settings"),
-      width: 620,
-      height: 680,
-      minWidth: 520,
-      minHeight: 400,
-      resizable: true,
-      minimizable: false,
-      maximizable: false,
-      center: true,
-      hiddenTitle: true,
-      titleBarStyle: "overlay",
-    });
+    await openSecondaryWindow("settings", platform);
   }, [platform]);
 
   const handleOpenLog = useCallback(async () => {
-    const WebviewWindow = await loadWebviewWindow();
-    const existing = await WebviewWindow.getByLabel("log");
-    if (existing) {
-      await restoreAndFocusWindow(existing);
-      return;
-    }
-    const devUrl = "http://localhost:1420";
-    const baseUrl = import.meta.env.DEV ? devUrl : window.location.origin;
-    new WebviewWindow("log", {
-      url: `${baseUrl}?window=log`,
-      ...(platform === "windows" ? { dataDirectory: "log-webview" } : {}),
-      ...(platform === "linux" ? { decorations: await getTitleBarVisibility() } : {}),
-      title: t("app.windows.log"),
-      width: 900,
-      height: 600,
-      minWidth: 500,
-      minHeight: 300,
-      resizable: true,
-      minimizable: true,
-      maximizable: true,
-      center: true,
-      hiddenTitle: true,
-      titleBarStyle: "overlay",
-    });
+    await openSecondaryWindow("log", platform);
   }, [platform]);
 
   const handleToggleReport = useCallback(() => {
@@ -1446,6 +1523,7 @@ export default function App() {
   }, [stopStream]);
 
   const handleCastStart = useCallback(() => {
+    const capturedSourceGen = getStore().playlistSourceGeneration;
     const archiveSession = streamPlayer.archiveSession;
     const liveChannel =
       archiveSession || playbackChannelIndex == null
@@ -1453,19 +1531,34 @@ export default function App() {
         : selectResultByIndex(getStore(), playbackChannelIndex);
     getStore().setPlayIntentActive(false);
     stopStream({ preserveArchiveSession: true });
+    // Capture token AFTER stopStream so any subsequent source switch or newer
+    // playback action discards this rollback closure.
+    const capturedActionToken = getPlaybackActionToken();
+    const canRollback = () =>
+      getStore().playlistSourceGeneration === capturedSourceGen &&
+      getPlaybackActionToken() === capturedActionToken;
     if (archiveSession) {
       return () => {
+        if (!canRollback()) return;
         getStore().setPlayIntentActive(true);
         resumeArchive(archiveSession);
       };
     }
     if (liveChannel) {
       return () => {
+        if (!canRollback()) return;
         getStore().setPlayIntentActive(true);
         playStream(liveChannel);
       };
     }
-  }, [playStream, playbackChannelIndex, resumeArchive, stopStream, streamPlayer.archiveSession]);
+  }, [
+    getPlaybackActionToken,
+    playStream,
+    playbackChannelIndex,
+    resumeArchive,
+    stopStream,
+    streamPlayer.archiveSession,
+  ]);
 
   const handleOpenExternal = useCallback(
     async (result: ChannelResult) => {
@@ -2137,11 +2230,86 @@ export default function App() {
           </div>
 
           <StatsPanel />
+          {postScanVerifyFailure && (
+            <div
+              className="flex items-center justify-between gap-2 px-4 py-2 border-t border-red-500/20 bg-red-500/10 text-[12px] text-red-400"
+              title={postScanVerifyFailure.message}
+            >
+              <span>
+                {t("toolbar.verify.label")}: {t("app.errorBoundary.title")}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (postScanVerifyFailure.attempts >= 1) {
+                    window.location.reload();
+                    return;
+                  }
+                  const latest = getStore();
+                  if (
+                    latest.archiveProbeGeneration !== postScanVerifyFailure.expectedGeneration ||
+                    latest.scanRunToken !== postScanVerifyFailure.expectedScanToken ||
+                    isScanActive(latest.scanState)
+                  ) {
+                    setPostScanVerifyFailure(null);
+                    return;
+                  }
+                  startPostScanVerification(
+                    postScanVerifyFailure.expectedGeneration,
+                    postScanVerifyFailure.expectedScanToken,
+                    postScanVerifyFailure.attempts + 1,
+                  );
+                }}
+                className="px-2.5 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+              >
+                {postScanVerifyFailure.attempts >= 1
+                  ? t("banners.providerDown.reload")
+                  : t("app.errorBoundary.tryAgain")}
+              </button>
+            </div>
+          )}
           {archiveVerifyRunActive && (
             <LazyFeature
               key="ArchiveVerifyBar"
               loader={archiveVerifyBarLazy}
               featureName="ArchiveVerifyBar"
+              suspenseFallback={
+                <div className="flex items-center justify-between gap-3 px-4 py-2 border-t border-border-app bg-panel-subtle glass-material text-[12px]">
+                  <span className="font-medium text-violet-300">{t("toolbar.verify.label")}</span>
+                  <button
+                    type="button"
+                    onClick={cancelArchiveVerificationBridge}
+                    className="shrink-0 rounded-md border border-border-app bg-btn px-2 py-0.5 text-[11px] text-text-primary hover:bg-btn-hover transition-colors"
+                  >
+                    {t("common.cancel")}
+                  </button>
+                </div>
+              }
+              errorFallback={(retry, _err, { attempt, reload }) => (
+                <div className="flex items-center justify-between gap-3 px-4 py-2 border-t border-red-500/20 bg-red-500/10 text-[12px] text-red-400">
+                  <span>
+                    {t("toolbar.verify.label")}: {t("app.errorBoundary.title")}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={attempt > 0 ? reload : retry}
+                      className="px-2.5 py-0.5 text-[11px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+                    >
+                      {attempt > 0
+                        ? t("banners.providerDown.reload")
+                        : t("app.errorBoundary.tryAgain")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cancelArchiveVerificationBridge}
+                      className="shrink-0 rounded-md border border-border-app bg-btn px-2 py-0.5 text-[11px] text-text-primary hover:bg-btn-hover transition-colors"
+                    >
+                      {t("common.cancel")}
+                    </button>
+                  </div>
+                </div>
+              )}
               componentProps={EMPTY_COMPONENT_PROPS}
             />
           )}

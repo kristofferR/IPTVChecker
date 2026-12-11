@@ -3,6 +3,7 @@ import {
   type DispatcharrModule,
   getLoadedDispatcharrModule,
   loadDispatcharrModule,
+  subscribeDispatcharrModule,
 } from "../lib/dispatcharrMeta";
 import { logger } from "../lib/logger";
 
@@ -16,6 +17,9 @@ export interface DispatcharrModuleState {
 /**
  * Dynamically loads `src/lib/dispatcharr` only when `active` is true, exposing
  * loading/failure state and an explicit `retry` trigger for UI recovery.
+ * Active consumers also subscribe to shared module-load notifications so a
+ * retry in one surface (e.g. Toolbar) immediately refreshes sibling consumers
+ * (e.g. StatsPanel) without inactive consumers ever requesting the module.
  */
 export function useDispatcharrModuleState(
   active: boolean,
@@ -37,11 +41,20 @@ export function useDispatcharrModuleState(
       setError(null);
       return;
     }
-    const cached = getLoadedDispatcharrModule();
-    if (cached) {
-      setMod(cached);
-      setError(null);
-      return;
+    const syncLoaded = () => {
+      const cached = getLoadedDispatcharrModule();
+      if (cached) {
+        setMod(cached);
+        setError(null);
+        return true;
+      }
+      return false;
+    };
+    const unsubscribe = subscribeDispatcharrModule(() => {
+      syncLoaded();
+    });
+    if (syncLoaded()) {
+      return unsubscribe;
     }
     let cancelled = false;
     setError(null);
@@ -60,6 +73,7 @@ export function useDispatcharrModuleState(
       });
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [active, loader, attempt]);
 

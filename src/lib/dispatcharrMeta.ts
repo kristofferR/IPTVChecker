@@ -260,8 +260,11 @@ export function isDispatcharrPlaceholderFast(result: Pick<ChannelResult, "extinf
   if (!result.extinf_line.includes("x-dispatcharr-empty")) return false;
   const loaded = getLoadedDispatcharrModule();
   if (loaded) return loaded.isDispatcharrPlaceholder(result);
+  // Match the full parser's first-match semantics so duplicate flags like
+  // `x-dispatcharr-empty="0" x-dispatcharr-empty="1"` keep the first value.
+  const emptyMatch = /(?:^|\s)x-dispatcharr-empty="((?:\\.|[^"\\])*)"/.exec(result.extinf_line);
+  if (emptyMatch?.[1].replace(/\\(.)/g, "$1") !== "1") return false;
   return (
-    /(?:^|\s)x-dispatcharr-empty="1"/.test(result.extinf_line) &&
     /(?:^|\s)x-dispatcharr-channel-id="\d+"/.test(result.extinf_line) &&
     /(?:^|\s)x-dispatcharr-stream-id="\d+"/.test(result.extinf_line)
   );
@@ -271,9 +274,17 @@ export type DispatcharrModule = typeof import("./dispatcharr");
 
 let loadedDispatcharrModule: DispatcharrModule | null = null;
 let dispatcharrModulePromise: Promise<DispatcharrModule> | null = null;
+const dispatcharrModuleListeners = new Set<() => void>();
 
 export function getLoadedDispatcharrModule(): DispatcharrModule | null {
   return loadedDispatcharrModule;
+}
+
+export function subscribeDispatcharrModule(listener: () => void): () => void {
+  dispatcharrModuleListeners.add(listener);
+  return () => {
+    dispatcharrModuleListeners.delete(listener);
+  };
 }
 
 export function loadDispatcharrModule(): Promise<DispatcharrModule> {
@@ -282,6 +293,9 @@ export function loadDispatcharrModule(): Promise<DispatcharrModule> {
     dispatcharrModulePromise = import("./dispatcharr")
       .then((mod) => {
         loadedDispatcharrModule = mod;
+        for (const listener of dispatcharrModuleListeners) {
+          listener();
+        }
         return mod;
       })
       .catch((error) => {

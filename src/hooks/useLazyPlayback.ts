@@ -159,7 +159,7 @@ export function useLazyPlayback(
       if (next) {
         getCastReadiness().syncFromRuntime(
           next.chromecast.session,
-          Boolean(next.chromecast.statusSynced),
+          Boolean(next.chromecast.statusSynced && next.chromecast.statusListenerActive),
         );
         const pending = pendingStartRef.current;
         if (pending) {
@@ -479,7 +479,12 @@ export function useLazyPlayback(
       return;
     }
     activate();
-    await getCastQueue().enqueueRefreshDevices();
+    try {
+      await getCastQueue().enqueueRefreshDevices();
+    } catch {
+      // Device discovery is best-effort; runtime load errors are already
+      // surfaced via playbackError, so avoid unhandled promise rejections.
+    }
   }, [activate, getCastQueue]);
 
   const cast = useCallback(
@@ -552,7 +557,9 @@ export function useLazyPlayback(
     useCallback(async (): Promise<ConnectionCastCheckOutcome> => {
       const capturedGen = useAppStore.getState().playlistSourceGeneration;
       const capturedEpoch = sourceEpochRef.current;
-      const hasSyncedListener = runtimeRef.current?.chromecast.statusSynced === true;
+      const hasSyncedListener =
+        runtimeRef.current?.chromecast.statusSynced === true &&
+        runtimeRef.current?.chromecast.statusListenerActive === true;
       return getCastReadiness().checkActiveForConnection({
         getCastStatus: getCastStatusFn,
         isStillCurrent: () =>
@@ -561,6 +568,17 @@ export function useLazyPlayback(
         forceFreshProbe: !hasSyncedListener,
       });
     }, [getCastReadiness, getCastStatusFn]);
+
+  const getPlaybackActionToken = useCallback(() => playActionTokenRef.current, []);
+
+  const hasActiveCastSession = useCallback(() => {
+    const live = runtimeRef.current?.chromecast;
+    if (!live) return false;
+    if (live.hasActiveSession) return live.hasActiveSession();
+    return Boolean(
+      live.session && live.session.state !== "stopped" && live.session.state !== "error",
+    );
+  }, []);
 
   const livePlayer = runtime?.streamPlayer ?? null;
   const isPendingSwitch =
@@ -619,11 +637,13 @@ export function useLazyPlayback(
       session: liveCast?.session ?? null,
       error: liveCast?.error ?? null,
       statusSynced: liveCast?.statusSynced ?? false,
+      statusListenerActive: liveCast?.statusListenerActive ?? false,
+      hasActiveSession: hasActiveCastSession,
       refreshDevices,
       cast,
       stop: stopCast,
     }),
-    [liveCast, refreshDevices, cast, stopCast],
+    [liveCast, hasActiveCastSession, refreshDevices, cast, stopCast],
   );
 
   return {
@@ -634,6 +654,7 @@ export function useLazyPlayback(
     failPendingCommands,
     prepareExternalPlayback,
     checkNativeCastActiveForConnection,
+    getPlaybackActionToken,
     streamPlayer,
     baseChromecast,
   };

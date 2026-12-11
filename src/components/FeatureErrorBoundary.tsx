@@ -7,6 +7,8 @@ import {
   type LazyExoticComponent,
   type ReactNode,
   Suspense,
+  useCallback,
+  useState,
 } from "react";
 import { t } from "../i18n";
 import type { RetryableLazy } from "../lib/lazyWithRetry";
@@ -151,68 +153,69 @@ interface LazyFeatureState<T extends AnyComponent> {
  * failure offers full-page reload recovery for webviews that cache failed ESM
  * module URLs.
  */
-export class LazyFeature<T extends AnyComponent> extends Component<
-  LazyFeatureProps<T>,
-  LazyFeatureState<T>
-> {
-  constructor(props: LazyFeatureProps<T>) {
-    super(props);
-    this.state = {
-      loader: props.loader,
-      Component: props.loader.getComponent(),
+export function LazyFeature<T extends AnyComponent>({
+  loader,
+  componentProps,
+  featureName,
+  suspenseFallback,
+  errorFallback,
+  silent,
+  onError,
+  onReload,
+}: LazyFeatureProps<T>) {
+  const [state, setState] = useState<LazyFeatureState<T>>(() => ({
+    loader,
+    Component: loader.getComponent(),
+    attempt: 0,
+  }));
+
+  if (state.loader !== loader) {
+    setState({
+      loader,
+      Component: loader.getComponent(),
       attempt: 0,
-    };
+    });
   }
 
-  static getDerivedStateFromProps<TComp extends AnyComponent>(
-    props: LazyFeatureProps<TComp>,
-    state: LazyFeatureState<TComp>,
-  ): LazyFeatureState<TComp> | null {
-    if (props.loader !== state.loader) {
-      return {
-        loader: props.loader,
-        Component: props.loader.getComponent(),
-        attempt: 0,
-      };
-    }
-    return null;
-  }
+  const activeComponent = state.loader === loader ? state.Component : loader.getComponent();
+  const activeAttempt = state.loader === loader ? state.attempt : 0;
 
-  private handleReload = () => {
-    if (this.props.onReload) {
-      this.props.onReload();
+  const handleReload = useCallback(() => {
+    if (onReload) {
+      onReload();
     } else {
       window.location.reload();
     }
-  };
+  }, [onReload]);
 
-  private handleRetry = (): boolean => {
-    if (this.state.attempt >= 1) {
-      this.handleReload();
+  const handleRetry = useCallback((): boolean => {
+    if (activeAttempt >= 1) {
+      handleReload();
       return false;
     }
-    const next = this.props.loader.reset();
-    this.setState((prev) => ({ Component: next, attempt: prev.attempt + 1 }));
+    const next = loader.reset();
+    setState((prev) => ({
+      loader,
+      Component: next,
+      attempt: prev.loader === loader ? prev.attempt + 1 : 1,
+    }));
     return true;
-  };
+  }, [activeAttempt, handleReload, loader]);
 
-  render() {
-    const { Component: LazyComponent, attempt } = this.state;
-    return (
-      <FeatureErrorBoundary
-        key={this.props.featureName}
-        featureName={this.props.featureName}
-        silent={this.props.silent}
-        attempt={attempt}
-        fallback={this.props.errorFallback}
-        onError={this.props.onError}
-        onRetry={this.handleRetry}
-        onReload={this.handleReload}
-      >
-        <Suspense fallback={this.props.suspenseFallback ?? null}>
-          {createElement(LazyComponent, { ...this.props.componentProps, key: attempt })}
-        </Suspense>
-      </FeatureErrorBoundary>
-    );
-  }
+  return (
+    <FeatureErrorBoundary
+      key={featureName}
+      featureName={featureName}
+      silent={silent}
+      attempt={activeAttempt}
+      fallback={errorFallback}
+      onError={onError}
+      onRetry={handleRetry}
+      onReload={handleReload}
+    >
+      <Suspense fallback={suspenseFallback ?? null}>
+        {createElement(activeComponent, { ...componentProps, key: activeAttempt })}
+      </Suspense>
+    </FeatureErrorBoundary>
+  );
 }

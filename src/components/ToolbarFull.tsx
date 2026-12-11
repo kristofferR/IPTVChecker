@@ -43,6 +43,7 @@ import {
   hasDispatcharrSource,
   isDispatcharrPreview,
 } from "../lib/dispatcharrMeta";
+import { errorToString } from "../lib/errors";
 import { defaultExportScope, type ExportScope } from "../lib/exportScope";
 import {
   CATCHUP_VERDICT_FILTERS,
@@ -52,6 +53,7 @@ import {
 } from "../lib/filters";
 import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { measureUiPerf } from "../lib/perf";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { validateSourceFilterPattern } from "../lib/sourceFilter";
 import type { ChannelResult } from "../lib/types";
 import { useAppStore } from "../store";
@@ -106,7 +108,7 @@ async function runVerifyArchives(
   mode: ArchiveVerifyMode,
   expectedGeneration: number,
   expectedScanToken: number,
-): Promise<void> {
+): Promise<{ ok: true } | { ok: false; error: unknown }> {
   try {
     const { verifyArchives } = await import("../lib/archiveVerifyRun");
     const state = useAppStore.getState();
@@ -114,11 +116,13 @@ async function runVerifyArchives(
       state.archiveProbeGeneration !== expectedGeneration ||
       state.scanRunToken !== expectedScanToken
     ) {
-      return;
+      return { ok: true };
     }
     await verifyArchives(targets, mode, expectedGeneration, expectedScanToken);
+    return { ok: true };
   } catch (error) {
     console.warn("[Toolbar] Failed to load archive verification module:", error);
+    return { ok: false, error };
   }
 }
 
@@ -192,6 +196,10 @@ const ToolbarFull = memo(function ToolbarFull({
   const archiveVerifyRun = useAppStore((s) => s.archiveVerifyRun);
   const archiveGuideTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
   const archiveProbeRunning = useAppStore((s) => s.runningArchiveProbeCount > 0);
+  const archiveProbeGeneration = useAppStore((s) => s.archiveProbeGeneration);
+  const scanRunToken = useAppStore((s) => s.scanRunToken);
+  const externalLaunchPendingCount = useAppStore((s) => s.externalLaunchPendingCount);
+  const singleConnectionPlaylist = useAppStore((s) => isSingleConnectionPlaylist(s.playlist));
   const archiveProbes = useAppStore((s) => s.archiveProbes);
   const resultChunks = useAppStore((s) => s.resultChunks);
   const resultCount = useAppStore((s) => s.resultCount);
@@ -227,6 +235,24 @@ const ToolbarFull = memo(function ToolbarFull({
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [verifyMode, setVerifyMode] = useState<ArchiveVerifyMode>(readArchiveVerifyMode);
   const [verifyScope, setVerifyScope] = useState<ExportScope>("all");
+  const [verifyLoadFailure, setVerifyLoadFailure] = useState<{
+    scope: ExportScope;
+    mode: ArchiveVerifyMode;
+    expectedGeneration: number;
+    expectedScanToken: number;
+    attempts: number;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setVerifyLoadFailure((prev) =>
+      prev &&
+      prev.expectedGeneration === archiveProbeGeneration &&
+      prev.expectedScanToken === scanRunToken
+        ? prev
+        : null,
+    );
+  }, [archiveProbeGeneration, scanRunToken]);
 
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   const playlistSourceGeneration = useAppStore((s) => s.playlistSourceGeneration);
@@ -272,11 +298,15 @@ const ToolbarFull = memo(function ToolbarFull({
     (groupFilter !== "" && groupFilter !== "all") ||
     (statusFilter !== "" && statusFilter !== "all");
 
+  const dispatcharrPending = hasDispatcharr && !dispatcharrView;
   // Defer O(N) filtered/Dispatcharr row materialization until either Verify or Export
   // menu is open, so active scan flushes do zero redundant filtering in Toolbar.
   const scopeMenusOpen = verifyMenuVisible || exportMenuOpen;
   const filteredExportResults = useMemo(() => {
     if (!scopeMenusOpen) {
+      return null;
+    }
+    if (dispatcharrPending) {
       return null;
     }
     if (!dispatcharrView && !hasActiveFilter) {
@@ -309,6 +339,7 @@ const ToolbarFull = memo(function ToolbarFull({
     );
   }, [
     scopeMenusOpen,
+    dispatcharrPending,
     resultChunks,
     resultCount,
     hasActiveFilter,
@@ -397,8 +428,8 @@ const ToolbarFull = memo(function ToolbarFull({
         if (result && hasArchive(result)) selectedCatchup += 1;
       }
     }
-    let filteredCatchup = catchupChannelCount;
-    if (filteredExportResults) {
+    let filteredCatchup = dispatcharrPending ? 0 : catchupChannelCount;
+    if (!dispatcharrPending && filteredExportResults) {
       filteredCatchup = 0;
       for (let i = 0; i < filteredExportResults.length; i += 1) {
         if (hasArchive(filteredExportResults[i])) filteredCatchup += 1;
@@ -411,28 +442,22 @@ const ToolbarFull = memo(function ToolbarFull({
     };
   }, [
     verifyMenuVisible,
+    dispatcharrPending,
     catchupChannelCount,
     filteredExportResults,
     resultChunks,
     resultPositions,
     selectedIndices,
   ]);
-  const startVerification = () => {
-    setVerifyMenuVisible(false);
-    const { archiveProbeGeneration: expectedGeneration, scanRunToken: expectedScanToken } =
-      useAppStore.getState();
-    if (verifyScope === "all") {
-      void runVerifyArchives(resultChunks, verifyMode, expectedGeneration, expectedScanToken);
-      return;
+  const resolveVerifyTargets = (
+    scope: ExportScope,
+  ): Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0] | null => {
+    if (scope === "all") {
+      return resultChunks;
     }
-    if (verifyScope === "filtered") {
-      void runVerifyArchives(
-        filteredExportResults ?? resultChunks,
-        verifyMode,
-        expectedGeneration,
-        expectedScanToken,
-      );
-      return;
+    if (scope === "filtered") {
+      if (dispatcharrPending) return null;
+      return filteredExportResults ?? resultChunks;
     }
     const selected = new Set(selectedIndices);
     const targets: ChannelResult[] = [];
@@ -443,7 +468,44 @@ const ToolbarFull = memo(function ToolbarFull({
         if (selected.has(result.index)) targets.push(result);
       }
     }
-    void runVerifyArchives(targets, verifyMode, expectedGeneration, expectedScanToken);
+    return targets;
+  };
+  const launchVerification = (
+    scope: ExportScope,
+    mode: ArchiveVerifyMode,
+    expectedGeneration: number,
+    expectedScanToken: number,
+    attempts = 0,
+  ) => {
+    const targets = resolveVerifyTargets(scope);
+    if (!targets) return;
+    setVerifyLoadFailure(null);
+    void runVerifyArchives(targets, mode, expectedGeneration, expectedScanToken).then((outcome) => {
+      if (!outcome.ok) {
+        const latest = useAppStore.getState();
+        if (
+          latest.archiveProbeGeneration === expectedGeneration &&
+          latest.scanRunToken === expectedScanToken
+        ) {
+          setVerifyLoadFailure({
+            scope,
+            mode,
+            expectedGeneration,
+            expectedScanToken,
+            attempts,
+            message: errorToString(outcome.error),
+          });
+        }
+      }
+    });
+  };
+  const startVerification = () => {
+    if (verifyDisabledReason !== null) return;
+    if (verifyScope === "filtered" && dispatcharrPending) return;
+    setVerifyMenuVisible(false);
+    const { archiveProbeGeneration: expectedGeneration, scanRunToken: expectedScanToken } =
+      useAppStore.getState();
+    launchVerification(verifyScope, verifyMode, expectedGeneration, expectedScanToken, 0);
   };
 
   // The table already expands a selected channel to its streams (and keeps a
@@ -723,7 +785,9 @@ const ToolbarFull = memo(function ToolbarFull({
       ? t("toolbar.verify.busyScanning")
       : archiveGuideTestRunning || archiveProbeRunning
         ? t("toolbar.verify.busyOtherTest")
-        : null;
+        : externalLaunchPendingCount > 0 && singleConnectionPlaylist
+          ? t("report.catchup.stopPlaybackFirst")
+          : null;
   const canSavePlaylist =
     hasPlaylist && currentSourceDescriptor !== null && currentSourceDescriptor.kind !== "stalker";
   const statusLabel = (value: string, label: string) =>
@@ -1098,42 +1162,67 @@ const ToolbarFull = memo(function ToolbarFull({
                         ["filtered", "toolbar.verify.scopeFiltered"],
                         ["selected", "toolbar.verify.scopeSelected"],
                       ] as const
-                    ).map(([value, label]) => (
-                      <button
-                        key={value}
-                        type="button"
-                        aria-pressed={verifyScope === value}
-                        onClick={() => setVerifyScope(value)}
-                        disabled={verifyScopeCounts[value] === 0}
-                        className="flex w-full items-center gap-2 px-3 py-1.5 text-start hover:bg-btn-hover disabled:opacity-40 disabled:pointer-events-none"
-                      >
-                        <span
-                          className={`h-3 w-3 rounded-full border ${
-                            verifyScope === value
-                              ? "border-violet-400 bg-violet-500 ring-2 ring-inset ring-dropdown"
-                              : "border-text-tertiary"
-                          }`}
-                        />
-                        <span className="flex-1">{t(label)}</span>
-                        <span className="text-[11px] tabular-nums text-text-tertiary">
-                          {value === verifyScope &&
-                          verifyMode === "quick" &&
-                          verifyScopeCounts[value] > 0
-                            ? t("toolbar.verify.countWithEstimate", {
-                                count: verifyScopeCounts[value],
-                                minutes: formatCount(
-                                  Math.max(1, Math.round(verifyScopeCounts[value] / 60)),
-                                ),
-                              })
-                            : formatCount(verifyScopeCounts[value])}
-                        </span>
-                      </button>
-                    ))}
+                    ).map(([value, label]) => {
+                      const filteredUnavailable = value === "filtered" && dispatcharrPending;
+                      return (
+                        <div key={value} className="flex items-center">
+                          <button
+                            type="button"
+                            aria-pressed={verifyScope === value}
+                            onClick={() => setVerifyScope(value)}
+                            disabled={verifyScopeCounts[value] === 0 || filteredUnavailable}
+                            className="flex flex-1 items-center gap-2 px-3 py-1.5 text-start hover:bg-btn-hover disabled:opacity-40 disabled:pointer-events-none"
+                          >
+                            <span
+                              className={`h-3 w-3 rounded-full border ${
+                                verifyScope === value
+                                  ? "border-violet-400 bg-violet-500 ring-2 ring-inset ring-dropdown"
+                                  : "border-text-tertiary"
+                              }`}
+                            />
+                            <span className="flex-1">{t(label)}</span>
+                            <span className="text-[11px] tabular-nums text-text-tertiary">
+                              {filteredUnavailable
+                                ? dispatcharrError
+                                  ? t("app.errorBoundary.title")
+                                  : t("common.loading")
+                                : value === verifyScope &&
+                                    verifyMode === "quick" &&
+                                    verifyScopeCounts[value] > 0
+                                  ? t("toolbar.verify.countWithEstimate", {
+                                      count: verifyScopeCounts[value],
+                                      minutes: formatCount(
+                                        Math.max(1, Math.round(verifyScopeCounts[value] / 60)),
+                                      ),
+                                    })
+                                  : formatCount(verifyScopeCounts[value])}
+                            </span>
+                          </button>
+                          {filteredUnavailable && dispatcharrError !== null && (
+                            <button
+                              type="button"
+                              onClick={retryDispatcharrMod}
+                              className="me-2 shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-blue-500 transition-colors"
+                            >
+                              {t("app.errorBoundary.tryAgain")}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {verifyDisabledReason !== null && (
+                      <p className="px-3 pt-1 text-[11px] text-amber-400">{verifyDisabledReason}</p>
+                    )}
                     <div className="px-2 pt-2 pb-1">
                       <button
                         type="button"
                         onClick={startVerification}
-                        disabled={verifyScopeCounts[verifyScope] === 0}
+                        disabled={
+                          verifyDisabledReason !== null ||
+                          verifyScopeCounts[verifyScope] === 0 ||
+                          (verifyScope === "filtered" && dispatcharrPending)
+                        }
+                        title={verifyDisabledReason ?? undefined}
                         className="w-full rounded-md bg-violet-600 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-violet-500 transition-colors disabled:opacity-40 disabled:pointer-events-none"
                       >
                         {t("toolbar.verify.start", { count: verifyScopeCounts[verifyScope] })}
@@ -1143,6 +1232,48 @@ const ToolbarFull = memo(function ToolbarFull({
                   document.body,
                 )}
             </div>
+            {verifyLoadFailure && (
+              <div
+                className="flex items-center gap-1.5 text-[12px] text-red-400"
+                data-no-window-drag
+                title={verifyLoadFailure.message}
+              >
+                <span>{t("app.errorBoundary.title")}</span>
+                <button
+                  type="button"
+                  disabled={
+                    verifyDisabledReason !== null ||
+                    (verifyLoadFailure.scope === "filtered" && dispatcharrPending)
+                  }
+                  onClick={() => {
+                    if (verifyLoadFailure.attempts >= 1) {
+                      window.location.reload();
+                      return;
+                    }
+                    const latest = useAppStore.getState();
+                    if (
+                      latest.archiveProbeGeneration !== verifyLoadFailure.expectedGeneration ||
+                      latest.scanRunToken !== verifyLoadFailure.expectedScanToken
+                    ) {
+                      setVerifyLoadFailure(null);
+                      return;
+                    }
+                    launchVerification(
+                      verifyLoadFailure.scope,
+                      verifyLoadFailure.mode,
+                      verifyLoadFailure.expectedGeneration,
+                      verifyLoadFailure.expectedScanToken,
+                      verifyLoadFailure.attempts + 1,
+                    );
+                  }}
+                  className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors disabled:opacity-40"
+                >
+                  {verifyLoadFailure.attempts >= 1
+                    ? t("banners.providerDown.reload")
+                    : t("app.errorBoundary.tryAgain")}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1536,17 +1667,22 @@ const ToolbarFull = memo(function ToolbarFull({
                 key="DispatcharrFindButton"
                 loader={dispatcharrFindButtonLazy}
                 featureName="DispatcharrFindButton"
-                errorFallback={(retry, _err, { attempt, reload }) => (
-                  <button
-                    type="button"
-                    onClick={attempt > 0 ? reload : retry}
-                    className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
-                  >
-                    {attempt > 0
-                      ? t("banners.providerDown.reload")
-                      : t("app.errorBoundary.tryAgain")}
-                  </button>
-                )}
+                errorFallback={(retry, _err, { attempt, reload }) => {
+                  const actionLabel = `${t("dispatcharr.findStreams")} — ${
+                    attempt > 0 ? t("banners.providerDown.reload") : t("app.errorBoundary.tryAgain")
+                  }`;
+                  return (
+                    <button
+                      type="button"
+                      onClick={attempt > 0 ? reload : retry}
+                      aria-label={actionLabel}
+                      title={actionLabel}
+                      className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+                    >
+                      {actionLabel}
+                    </button>
+                  );
+                }}
                 componentProps={{ view: dispatcharrView }}
               />
               {visibleDispatcharrPrimaries && (
@@ -1554,18 +1690,27 @@ const ToolbarFull = memo(function ToolbarFull({
                   key="DispatcharrFixAll"
                   loader={dispatcharrFixAllLazy}
                   featureName="DispatcharrFixAll"
-                  errorFallback={(retry, _err, { attempt, reload }) => (
-                    <button
-                      type="button"
-                      onClick={attempt > 0 ? reload : retry}
-                      disabled={inScanSession}
-                      className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors disabled:opacity-40"
-                    >
-                      {attempt > 0
+                  errorFallback={(retry, _err, { attempt, reload }) => {
+                    const actionLabel = `${t("dispatcharr.fixAll.fixAll", {
+                      count: visibleDispatcharrPrimaries.length,
+                    })} — ${
+                      attempt > 0
                         ? t("banners.providerDown.reload")
-                        : t("app.errorBoundary.tryAgain")}
-                    </button>
-                  )}
+                        : t("app.errorBoundary.tryAgain")
+                    }`;
+                    return (
+                      <button
+                        type="button"
+                        onClick={attempt > 0 ? reload : retry}
+                        disabled={inScanSession}
+                        aria-label={actionLabel}
+                        title={actionLabel}
+                        className="px-2 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors disabled:opacity-40"
+                      >
+                        {actionLabel}
+                      </button>
+                    );
+                  }}
                   componentProps={{
                     view: dispatcharrView,
                     visiblePrimaries: visibleDispatcharrPrimaries,

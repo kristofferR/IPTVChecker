@@ -10,7 +10,7 @@ import {
   loadDispatcharrModule,
   normalizeDispatcharrServer,
 } from "../lib/dispatcharrMeta";
-import { cancelEpgLoads } from "../lib/epgLoader";
+import { cancelEpgLoadsBridge as cancelEpgLoads } from "../lib/epgCancelBridge";
 import { errorToString, formatPlaylistOpenError, formatSourceReloadError } from "../lib/errors";
 import { logger } from "../lib/logger";
 import { clearPlaybackTelemetry } from "../lib/playbackTelemetryBridge";
