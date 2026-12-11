@@ -2,10 +2,13 @@ import { describe, expect, test } from "bun:test";
 import {
   captureVideoFrame,
   computeThumbnailDimensions,
+  enqueueFallbackCapture,
   isLocalhostHttpUrl,
   isSampledRgbaNearlyBlank,
+  type PendingFallbackCapture,
   parseCanvasDataUrl,
 } from "../src/lib/playbackScreenshot";
+import type { ChannelResult } from "../src/lib/types";
 
 describe("playbackScreenshot", () => {
   test("computes thumbnail dimensions bounded to 1280px width", () => {
@@ -114,5 +117,22 @@ describe("playbackScreenshot", () => {
     } finally {
       globalThis.document = origDocument;
     }
+  });
+
+  test("enqueueFallbackCapture deduplicates, orders most-recent-first for LIFO drain, and bounds size", () => {
+    const makeEntry = (index: number): PendingFallbackCapture => ({
+      sourceKey: "src-a",
+      result: { index, url: `https://example.com/${index}.m3u8` } as ChannelResult,
+    });
+    const queue: PendingFallbackCapture[] = [];
+    for (let i = 1; i <= 5; i += 1) {
+      enqueueFallbackCapture(queue, makeEntry(i), 4);
+    }
+    // Cap of 4 drops the oldest entry (1), keeping [2, 3, 4, 5].
+    expect(queue.map((e) => e.result.index)).toEqual([2, 3, 4, 5]);
+    // Re-viewing channel 3 promotes it to the top of the LIFO stack.
+    enqueueFallbackCapture(queue, makeEntry(3), 4);
+    expect(queue.map((e) => e.result.index)).toEqual([2, 4, 5, 3]);
+    expect(queue.pop()?.result.index).toBe(3);
   });
 });

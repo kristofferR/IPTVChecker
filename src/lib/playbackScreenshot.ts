@@ -1,8 +1,39 @@
-import type { ScreenshotFormat } from "./types";
+import type { ChannelResult, ScreenshotFormat } from "./types";
 
 const MAX_THUMBNAIL_WIDTH = 1280;
 const WEBP_QUALITY = 0.85;
 const BLANK_LUMA_THRESHOLD = 8;
+export const MAX_PENDING_FALLBACK_CAPTURES = 25;
+
+export interface PendingFallbackCapture {
+  result: ChannelResult;
+  sourceKey: string;
+}
+
+/**
+ * Adds a channel to the bounded fallback screenshot queue, moving an already-
+ * queued entry for the same source/channel/URL to the top (most recently viewed)
+ * so LIFO draining captures the channel currently on screen first.
+ */
+export function enqueueFallbackCapture(
+  queue: PendingFallbackCapture[],
+  entry: PendingFallbackCapture,
+  maxSize = MAX_PENDING_FALLBACK_CAPTURES,
+): void {
+  const existingIdx = queue.findIndex(
+    (item) =>
+      item.sourceKey === entry.sourceKey &&
+      item.result.index === entry.result.index &&
+      item.result.url === entry.result.url,
+  );
+  if (existingIdx !== -1) {
+    queue.splice(existingIdx, 1);
+  }
+  queue.push(entry);
+  if (queue.length > maxSize) {
+    queue.splice(0, queue.length - maxSize);
+  }
+}
 
 export type PlaybackFrameCaptureResult =
   | { kind: "not_ready" }
