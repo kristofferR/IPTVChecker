@@ -3,17 +3,19 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::commands::player::open_local_media;
 use crate::commands::settings::{
-    ArtifactKind, allowed_artifact_roots, media_cache_root, register_media_root,
-    validate_artifact_path,
+    ArtifactKind, MAX_SCREENSHOT_BYTES, allowed_artifact_roots, media_cache_root,
+    register_media_root, validate_artifact_path,
 };
 use crate::engine::host::Host;
 use crate::engine::proxy_common::parse_byte_range;
@@ -33,6 +35,7 @@ static PREVIEW_TOKEN: LazyLock<String> = LazyLock::new(cast_proxy::generate_toke
 /// keeps it under the same retention and low-space eviction as scan runs.
 const MANUAL_CAPTURE_DIR: &str = "manual-samples";
 const DISPATCHARR_TEARDOWN_RETRIES: u32 = 3;
+static NEXT_TEMP_SCREENSHOT_ID: AtomicU64 = AtomicU64::new(0);
 const CAPTURE_URL_SCHEMES: &[&str] = &[
     "http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "rtp", "udp",
 ];
@@ -179,6 +182,281 @@ pub async fn capture_sample_clip(
         remove_other_channel_clips(&output_dir, &file_name, Path::new(&clip.path));
     }
     Ok(clip)
+}
+
+fn validate_screenshot_payload(
+    format: &str,
+    data_base64: &str,
+) -> Result<(&'static str, Vec<u8>), AppError> {
+    let ext = match format.trim().to_ascii_lowercase().as_str() {
+        "webp" => "webp",
+        "png" => "png",
+        _ => {
+            return Err(AppError::Other(
+                "Unsupported playback screenshot format".to_string(),
+            ));
+        }
+    };
+
+    let max_b64_len = ((MAX_SCREENSHOT_BYTES as usize) / 3 + 2) * 4;
+    if data_base64.is_empty() || data_base64.len() > max_b64_len {
+        return Err(AppError::Other(
+            "Playback screenshot exceeds size limits".to_string(),
+        ));
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64)
+        .map_err(|error| {
+            AppError::Other(format!("Invalid playback screenshot payload: {}", error))
+        })?;
+
+    if bytes.is_empty() || bytes.len() as u64 > MAX_SCREENSHOT_BYTES {
+        return Err(AppError::Other(
+            "Playback screenshot exceeds size limits".to_string(),
+        ));
+    }
+
+    let valid_magic = match ext {
+        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "png" => bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n",
+        _ => false,
+    };
+    if !valid_magic {
+        return Err(AppError::Other(
+            "Playback screenshot payload does not match declared image format".to_string(),
+        ));
+    }
+
+    Ok((ext, bytes))
+}
+
+fn write_playback_screenshot_file(
+    output_dir: &Path,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+    prune_alternate: bool,
+) -> Result<PathBuf, AppError> {
+    let final_path = output_dir.join(format!("{stem}.{ext}"));
+    let temp_id = NEXT_TEMP_SCREENSHOT_ID.fetch_add(1, Ordering::Relaxed);
+    let temp_path = output_dir.join(format!(".{stem}.{}.{temp_id}.tmp", std::process::id()));
+
+    if let Err(error) = std::fs::write(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(AppError::Other(format!(
+            "Failed to write playback screenshot: {}",
+            error
+        )));
+    }
+
+    if let Err(error) = std::fs::rename(&temp_path, &final_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(AppError::Other(format!(
+            "Failed to finalize playback screenshot: {}",
+            error
+        )));
+    }
+
+    if prune_alternate {
+        let alt_ext = if ext == "webp" { "png" } else { "webp" };
+        let alt_path = output_dir.join(format!("{stem}.{alt_ext}"));
+        if alt_path.exists() {
+            let _ = std::fs::remove_file(alt_path);
+        }
+    }
+
+    Ok(final_path)
+}
+
+/// Save a frame captured from the in-app `<video>` player into the media
+/// folder so channels played without a prior scan keep a real thumbnail.
+#[tauri::command]
+pub async fn save_playback_screenshot(
+    app: tauri::AppHandle,
+    channel_index: usize,
+    channel_name: String,
+    source: String,
+    format: String,
+    data_base64: String,
+) -> Result<String, AppError> {
+    let (ext, bytes) = validate_screenshot_payload(&format, &data_base64)?;
+
+    let (skip_screenshots, custom_dir, low_space_threshold_gb) = {
+        let state = app.state::<Arc<AppState>>();
+        let settings = state.settings.lock().await;
+        (
+            settings.skip_screenshots,
+            settings.screenshots_dir.clone(),
+            settings.low_space_threshold_gb,
+        )
+    };
+    if skip_screenshots {
+        return Err(AppError::Other("Screenshots are disabled".to_string()));
+    }
+
+    let custom_dir_is_none = custom_dir.is_none();
+    let cache_root = media_cache_root(&app);
+    let stem = format!(
+        "{}-{}",
+        source_key(&source),
+        ffmpeg::build_screenshot_file_name(channel_index, &channel_name)
+    );
+
+    let (output_dir, saved_path) = tokio::task::spawn_blocking(move || {
+        let dir =
+            prepare_manual_capture_dir(&cache_root, custom_dir.as_deref(), low_space_threshold_gb)?;
+        let path = write_playback_screenshot_file(&dir, &stem, ext, &bytes, custom_dir_is_none)?;
+        Ok::<(PathBuf, PathBuf), AppError>((dir, path))
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("Failed to save playback screenshot: {}", error)))??;
+
+    register_media_root(&app, &output_dir);
+    Ok(saved_path.to_string_lossy().to_string())
+}
+
+/// Cancel any in-flight fallback playback screenshot capture immediately.
+#[tauri::command]
+pub async fn cancel_playback_screenshot(app: tauri::AppHandle) -> Result<(), AppError> {
+    let state = app.state::<Arc<AppState>>();
+    let previous = state
+        .playback_screenshot_cancel
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some((_, token)) = previous {
+        token.cancel();
+    }
+    Ok(())
+}
+
+/// Fallback ffmpeg screenshot capture for channels whose in-app player could
+/// not read back a `<canvas>` frame (e.g. direct cross-origin native HLS).
+#[tauri::command]
+pub async fn capture_playback_screenshot(
+    app: tauri::AppHandle,
+    channel_index: usize,
+    channel_name: String,
+    url: String,
+    stream_url: Option<String>,
+    source: String,
+) -> Result<Option<String>, AppError> {
+    ensure_capture_url(&url)?;
+    let stream_url = stream_url.filter(|value| ensure_capture_url(value).is_ok());
+
+    let (skip_screenshots, user_agent, screenshot_format, custom_dir, low_space_threshold_gb) = {
+        let state = app.state::<Arc<AppState>>();
+        let settings = state.settings.lock().await;
+        (
+            settings.skip_screenshots,
+            settings.user_agent.clone(),
+            settings.screenshot_format,
+            settings.screenshots_dir.clone(),
+            settings.low_space_threshold_gb,
+        )
+    };
+    if skip_screenshots {
+        return Ok(None);
+    }
+
+    let (ffmpeg_available, _) = ffmpeg::check_availability(&app).await;
+    if !ffmpeg_available {
+        return Ok(None);
+    }
+
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    let seq = state
+        .playback_screenshot_seq
+        .fetch_add(1, Ordering::Relaxed)
+        + 1;
+    let cancel = CancellationToken::new();
+    {
+        let mut slot = state
+            .playback_screenshot_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, prev)) = slot.replace((seq, cancel.clone())) {
+            prev.cancel();
+        }
+    }
+
+    struct CancelSlotGuard {
+        state: Arc<AppState>,
+        seq: u64,
+    }
+    impl Drop for CancelSlotGuard {
+        fn drop(&mut self) {
+            let mut slot = self
+                .state
+                .playback_screenshot_cancel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|(id, _)| *id == self.seq) {
+                *slot = None;
+            }
+        }
+    }
+    let _guard = CancelSlotGuard {
+        state: state.clone(),
+        seq,
+    };
+
+    let custom_dir_is_none = custom_dir.is_none();
+    let cache_root = media_cache_root(&app);
+    let output_dir = tokio::task::spawn_blocking(move || {
+        prepare_manual_capture_dir(&cache_root, custom_dir.as_deref(), low_space_threshold_gb)
+    })
+    .await
+    .map_err(|error| {
+        AppError::Other(format!("Failed to prepare playback screenshot: {}", error))
+    })??;
+    register_media_root(&app, &output_dir);
+
+    let file_name = format!(
+        "{}-{}",
+        source_key(&source),
+        ffmpeg::build_screenshot_file_name(channel_index, &channel_name)
+    );
+    let target_url = ffmpeg_target_url(&url, stream_url.as_deref());
+    let output_dir_str = output_dir.to_string_lossy().to_string();
+
+    match ffmpeg::capture_screenshot(
+        &app,
+        &target_url,
+        Some(&url),
+        &output_dir_str,
+        &file_name,
+        &user_agent,
+        screenshot_format,
+        &cancel,
+    )
+    .await
+    {
+        Ok(saved_path) => {
+            if custom_dir_is_none {
+                let alt_ext = if saved_path.ends_with(".webp") {
+                    "png"
+                } else {
+                    "webp"
+                };
+                let alt_path = output_dir.join(format!("{file_name}.{alt_ext}"));
+                if alt_path.exists() {
+                    let _ = std::fs::remove_file(alt_path);
+                }
+            }
+            Ok(Some(saved_path))
+        }
+        Err(AppError::Cancelled) => Ok(None),
+        Err(error) => {
+            log::debug!(
+                "Fallback playback screenshot skipped for channel {}: {}",
+                channel_index,
+                error
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Short key for a playlist source, used in media file and folder names.
@@ -429,7 +707,8 @@ pub async fn try_serve_preview_request(
 mod tests {
     use super::{
         PreviewRequest, artifact_byte_span, ensure_capture_url, parse_preview_request,
-        remove_other_channel_clips, source_key,
+        remove_other_channel_clips, source_key, validate_screenshot_payload,
+        write_playback_screenshot_file,
     };
 
     #[test]
@@ -528,5 +807,54 @@ mod tests {
             Some(Some((100, 199)))
         );
         assert_eq!(artifact_byte_span(Some("bytes=5000-"), 1_000), None);
+    }
+
+    #[test]
+    fn playback_screenshot_payload_validates_format_and_magic_bytes() {
+        use base64::Engine;
+
+        let png = b"\x89PNG\r\n\x1a\npayload";
+        let webp = b"RIFF\x00\x00\x00\x00WEBPpayload";
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let webp_b64 = base64::engine::general_purpose::STANDARD.encode(webp);
+
+        assert_eq!(
+            validate_screenshot_payload("png", &png_b64).expect("valid png"),
+            ("png", png.to_vec())
+        );
+        assert_eq!(
+            validate_screenshot_payload("WEBP", &webp_b64).expect("valid webp"),
+            ("webp", webp.to_vec())
+        );
+        // Mismatched magic bytes or unsupported extensions are rejected.
+        assert!(validate_screenshot_payload("webp", &png_b64).is_err());
+        assert!(validate_screenshot_payload("jpeg", &png_b64).is_err());
+        assert!(validate_screenshot_payload("png", "").is_err());
+        assert!(validate_screenshot_payload("png", "not-valid-base64!!!").is_err());
+    }
+
+    #[test]
+    fn write_playback_screenshot_replaces_alternate_extension_when_pruning() {
+        let dir = std::env::temp_dir().join(format!(
+            "iptv-playback-screenshot-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let old_png = dir.join("abc12345-0-Sample.png");
+        std::fs::write(&old_png, b"\x89PNG\r\n\x1a\nold").expect("old png");
+
+        let saved = write_playback_screenshot_file(
+            &dir,
+            "abc12345-0-Sample",
+            "webp",
+            b"RIFF\x00\x00\x00\x00WEBPnew",
+            true,
+        )
+        .expect("saved webp");
+
+        assert_eq!(saved, dir.join("abc12345-0-Sample.webp"));
+        assert!(saved.exists());
+        assert!(!old_png.exists());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

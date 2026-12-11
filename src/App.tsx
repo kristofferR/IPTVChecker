@@ -26,6 +26,7 @@ import { useDispatcharrStatsPush } from "./hooks/useDispatcharrStatsPush";
 import { useLazyPlayback } from "./hooks/useLazyPlayback";
 import { useMenuEventBridge } from "./hooks/useMenuEventBridge";
 import { usePlaybackAutoStop } from "./hooks/usePlaybackAutoStop";
+import { usePlaybackScreenshot } from "./hooks/usePlaybackScreenshot";
 import { usePlaylistSources } from "./hooks/usePlaylistSources";
 import { useScan } from "./hooks/useScan";
 import { firstResultInChunks } from "./hooks/useScan.helpers";
@@ -1794,6 +1795,16 @@ export default function App() {
     streamPlayer.streamMetadata,
     updateResult,
   ]);
+
+  usePlaybackScreenshot({
+    activeChannelIndex: streamPlayer.activeChannelIndex,
+    playerState: streamPlayer.playerState,
+    hasArchiveSession: streamPlayer.archiveSession !== null,
+    videoElement: streamPlayer.videoElement,
+    skipScreenshots: settings.skip_screenshots,
+    screenshotFormat: settings.screenshot_format,
+    updateResult,
+  });
 
   const handleCaptureSample = useCallback(
     async (result: ChannelResult) => {

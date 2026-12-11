@@ -47,6 +47,7 @@ import {
 } from "../lib/playback";
 import type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
 import { observePlayback, type PlaybackObserver } from "../lib/playbackObserver";
+import { isLocalhostHttpUrl } from "../lib/playbackScreenshot";
 import { confirmPlaybackStarted } from "../lib/playbackStartup";
 import {
   type PlaybackEndReason,
@@ -448,6 +449,7 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
     }
     videoElement.pause();
     videoElement.removeAttribute("src");
+    videoElement.removeAttribute("crossorigin");
     videoElement.load();
   }, [clearLoadingTimer, cleanupRuntimeMonitor, cleanupMetadataListeners, videoElement]);
 
@@ -745,6 +747,14 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
         // WebKit can drop every interlaced frame when its audio clock starts
         // first. Preroll video silently, then restore the user's audio settings.
         nativeVideoPrerollRef.current = !audioOnly;
+        // Localhost proxy responses always carry Access-Control-Allow-Origin: *,
+        // so anonymous CORS enables canvas frame capture without risking load
+        // failures against remote upstream servers that omit CORS headers.
+        if (isLocalhostHttpUrl(url)) {
+          videoElement.crossOrigin = "anonymous";
+        } else {
+          videoElement.removeAttribute("crossorigin");
+        }
         videoElement.src = url;
         applyVolume();
         videoElement.load();
