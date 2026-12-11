@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isArchiveVerificationBlockingPlayback } from "../lib/externalPlayback";
 import {
   type CastStopOutcome,
   type ConnectionCastCheckOutcome,
@@ -7,7 +8,12 @@ import {
   type LazyStreamPlayerController,
   NativeCastReadinessController,
 } from "../lib/lazyPlaybackQueue";
-import type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
+import {
+  type ArchivePlayOptions,
+  type ArchiveSession,
+  isSingleConnectionPlaylist,
+} from "../lib/playbackMeta";
+import { isScanActive } from "../lib/scanState";
 import { getCastStatus as tauriGetCastStatus, stopCast as tauriStopCast } from "../lib/tauri";
 import type { CastMediaRequest, CastSession, ChannelResult, ChromecastDevice } from "../lib/types";
 import { useAppStore } from "../store";
@@ -24,6 +30,18 @@ export interface UseLazyPlaybackOptions {
   stopCast?: () => Promise<void>;
   onCastStopFailed?: (error: unknown) => void;
   onActionSuperseded?: () => void;
+}
+
+function isPlaybackBlockedByConnectionGuard(): boolean {
+  const state = useAppStore.getState();
+  if (!isSingleConnectionPlaylist(state.playlist)) {
+    return false;
+  }
+  return (
+    isScanActive(state.scanState) ||
+    state.sampleCaptureActive ||
+    isArchiveVerificationBlockingPlayback()
+  );
 }
 
 const EMPTY_DEVICES: ChromecastDevice[] = [];
@@ -142,6 +160,12 @@ export function useLazyPlayback(
       invalidateCurrentSource();
     }
     const epoch = sourceEpochRef.current;
+    if (isPlaybackBlockedByConnectionGuard()) {
+      playbackQueueRef.current?.cancelPendingStarts();
+      if (latestState.playIntentActive) {
+        latestState.setPlayIntentActive(false);
+      }
+    }
     playbackQueueRef.current?.flush(live.streamPlayer, epoch);
     castQueueRef.current?.flush(live.chromecast, epoch);
   }, [invalidateCurrentSource]);
@@ -163,10 +187,26 @@ export function useLazyPlayback(
       const capturedGen = useAppStore.getState().playlistSourceGeneration;
       const capturedEpoch = sourceEpochRef.current;
       const capturedToken = ++playActionTokenRef.current;
-      const isStillCurrent = () =>
-        useAppStore.getState().playlistSourceGeneration === capturedGen &&
-        sourceEpochRef.current === capturedEpoch &&
-        playActionTokenRef.current === capturedToken;
+      const isStillCurrent = () => {
+        const state = useAppStore.getState();
+        if (
+          state.playlistSourceGeneration !== capturedGen ||
+          sourceEpochRef.current !== capturedEpoch ||
+          playActionTokenRef.current !== capturedToken
+        ) {
+          return false;
+        }
+        if (isPlaybackBlockedByConnectionGuard()) {
+          if (state.playIntentActive) {
+            state.setPlayIntentActive(false);
+          }
+          return false;
+        }
+        return true;
+      };
+      if (!isStillCurrent()) {
+        return;
+      }
       const readiness = getCastReadiness();
       const liveNow = runtimeRef.current?.streamPlayer;
 

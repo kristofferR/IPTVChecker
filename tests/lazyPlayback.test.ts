@@ -1395,6 +1395,104 @@ describe("S3 + S6 + S10 + S13: Deferred-IPC play-action token & native cast read
     });
   });
 
+  test("single-connection scan starting during pending cast probe or lazy drain cancels delayed playback", async () => {
+    await withMinimalDom(async (container) => {
+      const playlist = {
+        file_path: "/tmp/xtream.m3u",
+        file_name: "xtream.m3u",
+        source_identity: "xtream-single",
+        channels: [makeChannel(1)],
+        groups: ["News"],
+        total_channels: 1,
+        single_provider: true,
+        xtream_connection: { server: "http://example.invalid", username: "u" },
+      } as unknown as PlaylistPreview;
+      const store = useAppStore.getState();
+      store.setPlaylist(playlist);
+      store.applyScanRuntime({ scanState: "idle" });
+      store.setPlayIntentActive(true);
+
+      const probe = makeDeferred<CastSession | null>();
+      const getCastStatus = mock(() => probe.promise);
+      const stopCast = mock(async () => {});
+      const { player, calls } = makeMockPlayer();
+      let handle!: ReturnType<typeof useLazyPlayback>;
+
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            React.createElement(DeferredPlaybackHarness, {
+              sourceIdentity: "xtream-single",
+              options: { getCastStatus, stopCast },
+              onHandle: (h) => {
+                handle = h;
+              },
+            }),
+          );
+        });
+
+        // Case 1: Scan starts while getCastStatus() is still in flight -> aborts cast stop & play.
+        await act(async () => {
+          handle.streamPlayer.play(makeChannel(1));
+          useAppStore.getState().applyScanRuntime({ scanState: "scanning" });
+          probe.resolve(activeCast);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(stopCast).not.toHaveBeenCalled();
+        expect(calls).toEqual([]);
+        expect(useAppStore.getState().playIntentActive).toBe(false);
+
+        // Case 2: Play queues before runtime mounts, then scan starts before microtask drain fires.
+        useAppStore.getState().applyScanRuntime({ scanState: "idle" });
+        useAppStore.getState().setPlayIntentActive(true);
+        handle.syncRuntime({
+          streamPlayer: player,
+          chromecast: {
+            devices: [],
+            discovering: false,
+            session: null,
+            error: null,
+            statusSynced: true,
+            refreshDevices: async () => {},
+            cast: async () => {},
+            stop: async () => {},
+          },
+        });
+        handle.syncRuntime(null);
+        await act(async () => {
+          handle.streamPlayer.play(makeChannel(1));
+          await Promise.resolve();
+        });
+        useAppStore.getState().applyScanRuntime({ scanState: "scanning" });
+        handle.syncRuntime({
+          streamPlayer: player,
+          chromecast: {
+            devices: [],
+            discovering: false,
+            session: null,
+            error: null,
+            statusSynced: true,
+            refreshDevices: async () => {},
+            cast: async () => {},
+            stop: async () => {},
+          },
+        });
+        handle.drainQueuedCommands();
+        expect(calls).toEqual([]);
+        expect(useAppStore.getState().playIntentActive).toBe(false);
+      } finally {
+        useAppStore.getState().applyScanRuntime({ scanState: "idle" });
+        useAppStore.getState().setPlayIntentActive(false);
+        useAppStore.getState().setPlaylist(null);
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
+  });
+
   test("S14: delayed null probe reply cannot overwrite markActive() and consumers inspect live readiness", async () => {
     const controller = new NativeCastReadinessController();
     const delayedProbe = makeDeferred<CastSession | null>();
