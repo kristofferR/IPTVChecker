@@ -1062,6 +1062,9 @@ export default function App() {
         const castStatus = await checkNativeCastActiveForConnection();
         if (castStatus.kind === "aborted_stale") return false;
         if (castStatus.kind === "active") {
+          // Mount PlaybackRuntime so the live `cast://status` listener tracks
+          // receiver disconnect/stop and clears `castActive` automatically.
+          activatePlayback();
           getStore().setCastActive(true);
           getStore().setScanInputError(t("app.scan.stopPlaybackFirst"));
           return false;
@@ -1216,7 +1219,13 @@ export default function App() {
       await start(config, currentPlaylist.total_channels, effectiveSelection);
       return true;
     },
-    [checkNativeCastActiveForConnection, ensureSourceFilterApplied, playbackHoldsProvider, start],
+    [
+      activatePlayback,
+      checkNativeCastActiveForConnection,
+      ensureSourceFilterApplied,
+      playbackHoldsProvider,
+      start,
+    ],
   );
 
   const handleStartScan = useCallback(

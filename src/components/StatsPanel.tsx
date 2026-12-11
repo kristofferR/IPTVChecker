@@ -42,7 +42,18 @@ export const StatsPanel = memo(function StatsPanel() {
       componentProps={EMPTY_PROPS}
       featureName="StatsPanel"
       suspenseFallback={<EmptyStatsBar />}
-      errorFallback={<EmptyStatsBar />}
+      errorFallback={(retry, _err, { attempt, reload }) => (
+        <div className="flex items-center justify-between gap-2 px-4 py-1.5 border-t border-border-app bg-panel-subtle glass-material select-none text-[12px] text-text-secondary">
+          <span>{t("app.errorBoundary.title")}</span>
+          <button
+            type="button"
+            onClick={attempt > 0 ? reload : retry}
+            className="px-2.5 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+          >
+            {attempt > 0 ? t("banners.providerDown.reload") : t("app.errorBoundary.tryAgain")}
+          </button>
+        </div>
+      )}
     />
   );
 });
