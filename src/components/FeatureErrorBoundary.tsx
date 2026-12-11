@@ -140,6 +140,7 @@ interface LazyFeatureProps<T extends AnyComponent> {
 }
 
 interface LazyFeatureState<T extends AnyComponent> {
+  loader: RetryableLazy<T>;
   Component: LazyExoticComponent<T>;
   attempt: number;
 }
@@ -157,9 +158,24 @@ export class LazyFeature<T extends AnyComponent> extends Component<
   constructor(props: LazyFeatureProps<T>) {
     super(props);
     this.state = {
+      loader: props.loader,
       Component: props.loader.getComponent(),
       attempt: 0,
     };
+  }
+
+  static getDerivedStateFromProps<TComp extends AnyComponent>(
+    props: LazyFeatureProps<TComp>,
+    state: LazyFeatureState<TComp>,
+  ): LazyFeatureState<TComp> | null {
+    if (props.loader !== state.loader) {
+      return {
+        loader: props.loader,
+        Component: props.loader.getComponent(),
+        attempt: 0,
+      };
+    }
+    return null;
   }
 
   private handleReload = () => {
@@ -184,6 +200,7 @@ export class LazyFeature<T extends AnyComponent> extends Component<
     const { Component: LazyComponent, attempt } = this.state;
     return (
       <FeatureErrorBoundary
+        key={this.props.featureName}
         featureName={this.props.featureName}
         silent={this.props.silent}
         attempt={attempt}

@@ -182,8 +182,10 @@ export async function runHideVodUpdate({
       return false;
     }
 
+    const cachedForRestore = getStore().cachedSourcePreview;
     const restoreAddedRows =
-      getStore().dispatcharrAddedRows.length > 0
+      cachedForRestore &&
+      (hasDispatcharrSource(cachedForRestore) || getStore().dispatcharrAddedRows.length > 0)
         ? await import("../lib/dispatcharrEdits")
             .then((m) => m.computeRestoredAddedRows)
             .catch((error) => {
@@ -428,7 +430,8 @@ export function usePlaylistSources({
         }
 
         const [restoreAddedRows] = await Promise.all([
-          mode === "reapplySourceFilter" && getStore().dispatcharrAddedRows.length > 0
+          mode === "reapplySourceFilter" &&
+          (hasDispatcharrSource(cachedPreview) || getStore().dispatcharrAddedRows.length > 0)
             ? import("../lib/dispatcharrEdits")
                 .then((m) => m.computeRestoredAddedRows)
                 .catch((error) => {

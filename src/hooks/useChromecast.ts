@@ -66,6 +66,7 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
           setError(String(err));
           // A same-device redirect may fail after the backend has restored the
           // previous cast. Reconcile instead of assuming the receiver stopped.
+          statusVersionRef.current += 1;
           const reconcileVersion = statusVersionRef.current;
           try {
             const current = await getCastStatusFn();

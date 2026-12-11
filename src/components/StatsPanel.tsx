@@ -26,6 +26,18 @@ function EmptyStatsBar() {
   );
 }
 
+function LoadingStatsBar() {
+  return (
+    <div
+      className="flex items-center gap-2 px-4 py-1.5 border-t border-border-app bg-panel-subtle glass-material select-none text-[12px] text-text-secondary"
+      aria-busy="true"
+    >
+      <SFListNumber className="w-3 h-3" />
+      <span>{t("common.loading")}</span>
+    </div>
+  );
+}
+
 /**
  * Cold StartScreen renders only the single "Total: 0" pill so the full stats
  * bar (catch-up verdicts, Dispatcharr view, filter counts, and 9 extra SF
@@ -41,7 +53,7 @@ export const StatsPanel = memo(function StatsPanel() {
       loader={statsPanelContentLazy}
       componentProps={EMPTY_PROPS}
       featureName="StatsPanel"
-      suspenseFallback={<EmptyStatsBar />}
+      suspenseFallback={<LoadingStatsBar />}
       errorFallback={(retry, _err, { attempt, reload }) => (
         <div className="flex items-center justify-between gap-2 px-4 py-1.5 border-t border-border-app bg-panel-subtle glass-material select-none text-[12px] text-text-secondary">
           <span>{t("app.errorBoundary.title")}</span>

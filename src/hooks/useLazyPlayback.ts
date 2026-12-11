@@ -32,16 +32,15 @@ export interface UseLazyPlaybackOptions {
   onActionSuperseded?: () => void;
 }
 
-function isPlaybackBlockedByConnectionGuard(): boolean {
+function isPlaybackBlockedByConnectionGuard(allowedScanRunToken: number | null = null): boolean {
   const state = useAppStore.getState();
   if (!isSingleConnectionPlaylist(state.playlist)) {
     return false;
   }
-  return (
-    isScanActive(state.scanState) ||
-    state.sampleCaptureActive ||
-    isArchiveVerificationBlockingPlayback()
-  );
+  const blockedByScan =
+    isScanActive(state.scanState) &&
+    (allowedScanRunToken === null || state.scanRunToken !== allowedScanRunToken);
+  return blockedByScan || state.sampleCaptureActive || isArchiveVerificationBlockingPlayback();
 }
 
 const EMPTY_DEVICES: ChromecastDevice[] = [];
@@ -148,6 +147,8 @@ export function useLazyPlayback(
     [getCastReadiness],
   );
 
+  const allowedScanRunTokenRef = useRef<number | null>(null);
+
   const drainQueuedCommands = useCallback(() => {
     const live = runtimeRef.current;
     if (!live) return;
@@ -160,7 +161,7 @@ export function useLazyPlayback(
       invalidateCurrentSource();
     }
     const epoch = sourceEpochRef.current;
-    if (isPlaybackBlockedByConnectionGuard()) {
+    if (isPlaybackBlockedByConnectionGuard(allowedScanRunTokenRef.current)) {
       playbackQueueRef.current?.cancelPendingStarts();
       if (latestState.playIntentActive) {
         latestState.setPlayIntentActive(false);
@@ -172,6 +173,7 @@ export function useLazyPlayback(
 
   const failPendingCommands = useCallback((error: unknown) => {
     playActionTokenRef.current += 1;
+    allowedScanRunTokenRef.current = null;
     runtimeRef.current = null;
     setRuntime(null);
     setActivated(false);
@@ -184,9 +186,17 @@ export function useLazyPlayback(
       runLive: (live: UseStreamPlayerReturn) => void,
       enqueueForEpoch: (queue: LazyPlaybackCommandQueue, epoch: number) => void,
     ) => {
-      const capturedGen = useAppStore.getState().playlistSourceGeneration;
+      const initialState = useAppStore.getState();
+      const capturedGen = initialState.playlistSourceGeneration;
       const capturedEpoch = sourceEpochRef.current;
       const capturedToken = ++playActionTokenRef.current;
+      // If playback was explicitly requested while a scan was already active
+      // (e.g., user confirmed "Proceed" in the scan-interference dialog), allow
+      // that exact scan run while still cancelling if a *new* scan starts.
+      const allowedScanToken = isScanActive(initialState.scanState)
+        ? initialState.scanRunToken
+        : null;
+      allowedScanRunTokenRef.current = allowedScanToken;
       const isStillCurrent = () => {
         const state = useAppStore.getState();
         if (
@@ -196,7 +206,7 @@ export function useLazyPlayback(
         ) {
           return false;
         }
-        if (isPlaybackBlockedByConnectionGuard()) {
+        if (isPlaybackBlockedByConnectionGuard(allowedScanToken)) {
           if (state.playIntentActive) {
             state.setPlayIntentActive(false);
           }
@@ -211,6 +221,9 @@ export function useLazyPlayback(
       const liveNow = runtimeRef.current?.streamPlayer;
 
       if (liveNow && readiness.state === "stopped") {
+        // Supersede any queued play from before runtime mount so a delayed
+        // drain cannot play an older request after this live play starts.
+        playbackQueueRef.current?.cancelPendingStarts();
         runLive(liveNow);
         return;
       }
@@ -243,6 +256,7 @@ export function useLazyPlayback(
           }
           const currentLive = runtimeRef.current?.streamPlayer;
           if (currentLive) {
+            playbackQueueRef.current?.cancelPendingStarts();
             runLive(currentLive);
             return;
           }
@@ -467,11 +481,13 @@ export function useLazyPlayback(
     useCallback(async (): Promise<ConnectionCastCheckOutcome> => {
       const capturedGen = useAppStore.getState().playlistSourceGeneration;
       const capturedEpoch = sourceEpochRef.current;
+      const hasSyncedListener = runtimeRef.current?.chromecast.statusSynced === true;
       return getCastReadiness().checkActiveForConnection({
         getCastStatus: getCastStatusFn,
         isStillCurrent: () =>
           useAppStore.getState().playlistSourceGeneration === capturedGen &&
           sourceEpochRef.current === capturedEpoch,
+        forceFreshProbe: !hasSyncedListener,
       });
     }, [getCastReadiness, getCastStatusFn]);
 

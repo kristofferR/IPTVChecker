@@ -117,7 +117,7 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
           !latest.playIntentActive &&
           !latest.castActive &&
           !latest.externalPlaybackActive &&
-          latest.externalLaunchPendingCount === 0
+          (!isSingleConnectionPlaylist(latest.playlist) || latest.externalLaunchPendingCount === 0)
         );
       },
     );

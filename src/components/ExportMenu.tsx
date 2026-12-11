@@ -42,6 +42,8 @@ interface ExportMenuProps {
   playlistPath: string;
   sourceIdentity?: string | null;
   disabled: boolean;
+  /** Optional explanation shown if a native File→Export command arrives while disabled. */
+  disabledReason?: string | null;
   showButtonText?: boolean;
   menuRequest?: MenuExportRequest | null;
   onConsumeMenuRequest?: (id: number) => void;
@@ -67,6 +69,7 @@ export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
     playlistPath,
     sourceIdentity,
     disabled,
+    disabledReason,
     menuRequest,
     onConsumeMenuRequest,
     scanState,
@@ -390,11 +393,15 @@ export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
       lastMenuRequestId.current,
       sourceIdentity,
       exporting,
-      disabled,
+      false,
     );
     lastMenuRequestId.current = menuRequest.id;
     onConsumeMenuRequest?.(menuRequest.id);
     if (!shouldRun) return;
+    if (disabled && disabledReason) {
+      showFeedback({ kind: "error", message: disabledReason });
+      return;
+    }
 
     if (menuRequest.action === "csv") {
       void handleExportCsv(defaultScope);
@@ -414,7 +421,9 @@ export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
     onConsumeMenuRequest,
     defaultScope,
     disabled,
+    disabledReason,
     exporting,
+    showFeedback,
     handleExportCsv,
     handleExportSplit,
     handleExportRenamed,

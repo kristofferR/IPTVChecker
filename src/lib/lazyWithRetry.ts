@@ -51,18 +51,21 @@ export interface PreloadRecoveryEnv {
  */
 export function handleVitePreloadError(
   event: PreloadErrorEventLike,
-  env: PreloadRecoveryEnv = {
-    storage: typeof window !== "undefined" ? window.sessionStorage : null,
-    reload: () => window.location.reload(),
-  },
+  env?: PreloadRecoveryEnv,
 ): boolean {
-  const storage = env.storage;
-  if (!storage) {
-    // Without sessionStorage we cannot guard against an infinite reload loop.
-    return false;
-  }
-  const now = (env.now ?? Date.now)();
+  const now = (env?.now ?? Date.now)();
+  const reload = env?.reload ?? (() => window.location.reload());
   try {
+    const storage =
+      env && "storage" in env
+        ? env.storage
+        : typeof window !== "undefined"
+          ? window.sessionStorage
+          : null;
+    if (!storage) {
+      // Without sessionStorage we cannot guard against an infinite reload loop.
+      return false;
+    }
     const raw = storage.getItem(VITE_PRELOAD_RELOAD_KEY);
     if (raw) {
       const previousTime = Number(raw);
@@ -76,6 +79,6 @@ export function handleVitePreloadError(
     return false;
   }
   event.preventDefault();
-  env.reload();
+  reload();
   return true;
 }

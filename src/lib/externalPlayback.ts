@@ -143,7 +143,11 @@ export async function openExternalWithGuards(options: {
       url: result.url,
     });
     const postLaunch = readStore();
-    if (postLaunch.playlistSourceGeneration === capturedGen) {
+    const postIdentity = sourceIdentityOf(postLaunch.playlist);
+    if (
+      postLaunch.playlistSourceGeneration === capturedGen ||
+      (initialSourceIdentity !== null && postIdentity === initialSourceIdentity)
+    ) {
       postLaunch.setExternalPlaybackActive(true);
     }
     return true;
