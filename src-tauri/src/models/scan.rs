@@ -196,10 +196,10 @@ pub struct ScanErrorPayload {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn valid_config() -> ScanConfig {
+    pub(crate) fn valid_config() -> ScanConfig {
         ScanConfig {
             file_path: "/tmp/test.m3u8".to_string(),
             source_identity: None,
