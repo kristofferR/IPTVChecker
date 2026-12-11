@@ -151,6 +151,43 @@ describe("lightboxFlip", () => {
     ]);
   });
 
+  test("reopening right after close starts preserves identity instead of jumping back to sidebar", () => {
+    const sidebarRect: RectLike = { left: 16, top: 80, width: 280, height: 157.5 };
+    const lightboxRect: RectLike = { left: 220, top: 100, width: 1000, height: 562.5 };
+    // Simulate a close animation that has barely moved (< 2px / < 1% scale).
+    const barelyMovedRect: RectLike = { left: 219, top: 100, width: 999, height: 562 };
+    let closing = false;
+    const { element, animations } = createFakeElement(() =>
+      closing ? barelyMovedRect : lightboxRect,
+    );
+
+    const closeAnim = runLightboxFlip({
+      element,
+      direction: "close",
+      sidebarRect,
+      previousAnimation: null,
+    });
+    closing = true;
+    const origCancel = closeAnim!.cancel.bind(closeAnim);
+    closeAnim!.cancel = () => {
+      closing = false;
+      origCancel();
+    };
+
+    runLightboxFlip({
+      element,
+      direction: "open",
+      sidebarRect,
+      previousAnimation: closeAnim,
+    });
+
+    expect(animations[0].cancelled).toBe(true);
+    expect(animations[1].keyframes).toEqual([
+      { transform: "translate3d(0px, 0px, 0) scale(1, 1)" },
+      { transform: "translate3d(0px, 0px, 0) scale(1, 1)" },
+    ]);
+  });
+
   test("falls back to non-spatial fade when skipSpatial is set or sidebar rect is missing", () => {
     const lightboxRect: RectLike = { left: 220, top: 100, width: 1000, height: 562.5 };
     const { element, style, animations } = createFakeElement(() => lightboxRect);
