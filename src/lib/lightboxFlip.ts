@@ -115,10 +115,22 @@ export function runLightboxFlip(options: RunLightboxFlipOptions): Animation | nu
 
   let keyframes: Keyframe[];
   if (sidebarFlip && baseRect) {
-    const currentFlip = midFlightRect ? computeFlipTransform(midFlightRect, baseRect) : null;
+    const hasMidFlight =
+      midFlightRect !== null &&
+      Number.isFinite(midFlightRect.left) &&
+      Number.isFinite(midFlightRect.top) &&
+      Number.isFinite(midFlightRect.width) &&
+      Number.isFinite(midFlightRect.height) &&
+      midFlightRect.width > 0 &&
+      midFlightRect.height > 0;
+    const currentFlip = hasMidFlight ? computeFlipTransform(midFlightRect, baseRect) : null;
     const startTransform =
       direction === "open"
-        ? formatFlipTransform(currentFlip ?? sidebarFlip)
+        ? hasMidFlight
+          ? currentFlip
+            ? formatFlipTransform(currentFlip)
+            : IDENTITY_TRANSFORM
+          : formatFlipTransform(sidebarFlip)
         : currentFlip
           ? formatFlipTransform(currentFlip)
           : IDENTITY_TRANSFORM;
