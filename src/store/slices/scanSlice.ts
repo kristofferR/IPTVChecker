@@ -50,6 +50,7 @@ export const createScanSlice: StateCreator<AppStore, [], [], ScanSlice> = (set) 
   uiMetrics: { presentCount: 0, lowFpsCount: 0, mislabeledCount: 0 },
   statusCounts: emptyStatusCounts(),
   duplicateIndices: new Set(),
+  duplicateCheckError: null,
   progress: null,
   summary: null,
   scanState: "idle",

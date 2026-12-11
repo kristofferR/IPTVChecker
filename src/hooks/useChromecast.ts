@@ -1,6 +1,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
+import { isCastSessionActive } from "../lib/cast";
 import { castToDevice, discoverChromecasts, getCastStatus, stopCast } from "../lib/tauri";
 import type { CastMediaRequest, CastSession, ChromecastDevice } from "../lib/types";
 
@@ -11,6 +12,10 @@ export interface UseChromecastResult {
   error: string | null;
   /** True once the initial native `getCastStatus()` probe has completed. */
   statusSynced?: boolean;
+  /** True only while a live `cast://status` Tauri event listener is registered. */
+  statusListenerActive?: boolean;
+  /** Synchronous read of latest reconciled receiver occupancy (before React commits). */
+  hasActiveSession?: () => boolean;
   refreshDevices: () => Promise<void>;
   cast: (device: ChromecastDevice, request: CastMediaRequest) => Promise<void>;
   stop: () => Promise<void>;
@@ -30,9 +35,16 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
   const listenFn = deps?.listen ?? listen;
   const [devices, setDevices] = useState<ChromecastDevice[]>([]);
   const [discovering, setDiscovering] = useState(false);
-  const [session, setSession] = useState<CastSession | null>(null);
+  const [session, setSessionState] = useState<CastSession | null>(null);
+  const sessionRef = useRef<CastSession | null>(null);
+  const setSession = useCallback((next: CastSession | null) => {
+    sessionRef.current = next;
+    setSessionState(next);
+  }, []);
+  const hasActiveSession = useCallback(() => isCastSessionActive(sessionRef.current), []);
   const [error, setError] = useState<string | null>(null);
   const [statusSynced, setStatusSynced] = useState(false);
+  const [statusListenerActive, setStatusListenerActive] = useState(false);
   const cancelledRef = useRef(false);
   // Monotonic observation version so a delayed initial `getCastStatus()` null
   // reply cannot overwrite a newer successful `cast()`, `stop()`, or event.
@@ -82,7 +94,7 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
         throw err;
       }
     },
-    [castToDeviceFn, getCastStatusFn],
+    [castToDeviceFn, getCastStatusFn, setSession],
   );
 
   const stop = useCallback(async () => {
@@ -102,7 +114,7 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
       if (!cancelledRef.current) setError(String(err));
       throw err;
     }
-  }, [stopCastFn]);
+  }, [stopCastFn, setSession]);
 
   useEffect(() => {
     cancelledRef.current = false;
@@ -141,8 +153,12 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
           return;
         }
         unlisten = off;
+        setStatusListenerActive(true);
       } catch (err) {
-        if (mounted && !cancelledRef.current) setError(String(err));
+        if (mounted && !cancelledRef.current) {
+          setStatusListenerActive(false);
+          setError(String(err));
+        }
       }
       if (!mounted || cancelledRef.current) return;
       const probeVersion = statusVersionRef.current;
@@ -162,14 +178,37 @@ export function useChromecast(deps?: UseChromecastDeps): UseChromecastResult {
     return () => {
       mounted = false;
       cancelledRef.current = true;
+      setStatusListenerActive(false);
       if (unlisten) unlisten();
     };
-  }, [getCastStatusFn, listenFn]);
+  }, [getCastStatusFn, listenFn, setSession]);
 
   // Memoize so consumers keyed on this object (ThumbnailPanel, CastMenu)
   // don't see a new identity on every render of the owning component.
   return useMemo(
-    () => ({ devices, discovering, session, error, statusSynced, refreshDevices, cast, stop }),
-    [devices, discovering, session, error, statusSynced, refreshDevices, cast, stop],
+    () => ({
+      devices,
+      discovering,
+      session,
+      error,
+      statusSynced,
+      statusListenerActive,
+      hasActiveSession,
+      refreshDevices,
+      cast,
+      stop,
+    }),
+    [
+      devices,
+      discovering,
+      session,
+      error,
+      statusSynced,
+      statusListenerActive,
+      hasActiveSession,
+      refreshDevices,
+      cast,
+      stop,
+    ],
   );
 }

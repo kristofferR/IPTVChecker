@@ -9,6 +9,7 @@ import {
   archiveVerdict,
   verifyChannelArchive,
 } from "./archiveVerification";
+import { registerArchiveVerifyCancelHandler } from "./archiveVerifyCancelBridge";
 import { hasPendingExternalLaunch } from "./externalPlayback";
 import { isSingleConnectionPlaylist } from "./playbackMeta";
 import { isScanActive } from "./scanState";
@@ -52,6 +53,8 @@ export function cancelArchiveVerification(): void {
   bulkCancelRequested = true;
   bulkAbortController?.abort();
 }
+
+registerArchiveVerifyCancelHandler(cancelArchiveVerification);
 
 export function isArchiveVerificationBlockingPlayback(): boolean {
   const state = useAppStore.getState();

@@ -1,10 +1,12 @@
-import { memo, type ReactNode, startTransition, useDeferredValue, useMemo } from "react";
+import { memo, type ReactNode, startTransition, useDeferredValue, useMemo, useState } from "react";
 import { useDispatcharrModuleState } from "../hooks/useDispatcharrModule";
+import { flattenResultChunks } from "../hooks/useScan.helpers";
 import { formatCount, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
 import { archiveVerdict } from "../lib/archiveVerification";
 import { computeCatchupScore, withCatchupScore } from "../lib/catchupScore";
 import { hasDispatcharrSource } from "../lib/dispatcharrMeta";
+import { errorToString } from "../lib/errors";
 import { filterResultsShared, isCatchupStatusFilter } from "../lib/filters";
 import { formatNumber } from "../lib/format";
 import type { Channel } from "../lib/types";
@@ -91,6 +93,44 @@ function Pill({
 const iconSize = "w-3 h-3";
 const noChannels: Channel[] = [];
 
+async function runDuplicateCheckRetry(
+  setRetryingDuplicates: (retrying: boolean) => void,
+): Promise<void> {
+  const state = useAppStore.getState();
+  const capturedGen = state.playlistSourceGeneration;
+  const capturedResultsVersion = state.resultsVersion;
+  const channels = flattenResultChunks(state.resultChunks, state.resultCount);
+  const isStillCurrent = () => {
+    const latest = useAppStore.getState();
+    return (
+      latest.playlistSourceGeneration === capturedGen &&
+      latest.resultsVersion === capturedResultsVersion
+    );
+  };
+  setRetryingDuplicates(true);
+  try {
+    const { findDuplicateChannelIndicesChunked } = await import("../lib/duplicates");
+    const duplicates = await findDuplicateChannelIndicesChunked(channels, {
+      batchSize: 2000,
+      shouldCancel: () => !isStillCurrent(),
+    });
+    if (duplicates !== null && isStillCurrent()) {
+      useAppStore.getState().applyScanRuntime({
+        duplicateIndices: duplicates,
+        duplicateCheckError: null,
+      });
+    }
+  } catch (error) {
+    if (isStillCurrent()) {
+      useAppStore.getState().applyScanRuntime({
+        duplicateCheckError: errorToString(error),
+      });
+    }
+  } finally {
+    setRetryingDuplicates(false);
+  }
+}
+
 const StatsPanelContent = memo(function StatsPanelContent() {
   const progress = useAppStore((s) => s.progress);
   const summary = useAppStore((s) => s.summary);
@@ -105,6 +145,13 @@ const StatsPanelContent = memo(function StatsPanelContent() {
   const mislabeledCount = useAppStore((s) => s.uiMetrics.mislabeledCount);
   const duplicateCount = useAppStore((s) => s.duplicateIndices.size);
   const duplicateIndices = useAppStore((s) => s.duplicateIndices);
+  const duplicateCheckError = useAppStore((s) => s.duplicateCheckError);
+  const [retryingDuplicates, setRetryingDuplicates] = useState(false);
+
+  const handleRetryDuplicateCheck = () => {
+    if (retryingDuplicates) return;
+    void runDuplicateCheckRetry(setRetryingDuplicates);
+  };
   const statusFilter = useAppStore((s) => s.statusFilter);
   const setStatusFilter = useAppStore((s) => s.setStatusFilter);
   const toggleReportPanel = useAppStore((s) => s.toggleReportPanel);
@@ -336,6 +383,7 @@ const StatsPanelContent = memo(function StatsPanelContent() {
     effectiveLowFpsCount > 0 ||
     effectiveMislabeledCount > 0 ||
     duplicateCount > 0 ||
+    duplicateCheckError !== null ||
     showSelectionInfo;
 
   // Keep Dispatcharr stats strictly in channel units: while the Dispatcharr
@@ -520,7 +568,21 @@ const StatsPanelContent = memo(function StatsPanelContent() {
               onClick={() => toggleFilter("mislabeled")}
             />
           )}
-          {duplicateCount > 0 && (
+          {duplicateCheckError !== null && (
+            <button
+              type="button"
+              onClick={() => void handleRetryDuplicateCheck()}
+              disabled={retryingDuplicates}
+              title={duplicateCheckError}
+              className="inline-flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-400 hover:bg-red-500/20 transition-colors disabled:opacity-50"
+            >
+              <span>
+                {t("toolbar.status.duplicates")}:{" "}
+                {retryingDuplicates ? t("common.loading") : t("app.errorBoundary.tryAgain")}
+              </span>
+            </button>
+          )}
+          {duplicateCheckError === null && duplicateCount > 0 && (
             <Pill
               icon={<SFDocOnDocFill className={iconSize} />}
               label={t("stats.duplicates", { count: duplicateCount })}
