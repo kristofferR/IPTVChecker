@@ -3,8 +3,8 @@ import {
   captureVideoFrame,
   computeThumbnailDimensions,
   enqueueFallbackCapture,
-  isLocalhostHttpUrl,
   isSampledRgbaNearlyBlank,
+  matchesPlaybackCaptureTarget,
   type PendingFallbackCapture,
   parseCanvasDataUrl,
 } from "../src/lib/playbackScreenshot";
@@ -20,12 +20,40 @@ describe("playbackScreenshot", () => {
     expect(computeThumbnailDimensions(Number.NaN, 720)).toBeNull();
   });
 
-  test("identifies localhost HTTP proxy URLs for safe anonymous CORS", () => {
-    expect(isLocalhostHttpUrl("http://127.0.0.1:45123/stream?url=foo")).toBe(true);
-    expect(isLocalhostHttpUrl("http://localhost:8080/live.m3u8")).toBe(true);
-    expect(isLocalhostHttpUrl("https://example.com/live/1.m3u8")).toBe(false);
-    expect(isLocalhostHttpUrl("file:///tmp/video.mp4")).toBe(false);
-    expect(isLocalhostHttpUrl("not-a-url")).toBe(false);
+  test("matchesPlaybackCaptureTarget requires both player source and URL to match result", () => {
+    expect(
+      matchesPlaybackCaptureTarget(
+        "playlist-a",
+        "https://example.com/a.m3u8",
+        "playlist-a",
+        "https://example.com/a.m3u8",
+      ),
+    ).toBe(true);
+    // Reject cross-playlist index collision before auto-stop clears the player.
+    expect(
+      matchesPlaybackCaptureTarget(
+        "playlist-a",
+        "https://example.com/a.m3u8",
+        "playlist-b",
+        "https://example.com/b.m3u8",
+      ),
+    ).toBe(false);
+    expect(
+      matchesPlaybackCaptureTarget(
+        "playlist-a",
+        "https://example.com/a.m3u8",
+        "playlist-b",
+        "https://example.com/a.m3u8",
+      ),
+    ).toBe(false);
+    expect(
+      matchesPlaybackCaptureTarget(
+        null,
+        "https://example.com/a.m3u8",
+        "playlist-a",
+        "https://example.com/a.m3u8",
+      ),
+    ).toBe(false);
   });
 
   test("parses WebP and PNG canvas data URLs and rejects other formats", () => {
