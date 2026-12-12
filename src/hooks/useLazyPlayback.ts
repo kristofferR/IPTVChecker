@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { resolveArchivePlayback } from "../lib/archive";
+import { isCastSessionActive } from "../lib/cast";
 import { isArchiveVerificationBlockingPlayback } from "../lib/externalPlayback";
 import {
   type CastStopOutcome,
@@ -165,8 +166,19 @@ export function useLazyPlayback(
 
   const syncRuntime = useCallback(
     (next: PlaybackRuntimeSnapshot | null) => {
+      const previous = runtimeRef.current;
       runtimeRef.current = next;
       if (next) {
+        // Cast stop and local archive playback can arrive in one snapshot.
+        // Clear only the cast's archive session, never a local replacement.
+        if (
+          isCastSessionActive(previous?.chromecast.session ?? null) &&
+          !isCastSessionActive(next.chromecast.session) &&
+          next.streamPlayer.archiveSession &&
+          next.streamPlayer.archiveSession === previous?.streamPlayer.archiveSession
+        ) {
+          next.streamPlayer.setArchiveSession(null);
+        }
         getCastReadiness().syncFromRuntime(
           next.chromecast.session,
           Boolean(next.chromecast.statusSynced && next.chromecast.statusListenerActive),

@@ -34,6 +34,7 @@ import {
   NativeCastReadinessController,
 } from "../src/lib/lazyPlaybackQueue";
 import { createRetryableLazy, handleVitePreloadError } from "../src/lib/lazyWithRetry";
+import type { ArchiveSession } from "../src/lib/playbackMeta";
 import {
   clearPlaybackTelemetry,
   registerPlaybackTelemetryReset,
@@ -742,6 +743,85 @@ function makeDeferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+describe("cast-ended archive cleanup", () => {
+  for (const scenario of ["cast archive", "replacement archive", "recovered live cast"] as const) {
+    test(`only clears the cast-owned session: ${scenario}`, async () => {
+      await withMinimalDom(async (container) => {
+        const castArchive: ArchiveSession = {
+          baseResult: makeChannel(1),
+          url: "https://example.com/archive.m3u8",
+          startEpochS: 100,
+          windowStartEpochS: 100,
+          windowEndEpochS: 200,
+          title: null,
+        };
+        // Identical values still represent a new local playback session.
+        const localArchive = { ...castArchive };
+        const { player, calls } = makeMockPlayer();
+        const chromecast: UseChromecastResult = {
+          devices: [],
+          discovering: false,
+          session: {
+            deviceId: "dev-1",
+            deviceName: "TV",
+            state: "playing",
+            streamUrl: "https://example.com/live.m3u8",
+            channelName: null,
+            channelLogo: null,
+            errorMessage: null,
+          },
+          error: null,
+          statusSynced: true,
+          statusListenerActive: true,
+          refreshDevices: async () => {},
+          cast: async () => {},
+          stop: async () => {},
+        };
+        let handle!: ReturnType<typeof useLazyPlayback>;
+        const root = createRoot(container);
+        try {
+          await act(async () => {
+            root.render(
+              React.createElement(DeferredPlaybackHarness, {
+                sourceIdentity: "playlist-cast-archive",
+                options: {},
+                onHandle: (next) => {
+                  handle = next;
+                },
+              }),
+            );
+          });
+          await act(async () => {
+            handle.syncRuntime({
+              streamPlayer: {
+                ...player,
+                archiveSession: scenario === "recovered live cast" ? null : castArchive,
+              },
+              chromecast,
+            });
+          });
+          await act(async () => {
+            // The cast ending and local archive starting arrive in one snapshot,
+            // like PlaybackRuntime's layout-effect sync during Guide fallback.
+            handle.syncRuntime({
+              streamPlayer: {
+                ...player,
+                archiveSession: scenario === "cast archive" ? castArchive : localArchive,
+              },
+              chromecast: { ...chromecast, session: null },
+            });
+          });
+          expect(calls).toEqual(
+            scenario === "cast archive" ? [{ method: "setArchiveSession", args: [null] }] : [],
+          );
+        } finally {
+          await act(async () => root.unmount());
+        }
+      });
+    });
+  }
+});
 
 function StrictModePlaybackHost({
   counters,
