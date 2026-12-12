@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
 import React, { act, StrictMode, useEffect, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { CastSessionBanner } from "../src/components/AppBanners";
@@ -28,6 +28,7 @@ import {
   verifyAllArchives,
   verifyArchives,
 } from "../src/lib/archiveVerifyRun";
+import * as dispatcharrMeta from "../src/lib/dispatcharrMeta";
 import {
   type DispatcharrModule,
   finalizeScanLaunch,
@@ -2300,6 +2301,10 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
       console.warn = () => {};
       let observed: DispatcharrModule | null = null;
       const root = createRoot(container);
+      // Exercise a cold load even when another component test warmed the cache.
+      const cachedModule = spyOn(dispatcharrMeta, "getLoadedDispatcharrModule").mockReturnValue(
+        null,
+      );
       try {
         await act(async () => {
           root.render(
@@ -2344,12 +2349,10 @@ describe("S5 + S11 + S12: Dispatcharr module recovery, scan revalidation, and sa
         });
         expect(attempt).toBe(2);
         expect(observed).toBe(fakeMod);
-
-        await act(async () => {
-          root.unmount();
-        });
       } finally {
+        cachedModule.mockRestore();
         console.warn = prevWarn;
+        await act(async () => root.unmount());
       }
     });
   });
