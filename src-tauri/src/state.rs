@@ -90,6 +90,25 @@ impl Drop for LocalPlaybackState {
     }
 }
 
+#[derive(Default)]
+struct PlaybackScreenshots {
+    blocked_windows: HashSet<String>,
+    active: Option<(String, CancellationToken, CancellationToken)>,
+}
+
+pub struct PlaybackCapture<'a> {
+    state: &'a AppState,
+    pub cancel: CancellationToken,
+}
+
+impl Drop for PlaybackCapture<'_> {
+    fn drop(&mut self) {
+        if let Some((_, _, finished)) = self.state.screenshots().active.take() {
+            finished.cancel();
+        }
+    }
+}
+
 pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub proxy_client: Mutex<Option<(reqwest::Client, bool)>>,
@@ -136,10 +155,7 @@ pub struct AppState {
     /// Held for a manual sample capture. Process-wide because every window
     /// shares the provider's connection limit and the output folder.
     pub sample_capture_lock: Mutex<()>,
-    /// Cancels an in-flight fallback playback screenshot capture if the user
-    /// starts playing, scanning, or probing on a single-connection provider.
-    pub playback_screenshot_cancel: std::sync::Mutex<Option<(u64, CancellationToken)>>,
-    pub playback_screenshot_seq: std::sync::atomic::AtomicU64,
+    playback_screenshots: std::sync::Mutex<PlaybackScreenshots>,
 }
 
 impl AppState {
@@ -154,8 +170,7 @@ impl AppState {
             theater_layouts: std::sync::Mutex::new(HashMap::new()),
             media_roots: std::sync::Mutex::new(HashSet::new()),
             sample_capture_lock: Mutex::new(()),
-            playback_screenshot_cancel: std::sync::Mutex::new(None),
-            playback_screenshot_seq: std::sync::atomic::AtomicU64::new(0),
+            playback_screenshots: Default::default(),
             cast_lifecycle_lock: Mutex::new(()),
             window_scan_states: Mutex::new(HashMap::new()),
             quick_check_tokens: Mutex::new(HashMap::new()),
@@ -172,6 +187,53 @@ impl AppState {
             update_available: Mutex::new(None),
             update_check_wake: Notify::new(),
         })
+    }
+
+    fn screenshots(&self) -> std::sync::MutexGuard<'_, PlaybackScreenshots> {
+        self.playback_screenshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub async fn try_playback_capture(&self, window: &str) -> Option<PlaybackCapture<'_>> {
+        let scans = self.window_scan_states.lock().await;
+        let mut gate = self.screenshots();
+        if !gate.blocked_windows.is_empty()
+            || gate.active.is_some()
+            || scans.values().any(|scan| scan.scanning)
+        {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        gate.active = Some((window.to_owned(), cancel.clone(), CancellationToken::new()));
+        Some(PlaybackCapture {
+            state: self,
+            cancel,
+        })
+    }
+
+    /// Reserve before signalling cancellation. The capture guard stays alive
+    /// through ffmpeg's kill and wait, including when several windows interrupt it.
+    pub async fn interrupt_playback_capture(&self, window: &str, reserve: bool) {
+        let finished = {
+            let mut gate = self.screenshots();
+            if reserve {
+                gate.blocked_windows.insert(window.to_owned());
+            }
+            let Some((owner, cancel, finished)) = &gate.active else {
+                return;
+            };
+            if !reserve && owner != window {
+                return;
+            }
+            cancel.cancel();
+            finished.clone()
+        };
+        finished.cancelled().await;
+    }
+
+    pub fn release_playback_capture_block(&self, window: &str) {
+        self.screenshots().blocked_windows.remove(window);
     }
 
     pub async fn with_window_scan_state<R>(
@@ -413,6 +475,30 @@ mod tests {
     use crate::models::playlist::PlaylistPreview;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn foreground_work_waits_for_capture_exit_and_blocks_other_windows() {
+        let state = AppState::new();
+        let capture = state.try_playback_capture("first").await.unwrap();
+        let interrupt = state.interrupt_playback_capture("second", true);
+        tokio::pin!(interrupt);
+        assert!(futures::poll!(&mut interrupt).is_pending());
+        assert!(capture.cancel.is_cancelled());
+        drop(capture);
+        interrupt.await;
+        assert!(state.try_playback_capture("first").await.is_none());
+        state.release_playback_capture_block("second");
+        assert!(state.try_playback_capture("first").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn playback_capture_refuses_a_scan_in_another_window() {
+        let state = AppState::new();
+        state
+            .with_window_scan_state("second", |scan| scan.scanning = true)
+            .await;
+        assert!(state.try_playback_capture("first").await.is_none());
+    }
 
     fn preview() -> PlaylistPreview {
         PlaylistPreview {

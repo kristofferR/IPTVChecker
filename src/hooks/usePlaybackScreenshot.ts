@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isSingleConnectionPlaylist, type PlayerState } from "../lib/playback";
+import { isSingleConnectionPlaylist, type PlayerState } from "../lib/playbackMeta";
 import {
+  blocksPlaybackScreenshot,
   captureVideoFrame,
   enqueueFallbackCapture,
+  fallbackTarget,
   matchesPlaybackCaptureTarget,
-  type PendingFallbackCapture,
+  needsPlaybackScreenshot,
+  PlaybackCaptureQueue,
 } from "../lib/playbackScreenshot";
-import { isScanActive } from "../lib/scanState";
 import {
   cancelPlaybackScreenshot,
   capturePlaybackScreenshot,
+  reservePlaybackConnection,
   savePlaybackScreenshot,
 } from "../lib/tauri";
 import type { ChannelResult, PlaylistPreview, ScreenshotFormat } from "../lib/types";
@@ -23,13 +26,27 @@ function playlistSourceKey(playlist: PlaylistPreview | null): string | null {
   return playlist ? (playlist.source_identity ?? playlist.file_path) : null;
 }
 
-function attemptKey(sourceKey: string, channelIndex: number, url: string): string {
-  return `${sourceKey}::${channelIndex}::${url}`;
-}
-
-function hasRunningArchiveProbe(): boolean {
-  const state = useAppStore.getState();
-  return Object.values(state.archiveProbes).some((probe) => probe.running);
+// Keep the reservation across related IPCs and after handing a stream to
+// an external player. A store subscription sees pending launches synchronously.
+function trackProviderActivity() {
+  let release: (() => void) | undefined;
+  const sync = () => {
+    if (blocksPlaybackScreenshot(useAppStore.getState())) {
+      if (release) return;
+      const connection = reservePlaybackConnection();
+      release = connection.release;
+      void connection.ready.catch(() => {});
+    } else {
+      release?.();
+      release = undefined;
+    }
+  };
+  sync();
+  const unsubscribe = useAppStore.subscribe(sync);
+  return () => {
+    unsubscribe();
+    release?.();
+  };
 }
 
 export interface UsePlaybackScreenshotOptions {
@@ -68,30 +85,14 @@ export function usePlaybackScreenshot({
   updateResult,
 }: UsePlaybackScreenshotOptions) {
   const playlist = useAppStore((s) => s.playlist);
-  const scanState = useAppStore((s) => s.scanState);
-  const playIntentActive = useAppStore((s) => s.playIntentActive);
-  const castActive = useAppStore((s) => s.castActive);
-  const externalPlaybackActive = useAppStore((s) => s.externalPlaybackActive);
-  const sampleCaptureActive = useAppStore((s) => s.sampleCaptureActive);
-  const archiveVerifyRunActive = useAppStore((s) => s.archiveVerifyRun !== null);
-  const archiveProbeActive = useAppStore((s) =>
-    Object.values(s.archiveProbes).some((probe) => probe.running),
-  );
-
+  const busy = useAppStore(blocksPlaybackScreenshot);
   const sourceKey = playlistSourceKey(playlist);
-  const attemptedRef = useRef(new Set<string>());
-  const pendingFallbacksRef = useRef<PendingFallbackCapture[]>([]);
-  const backendInFlightRef = useRef(false);
-  const drainActiveRef = useRef(false);
-  const [fallbackQueueTick, setFallbackQueueTick] = useState(0);
+  const queue = useRef(new PlaybackCaptureQueue());
+  const [wake, setWake] = useState({ interrupted: false });
 
-  // Clear session state and cancel any fallback capture on playlist change.
+  useEffect(trackProviderActivity, []);
   useEffect(() => {
-    attemptedRef.current.clear();
-    pendingFallbacksRef.current = [];
-    if (backendInFlightRef.current) {
-      void cancelPlaybackScreenshot().catch(() => {});
-    }
+    queue.current = new PlaybackCaptureQueue();
   }, [sourceKey]);
 
   const applySavedScreenshot = useCallback(
@@ -104,7 +105,7 @@ export function usePlaybackScreenshot({
       const state = useAppStore.getState();
       if (playlistSourceKey(state.playlist) !== expectedSourceKey) return;
       const current = selectResultByIndex(state, channelIndex);
-      if (!current || current.url !== channelUrl || current.screenshot_path) return;
+      if (!needsPlaybackScreenshot(current) || current.url !== channelUrl) return;
       const updated: ChannelResult = {
         ...current,
         screenshot_path: screenshotPath,
@@ -136,16 +137,10 @@ export function usePlaybackScreenshot({
     const state = useAppStore.getState();
     const existing = selectResultByIndex(state, activeChannelIndex);
     if (
-      !existing ||
+      !needsPlaybackScreenshot(existing) ||
       !matchesPlaybackCaptureTarget(activeSourceKey, activeChannelUrl, sourceKey, existing.url) ||
-      existing.screenshot_path ||
-      existing.audio_only
+      queue.current.has(sourceKey, existing)
     ) {
-      return;
-    }
-
-    const key = attemptKey(sourceKey, existing.index, existing.url);
-    if (attemptedRef.current.has(key)) {
       return;
     }
 
@@ -158,7 +153,7 @@ export function usePlaybackScreenshot({
       const latestSourceKey = playlistSourceKey(latestState.playlist);
       const current = selectResultByIndex(latestState, activeChannelIndex);
       if (
-        !current ||
+        !needsPlaybackScreenshot(current) ||
         !matchesPlaybackCaptureTarget(
           activeSourceKey,
           activeChannelUrl,
@@ -166,8 +161,6 @@ export function usePlaybackScreenshot({
           current.url,
         ) ||
         current.url !== existing.url ||
-        current.screenshot_path ||
-        current.audio_only ||
         latestState.settings.skip_screenshots
       ) {
         return;
@@ -183,35 +176,28 @@ export function usePlaybackScreenshot({
           timer = setTimeout(() => runCapture(2), SECOND_BLANK_RETRY_MS);
           return;
         }
-        attemptedRef.current.add(key);
         return;
       }
 
-      attemptedRef.current.add(key);
-
       if (capture.kind === "captured") {
-        void savePlaybackScreenshot({
-          channelIndex: current.index,
-          channelName: current.name,
-          source: sourceKey,
-          format: capture.format,
-          dataBase64: capture.dataBase64,
-        })
-          .then((savedPath) => {
+        void queue.current
+          .save(sourceKey, current, async () => {
+            const savedPath = await savePlaybackScreenshot({
+              channelIndex: current.index,
+              channelName: current.name,
+              source: sourceKey,
+              format: capture.format,
+              dataBase64: capture.dataBase64,
+            });
             applySavedScreenshot(sourceKey, current.index, current.url, savedPath);
           })
           .catch(() => {});
-        return;
-      }
-
-      if (capture.kind === "tainted") {
-        enqueueFallbackCapture(pendingFallbacksRef.current, {
-          result: current,
+      } else if (capture.kind === "tainted") {
+        enqueueFallbackCapture(queue.current.pending, {
+          result: fallbackTarget(current, videoElement.getAttribute("src")),
           sourceKey,
         });
-        if (!drainActiveRef.current) {
-          setFallbackQueueTick((tick) => tick + 1);
-        }
+        if (!queue.current.running) setWake({ interrupted: false });
       }
     };
 
@@ -237,115 +223,41 @@ export function usePlaybackScreenshot({
     videoElement,
   ]);
 
-  // Fallback queue drain for cross-origin native HLS channels whose `<canvas>`
-  // was tainted. Runs sequentially (most recently viewed channel first) while
-  // multi-connection playlists are not scanning, or once single-connection
-  // playlists return to idle. Cancels and re-queues immediately if playback,
-  // scanning, probing, or sample capture resumes.
   const singleConnection = isSingleConnectionPlaylist(playlist);
-  const blockedByActivity =
-    isScanActive(scanState) ||
-    sampleCaptureActive ||
-    (singleConnection &&
-      (playerState !== "idle" ||
-        playIntentActive ||
-        castActive ||
-        externalPlaybackActive ||
-        archiveProbeActive ||
-        archiveVerifyRunActive));
+  const blockedByActivity = busy || (singleConnection && playerState !== "idle");
 
   useEffect(() => {
-    if (blockedByActivity) {
-      if (backendInFlightRef.current) {
-        void cancelPlaybackScreenshot().catch(() => {});
-      }
-      return;
-    }
+    const captures = queue.current;
+    if (blockedByActivity || skipScreenshots || !sourceKey || !captures.pending.length) return;
 
-    if (
-      skipScreenshots ||
-      !sourceKey ||
-      pendingFallbacksRef.current.length === 0 ||
-      fallbackQueueTick < 0
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    const drain = async () => {
-      if (drainActiveRef.current) return;
-      drainActiveRef.current = true;
-      try {
-        while (!cancelled && pendingFallbacksRef.current.length > 0) {
-          const state = useAppStore.getState();
-          const isSingle = isSingleConnectionPlaylist(state.playlist);
-          if (
-            state.settings.skip_screenshots ||
-            playlistSourceKey(state.playlist) !== sourceKey ||
-            isScanActive(state.scanState) ||
-            state.sampleCaptureActive ||
-            (isSingle &&
-              (state.playIntentActive ||
-                state.castActive ||
-                state.externalPlaybackActive ||
-                state.archiveVerifyRun !== null ||
-                hasRunningArchiveProbe()))
-          ) {
-            return;
-          }
-
-          const target = pendingFallbacksRef.current.pop();
-          if (!target) return;
-          if (target.sourceKey !== sourceKey) continue;
-
-          const current = selectResultByIndex(state, target.result.index);
-          if (!current || current.url !== target.result.url || current.screenshot_path) {
-            continue;
-          }
-
-          backendInFlightRef.current = true;
-          let savedPath: string | null = null;
-          try {
-            savedPath = await capturePlaybackScreenshot(current, target.sourceKey);
-          } catch {
-            savedPath = null;
-          } finally {
-            backendInFlightRef.current = false;
-          }
-
-          if (savedPath) {
-            applySavedScreenshot(target.sourceKey, current.index, current.url, savedPath);
-          } else if (cancelled) {
-            // Re-queue the interrupted channel so it completes next time idle.
-            if (playlistSourceKey(useAppStore.getState().playlist) === target.sourceKey) {
-              enqueueFallbackCapture(pendingFallbacksRef.current, target);
-            }
-            return;
-          }
-        }
-      } finally {
-        drainActiveRef.current = false;
-      }
-    };
-
-    const delayMs = singleConnection ? IDLE_FALLBACK_DEBOUNCE_MS : 0;
+    // Another window can keep the provider busy without changing our store.
+    const delay = wake.interrupted ? 1000 : singleConnection ? IDLE_FALLBACK_DEBOUNCE_MS : 0;
     const timer = setTimeout(() => {
-      void drain();
-    }, delayMs);
+      const state = useAppStore.getState();
+      if (
+        blocksPlaybackScreenshot(state) ||
+        state.settings.skip_screenshots ||
+        playlistSourceKey(state.playlist) !== sourceKey
+      )
+        return;
+
+      void captures.runNext(
+        async (target) => {
+          const current = selectResultByIndex(state, target.result.index);
+          if (!needsPlaybackScreenshot(current) || current.url !== target.result.url) return;
+          const savedPath = await capturePlaybackScreenshot(target.result, target.sourceKey);
+          if (savedPath === null) return "interrupted";
+          applySavedScreenshot(target.sourceKey, current.index, current.url, savedPath);
+        },
+        (interrupted) => {
+          if (queue.current === captures) setWake({ interrupted });
+        },
+      );
+    }, delay);
 
     return () => {
-      cancelled = true;
       clearTimeout(timer);
-      if (backendInFlightRef.current) {
-        void cancelPlaybackScreenshot().catch(() => {});
-      }
+      if (captures.running) void cancelPlaybackScreenshot().catch(() => {});
     };
-  }, [
-    applySavedScreenshot,
-    blockedByActivity,
-    fallbackQueueTick,
-    singleConnection,
-    skipScreenshots,
-    sourceKey,
-  ]);
+  }, [applySavedScreenshot, blockedByActivity, wake, singleConnection, skipScreenshots, sourceKey]);
 }

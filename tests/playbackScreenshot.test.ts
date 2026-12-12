@@ -1,16 +1,153 @@
 import { describe, expect, test } from "bun:test";
 import {
+  blocksPlaybackScreenshot,
   captureVideoFrame,
   computeThumbnailDimensions,
   enqueueFallbackCapture,
+  fallbackTarget,
   isSampledRgbaNearlyBlank,
   matchesPlaybackCaptureTarget,
+  needsPlaybackScreenshot,
   type PendingFallbackCapture,
+  PlaybackCaptureQueue,
   parseCanvasDataUrl,
 } from "../src/lib/playbackScreenshot";
-import type { ChannelResult } from "../src/lib/types";
+import {
+  captureSampleClip,
+  openChannelInPlayer,
+  quickCheckChannel,
+  startScan,
+} from "../src/lib/tauri";
+import type { ChannelResult, PlaylistPreview, ScanConfig } from "../src/lib/types";
+import { useAppStore } from "../src/store";
 
 describe("playbackScreenshot", () => {
+  const live = {
+    index: 1,
+    name: "Sample",
+    url: "https://example.com/live/1.ts",
+    content_type: "live",
+    stream_url: null,
+    screenshot_path: null,
+    audio_only: false,
+    extinf_line: "",
+    metadata_lines: [],
+  } as ChannelResult;
+
+  test("only live video without a thumbnail is eligible", () => {
+    expect(needsPlaybackScreenshot(live)).toBe(true);
+    expect(needsPlaybackScreenshot({ ...live, content_type: "movie" })).toBe(false);
+    expect(needsPlaybackScreenshot({ ...live, content_type: "series" })).toBe(false);
+    expect(needsPlaybackScreenshot({ ...live, audio_only: true })).toBe(false);
+    expect(needsPlaybackScreenshot({ ...live, screenshot_path: "saved.png" })).toBe(false);
+  });
+
+  test("the native HLS route goes to ffmpeg while identity stays on the TS channel", () => {
+    const hls = "https://example.com/live/1.m3u8";
+    expect(fallbackTarget(live, hls)).toMatchObject({ url: live.url, stream_url: hls });
+    expect(fallbackTarget(live, "blob:local")).toBe(live);
+  });
+
+  test("pending launches and Guide or batched catch-up checks occupy a limited account", () => {
+    const idle = {
+      ...useAppStore.getInitialState(),
+      playlist: { single_provider: true } as PlaylistPreview,
+    };
+    expect(blocksPlaybackScreenshot(idle)).toBe(false);
+    expect(blocksPlaybackScreenshot({ ...idle, externalLaunchPendingCount: 1 })).toBe(true);
+    expect(blocksPlaybackScreenshot({ ...idle, archiveGuideTestRunning: true })).toBe(true);
+    expect(blocksPlaybackScreenshot({ ...idle, runningArchiveProbeCount: 1 })).toBe(true);
+  });
+
+  test("foreground IPC waits for capture exit and overlapping starts share a reservation", async () => {
+    const previous = globalThis.window;
+    const calls: string[] = [];
+    const exit = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const sample = Promise.withResolvers<void>();
+    globalThis.window = {
+      __TAURI_INTERNALS__: {
+        invoke: (cmd: string, args: { blocked?: boolean }) => {
+          if (cmd === "cancel_playback_screenshot") {
+            calls.push(args.blocked ? "reserve" : "release");
+            if (args.blocked) return exit.promise;
+            released.resolve();
+          } else {
+            calls.push(cmd);
+            if (cmd === "capture_sample_clip") return sample.promise;
+          }
+          return Promise.resolve();
+        },
+      },
+    } as unknown as Window & typeof globalThis;
+    try {
+      const clip = captureSampleClip(live, "source");
+      const others = Promise.all([
+        startScan({} as ScanConfig),
+        quickCheckChannel(live),
+        openChannelInPlayer(live),
+      ]);
+      await Promise.resolve();
+      expect(calls).toEqual(["reserve"]);
+      exit.resolve();
+      await others;
+      expect(calls).toEqual([
+        "reserve",
+        "capture_sample_clip",
+        "start_scan",
+        "quick_check_channel",
+        "open_channel_in_player",
+      ]);
+      sample.resolve();
+      await clip;
+      await released.promise;
+      expect(calls.at(-1)).toBe("release");
+    } finally {
+      globalThis.window = previous;
+    }
+  });
+
+  test("an interruption wakes an idle drain only after it releases the in-flight entry", async () => {
+    const queue = new PlaybackCaptureQueue();
+    const target = { result: live, sourceKey: "a" };
+    enqueueFallbackCapture(queue.pending, target);
+    const ipc = Promise.withResolvers<"interrupted">();
+    const wakes: boolean[] = [];
+    const drain = queue.runNext(
+      () => ipc.promise,
+      () => wakes.push(queue.running),
+    );
+    expect(queue.pending).toHaveLength(0);
+    expect(queue.has("a", live)).toBe(true);
+    ipc.resolve("interrupted");
+    await drain;
+    expect(wakes).toEqual([false]);
+    expect(queue.pending).toEqual([target]);
+  });
+
+  test("failed writes, failed captures and queue eviction all permit replay", async () => {
+    const queue = new PlaybackCaptureQueue();
+    const write = queue.save("a", live, async () => {
+      throw new Error("disk full");
+    });
+    expect(queue.has("a", live)).toBe(true);
+    await expect(write).rejects.toThrow("disk full");
+    expect(queue.has("a", live)).toBe(false);
+    const target = { result: live, sourceKey: "a" };
+    enqueueFallbackCapture(queue.pending, target);
+    await queue.runNext(
+      async () => {
+        throw new Error("ffmpeg failed");
+      },
+      () => {},
+    );
+    expect(queue.has("a", live)).toBe(false);
+    enqueueFallbackCapture(queue.pending, target);
+    enqueueFallbackCapture(queue.pending, { ...target, sourceKey: "b" }, 1);
+    expect(queue.has("a", live)).toBe(false);
+    expect(queue.has("b", live)).toBe(true);
+  });
+
   test("computes thumbnail dimensions bounded to 1280px width", () => {
     expect(computeThumbnailDimensions(1920, 1080)).toEqual({ width: 1280, height: 720 });
     expect(computeThumbnailDimensions(3840, 2160)).toEqual({ width: 1280, height: 720 });

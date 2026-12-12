@@ -1,9 +1,39 @@
+import type { AppStore } from "../store/types";
+import { isSingleConnectionPlaylist } from "./playbackMeta";
+import { isScanActive } from "./scanState";
 import type { ChannelResult, ScreenshotFormat } from "./types";
 
 const MAX_THUMBNAIL_WIDTH = 1280;
 const WEBP_QUALITY = 0.85;
 const BLANK_LUMA_THRESHOLD = 8;
 export const MAX_PENDING_FALLBACK_CAPTURES = 25;
+
+export function blocksPlaybackScreenshot(state: AppStore): boolean {
+  return (
+    isScanActive(state.scanState) ||
+    state.sampleCaptureActive ||
+    (isSingleConnectionPlaylist(state.playlist) &&
+      (state.playIntentActive ||
+        state.castActive ||
+        state.externalPlaybackActive ||
+        state.externalLaunchPendingCount > 0 ||
+        state.archiveGuideTestRunning ||
+        state.archiveVerifyRun !== null ||
+        state.runningArchiveProbeCount > 0))
+  );
+}
+
+export function needsPlaybackScreenshot(result: ChannelResult | null): result is ChannelResult {
+  return (
+    !!result && result.content_type === "live" && !result.audio_only && !result.screenshot_path
+  );
+}
+
+// Native playback assigns the successful route to <video src>. MSE blob URLs
+// are local to the webview and cannot be passed to ffmpeg.
+export function fallbackTarget(result: ChannelResult, src: string | null): ChannelResult {
+  return src && /^https?:\/\//i.test(src) ? { ...result, stream_url: src } : result;
+}
 
 export interface PendingFallbackCapture {
   result: ChannelResult;
@@ -32,6 +62,63 @@ export function enqueueFallbackCapture(
   queue.push(entry);
   if (queue.length > maxSize) {
     queue.splice(0, queue.length - maxSize);
+  }
+}
+
+export class PlaybackCaptureQueue {
+  pending: PendingFallbackCapture[] = [];
+  private active: PendingFallbackCapture | null = null;
+  private saving = new Set<string>();
+
+  get running() {
+    return this.active !== null;
+  }
+
+  has(sourceKey: string, result: ChannelResult): boolean {
+    const matches = (entry: PendingFallbackCapture) =>
+      entry.sourceKey === sourceKey &&
+      entry.result.index === result.index &&
+      entry.result.url === result.url;
+    return (
+      this.saving.has(this.key(sourceKey, result)) ||
+      (this.active !== null && matches(this.active)) ||
+      this.pending.some(matches)
+    );
+  }
+
+  private key(sourceKey: string, result: ChannelResult) {
+    return JSON.stringify([sourceKey, result.index, result.url]);
+  }
+
+  async save(sourceKey: string, result: ChannelResult, write: () => Promise<void>) {
+    const key = this.key(sourceKey, result);
+    this.saving.add(key);
+    try {
+      await write();
+    } finally {
+      this.saving.delete(key);
+    }
+  }
+
+  async runNext(
+    capture: (target: PendingFallbackCapture) => Promise<"interrupted" | undefined>,
+    wake: (interrupted: boolean) => void,
+  ) {
+    if (this.active) return;
+    const target = this.pending.pop();
+    if (!target) return;
+    this.active = target;
+    let interrupted = false;
+    try {
+      interrupted = (await capture(target)) === "interrupted";
+      if (interrupted) enqueueFallbackCapture(this.pending, target);
+    } catch {
+      // A failed capture can be retried on a later play.
+    } finally {
+      this.active = null;
+      // An idle transition during the IPC may have seen an empty queue.
+      if (this.pending.length) wake(interrupted);
+    }
   }
 }
 
