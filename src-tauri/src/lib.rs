@@ -1138,6 +1138,7 @@ pub fn run() {
             commands::player::get_streaming_proxy_key,
             commands::playback::start_local_playback,
             commands::playback::stop_local_playback,
+            commands::playback::set_player_fullscreen,
             commands::chromecast::discover_chromecasts,
             commands::chromecast::cast_to_device,
             commands::chromecast::stop_cast,
