@@ -484,6 +484,8 @@ async fn classify_initial_upstream_url(url: &str, trusted: bool) -> Result<bool,
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoProxyEntry {
     Wildcard,
+    /// Windows' `<local>`: hostnames without a dot, such as `panel`.
+    LocalNames,
     Ip(std::net::IpAddr),
     Ipv4Net(u32, u32),
     Ipv6Net(u128, u128),
@@ -498,6 +500,9 @@ impl NoProxyEntry {
         }
         if entry == "*" {
             return Some(Self::Wildcard);
+        }
+        if entry.eq_ignore_ascii_case("<local>") {
+            return Some(Self::LocalNames);
         }
         if let Some((ip_part, prefix_part)) = entry.split_once('/') {
             let ip_clean = ip_part.trim_start_matches('[').trim_end_matches(']');
@@ -547,6 +552,7 @@ impl NoProxyEntry {
     fn matches_domain(&self, host: &str) -> bool {
         match self {
             Self::Wildcard => true,
+            Self::LocalNames => !host.contains('.'),
             Self::Domain(entry) => {
                 if entry.eq_ignore_ascii_case(host)
                     || entry
@@ -1462,7 +1468,12 @@ fn get_or_create_proxy_client(
     let entry = if let Some(entry) = guard.get_mut(&key) {
         entry
     } else {
-        let jar = Arc::new(Jar::default());
+        // One jar for both DNS policies: an HLS manifest fetched with private
+        // access can set a CDN cookie its unkeyed variant requests need.
+        let jar = guard
+            .get(&(accept_invalid_certs, !allow_private))
+            .map(|sibling| Arc::clone(&sibling.jar))
+            .unwrap_or_default();
         let direct = build_proxy_client(
             accept_invalid_certs,
             allow_private,
@@ -4181,6 +4192,27 @@ segment.ts
         assert_eq!(
             normalize_windows_proxy_override("*.local;10.*;192.168.1.5"),
             "local,10.0.0.0/8,192.168.1.5"
+        );
+    }
+
+    #[test]
+    fn windows_local_override_bypasses_single_label_hosts_only() {
+        let no_proxy = normalize_windows_proxy_override("<local>");
+        let rules = SystemProxyRules::from_parts(
+            Some("http://127.0.0.1:8080"),
+            None,
+            None,
+            Some(&no_proxy),
+        );
+        let route = |url: &str| rules.proxy_for(&Url::parse(url).unwrap()).unwrap();
+        assert_eq!(route("http://panel/live.m3u8"), None);
+        assert_eq!(
+            route("http://panel.example.test/live.m3u8"),
+            Some("http://127.0.0.1:8080/")
+        );
+        assert_eq!(
+            route("http://192.168.1.5/live.m3u8"),
+            Some("http://127.0.0.1:8080/")
         );
     }
 
