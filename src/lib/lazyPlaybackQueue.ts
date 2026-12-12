@@ -435,20 +435,3 @@ export class NativeCastReadinessController {
     return this.readiness === "active" ? { kind: "active" } : { kind: "ready" };
   }
 }
-
-export async function ensureNativeCastStoppedIfUnknown(options: {
-  castStatusKnown: boolean;
-  getCastStatus: () => Promise<CastSession | null>;
-  stopCast: () => Promise<void>;
-}): Promise<boolean> {
-  if (options.castStatusKnown) return false;
-  const controller = new NativeCastReadinessController();
-  const result = await controller.probe(options.getCastStatus);
-  if (result.status === "unknown") {
-    throw result.error;
-  }
-  if (result.status !== "active") return false;
-  await options.stopCast();
-  controller.markStopped();
-  return true;
-}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { resolveArchivePlayback } from "../lib/archive";
 import { isCastSessionActive } from "../lib/cast";
 import { isArchiveVerificationBlockingPlayback } from "../lib/externalPlayback";
@@ -575,7 +575,7 @@ export function useLazyPlayback(
   }, [getCastReadiness, getCastStatusFn, stopCastFn]);
 
   /**
-   * Probes native cast readiness for a connection-limited scan when the lazy
+   * Probes native cast readiness for a connection-limited action when the lazy
    * playback runtime has not yet mounted.
    */
   const checkNativeCastActiveForConnection =
@@ -593,6 +593,12 @@ export function useLazyPlayback(
         forceFreshProbe: !hasSyncedListener,
       });
     }, [getCastReadiness, getCastStatusFn]);
+
+  // Archive actions can run before any row mounts the playback runtime.
+  useLayoutEffect(() => {
+    useAppStore.setState({ checkNativeCastActiveForConnection });
+    return () => useAppStore.setState({ checkNativeCastActiveForConnection: null });
+  }, [checkNativeCastActiveForConnection]);
 
   const getPlaybackActionToken = useCallback(() => playActionTokenRef.current, []);
 

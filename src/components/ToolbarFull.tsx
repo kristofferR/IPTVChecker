@@ -39,6 +39,7 @@ import { formatCount, getLocale, localeDirection, type MessageKey, t } from "../
 import { hasArchive } from "../lib/archive";
 import { type ArchiveVerifyMode, archiveVerdict } from "../lib/archiveVerification";
 import type { ArchiveVerifyBlocker, ArchiveVerifyOutcome } from "../lib/archiveVerifyRun";
+import type { DispatcharrOrders } from "../lib/dispatcharr";
 import {
   type DispatcharrStatusFilter,
   hasDispatcharrSource,
@@ -82,8 +83,8 @@ const dispatcharrFixAllLazy = createRetryableLazy(() =>
   import("./DispatcharrFixAll").then((m) => ({ default: m.DispatcharrFixAll })),
 );
 
-export function preloadExportMenu(): void {
-  void exportMenuLazy.preload();
+export function preloadExportMenu(): Promise<void> {
+  return exportMenuLazy.preload();
 }
 
 const VERIFY_MODE_STORAGE_KEY = "catchup-verify-mode";
@@ -125,25 +126,31 @@ function verifyBlockedReason(blocker: ArchiveVerifyBlocker | null): string {
 
 type VerifyTargets = Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0];
 
+interface VerifyRequest {
+  scope: ExportScope;
+  targets: VerifyTargets;
+  mode: ArchiveVerifyMode;
+  expectedGeneration: number;
+  expectedScanToken: number;
+  /** Order used to resolve the targets, including on retry. */
+  dispatcharrOrders: DispatcharrOrders;
+}
+
 async function runVerifyArchives(
-  targets: VerifyTargets,
-  mode: ArchiveVerifyMode,
-  expectedGeneration: number,
-  expectedScanToken: number,
+  request: VerifyRequest,
 ): Promise<
   | { ok: true; outcome: ArchiveVerifyOutcome; blocker: ArchiveVerifyBlocker | null }
   | { ok: false; error: unknown }
 > {
   try {
     const { archiveVerifyBlocker, verifyArchives } = await import("../lib/archiveVerifyRun");
-    const state = useAppStore.getState();
-    if (
-      state.archiveProbeGeneration !== expectedGeneration ||
-      state.scanRunToken !== expectedScanToken
-    ) {
-      return { ok: true, outcome: "stale", blocker: null };
-    }
-    const outcome = await verifyArchives(targets, mode, expectedGeneration, expectedScanToken);
+    const outcome = await verifyArchives(
+      request.targets,
+      request.mode,
+      request.expectedGeneration,
+      request.expectedScanToken,
+      request.dispatcharrOrders,
+    );
     return { ok: true, outcome, blocker: outcome === "blocked" ? archiveVerifyBlocker() : null };
   } catch (error) {
     console.warn("[Toolbar] Failed to load archive verification module:", error);
@@ -265,13 +272,7 @@ const ToolbarFull = memo(function ToolbarFull({
   // verifies the same rows.
   const [verifyLoadFailure, setVerifyLoadFailure] = useState<{
     kind: "load" | "blocked";
-    scope: ExportScope;
-    targets: VerifyTargets;
-    /** Dispatcharr stream order the targets were resolved against. */
-    dispatcharrOrders: Record<number, number[]>;
-    mode: ArchiveVerifyMode;
-    expectedGeneration: number;
-    expectedScanToken: number;
+    request: VerifyRequest;
     attempts: number;
     message: string;
   } | null>(null);
@@ -279,8 +280,8 @@ const ToolbarFull = memo(function ToolbarFull({
   useEffect(() => {
     setVerifyLoadFailure((prev) =>
       prev &&
-      prev.expectedGeneration === archiveProbeGeneration &&
-      prev.expectedScanToken === scanRunToken
+      prev.request.expectedGeneration === archiveProbeGeneration &&
+      prev.request.expectedScanToken === scanRunToken
         ? prev
         : null,
     );
@@ -502,32 +503,20 @@ const ToolbarFull = memo(function ToolbarFull({
     }
     return targets;
   };
-  const launchVerification = (
-    scope: ExportScope,
-    targets: VerifyTargets,
-    mode: ArchiveVerifyMode,
-    expectedGeneration: number,
-    expectedScanToken: number,
-    attempts = 0,
-  ) => {
+  const launchVerification = (request: VerifyRequest, attempts = 0) => {
     setVerifyLoadFailure(null);
-    void runVerifyArchives(targets, mode, expectedGeneration, expectedScanToken).then((result) => {
+    void runVerifyArchives(request).then((result) => {
       if (result.ok && result.outcome !== "blocked") return;
       const latest = useAppStore.getState();
       if (
-        latest.archiveProbeGeneration !== expectedGeneration ||
-        latest.scanRunToken !== expectedScanToken
+        latest.archiveProbeGeneration !== request.expectedGeneration ||
+        latest.scanRunToken !== request.expectedScanToken
       ) {
         return;
       }
       setVerifyLoadFailure({
         kind: result.ok ? "blocked" : "load",
-        scope,
-        targets,
-        dispatcharrOrders: latest.dispatcharrOrders,
-        mode,
-        expectedGeneration,
-        expectedScanToken,
+        request,
         attempts,
         message: result.ok ? verifyBlockedReason(result.blocker) : errorToString(result.error),
       });
@@ -539,9 +528,14 @@ const ToolbarFull = memo(function ToolbarFull({
     setVerifyMenuVisible(false);
     const targets = resolveVerifyTargets(verifyScope);
     if (!targets) return;
-    const { archiveProbeGeneration: expectedGeneration, scanRunToken: expectedScanToken } =
-      useAppStore.getState();
-    launchVerification(verifyScope, targets, verifyMode, expectedGeneration, expectedScanToken, 0);
+    launchVerification({
+      scope: verifyScope,
+      targets,
+      mode: verifyMode,
+      expectedGeneration: archiveProbeGeneration,
+      expectedScanToken: scanRunToken,
+      dispatcharrOrders,
+    });
   };
 
   // The table already expands a selected channel to its streams (and keeps a
@@ -564,7 +558,8 @@ const ToolbarFull = memo(function ToolbarFull({
     selectedIndices,
   });
 
-  useEffect(() => {
+  // A queued File export runs in the child menu’s passive effect.
+  useLayoutEffect(() => {
     exportContextRef.current = {
       resultChunks,
       hasDispatcharr,
@@ -1290,26 +1285,23 @@ const ToolbarFull = memo(function ToolbarFull({
                     }
                     const latest = useAppStore.getState();
                     if (
-                      latest.archiveProbeGeneration !== verifyLoadFailure.expectedGeneration ||
-                      latest.scanRunToken !== verifyLoadFailure.expectedScanToken
+                      latest.archiveProbeGeneration !==
+                        verifyLoadFailure.request.expectedGeneration ||
+                      latest.scanRunToken !== verifyLoadFailure.request.expectedScanToken
                     ) {
                       setVerifyLoadFailure(null);
                       return;
                     }
-                    if (latest.dispatcharrOrders !== verifyLoadFailure.dispatcharrOrders) {
+                    if (latest.dispatcharrOrders !== verifyLoadFailure.request.dispatcharrOrders) {
                       // Streams were linked or unlinked since; the saved rows
                       // may be stale, so confirm the scope again.
-                      setVerifyScope(verifyLoadFailure.scope);
+                      setVerifyScope(verifyLoadFailure.request.scope);
                       setVerifyLoadFailure(null);
                       setVerifyMenuVisible(true);
                       return;
                     }
                     launchVerification(
-                      verifyLoadFailure.scope,
-                      verifyLoadFailure.targets,
-                      verifyLoadFailure.mode,
-                      verifyLoadFailure.expectedGeneration,
-                      verifyLoadFailure.expectedScanToken,
+                      verifyLoadFailure.request,
                       verifyLoadFailure.kind === "load"
                         ? verifyLoadFailure.attempts + 1
                         : verifyLoadFailure.attempts,

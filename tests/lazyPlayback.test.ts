@@ -3,6 +3,7 @@ import React, { act, StrictMode, useEffect, useLayoutEffect, useRef } from "reac
 import { createRoot } from "react-dom/client";
 import { ExportMenu, shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
 import { LazyFeature } from "../src/components/FeatureErrorBoundary";
+import ToolbarFull, { preloadExportMenu } from "../src/components/ToolbarFull";
 import {
   type UseChromecastDeps,
   type UseChromecastResult,
@@ -24,11 +25,11 @@ import {
   hasDispatcharrExtinf,
   hasDispatcharrSource,
   isDispatcharrPlaceholderFast,
+  loadDispatcharrModule,
   resolveDispatcharrLinkedForScan,
 } from "../src/lib/dispatcharrMeta";
 import { hasPendingExternalLaunch, openExternalWithGuards } from "../src/lib/externalPlayback";
 import {
-  ensureNativeCastStoppedIfUnknown,
   LazyCastActionQueue,
   LazyPlaybackCommandQueue,
   NativeCastReadinessController,
@@ -48,6 +49,7 @@ import type {
   PlaylistPreview,
 } from "../src/lib/types";
 import { useAppStore } from "../src/store";
+import { playlistSourcePatch } from "../src/store/slices/playlistSlice";
 
 function makeChannel(index: number, extinfLine = "#EXTINF:-1,Channel"): ChannelResult {
   return {
@@ -159,6 +161,7 @@ function withMinimalDom<T>(fn: (container: HTMLElement) => Promise<T>): Promise<
       childNodes: [] as Record<string, unknown>[],
       style: {},
       dataset: {},
+      options: [],
       setAttribute() {},
       setAttributeNS() {},
       removeAttribute() {},
@@ -451,22 +454,12 @@ describe("LazyCastActionQueue & S6 native cast probe", () => {
     const getCastStatus = mock(async () => activeSession);
     const stopCast = mock(async () => {});
 
-    const stopped = await ensureNativeCastStoppedIfUnknown({
-      castStatusKnown: false,
-      getCastStatus,
-      stopCast,
-    });
-    expect(stopped).toBe(true);
-    expect(getCastStatus).toHaveBeenCalledTimes(1);
+    const readiness = new NativeCastReadinessController();
+    const action = { getCastStatus, stopCast, isStillCurrent: () => true };
+    expect(await readiness.ensureStoppedForAction(action)).toEqual({ kind: "ready" });
+    expect(readiness.state).toBe("stopped");
+    expect(await readiness.ensureStoppedForAction(action)).toEqual({ kind: "ready" });
     expect(stopCast).toHaveBeenCalledTimes(1);
-
-    // Once cast status is known, skip the native probe entirely.
-    const skipped = await ensureNativeCastStoppedIfUnknown({
-      castStatusKnown: true,
-      getCastStatus,
-      stopCast,
-    });
-    expect(skipped).toBe(false);
     expect(getCastStatus).toHaveBeenCalledTimes(1);
   });
 });
@@ -2785,4 +2778,214 @@ describe("Review feedback regressions", () => {
     cancelArchiveVerificationBridge();
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
+});
+
+test("idle channel table excludes Dispatcharr editing and cell code", async () => {
+  const build = await Bun.build({
+    entrypoints: ["src/components/ChannelTable.tsx"],
+    splitting: true,
+    packages: "external",
+    metafile: true,
+  });
+  const inputs = build.metafile.outputs["./ChannelTable.js"].inputs;
+  expect(Object.keys(inputs)).toContain("src/components/ChannelRow.tsx");
+  for (const file of [
+    "src/lib/dispatcharr.ts",
+    "src/lib/dispatcharrEdits.ts",
+    "src/components/DispatcharrCells.tsx",
+  ]) {
+    expect(Object.keys(inputs)).not.toContain(file);
+  }
+});
+
+test("a fresh open of the same source invalidates both queued and already rendered File exports", () => {
+  const previous = useAppStore.getState();
+  try {
+    const row = makeChannel(1);
+    previous.setPlaylist({
+      file_path: "/tmp/test.m3u",
+      channels: [row],
+    } as unknown as PlaylistPreview);
+    previous.queueMenuExportRequest("csv");
+    const queued = useAppStore.getState().menuExportRequest;
+    expect(shouldExecuteMenuExportRequest(queued, null, "/tmp/test.m3u", false, false)).toBe(true);
+    const replacement = {
+      ...useAppStore.getState().playlist!,
+      channels: [makeChannel(2)],
+    } as unknown as PlaylistPreview;
+    previous.setPlaylist(replacement);
+    expect(useAppStore.getState().menuExportRequest).toBe(queued);
+    useAppStore.setState((state) => playlistSourcePatch(state, replacement, true));
+    expect(useAppStore.getState().menuExportRequest).toBeNull();
+    expect(shouldExecuteMenuExportRequest(queued, null, "/tmp/test.m3u", false, false)).toBe(false);
+  } finally {
+    useAppStore.setState(previous);
+  }
+});
+
+test("a queued File export uses the newly loaded Dispatcharr view before the menu consumes it", async () => {
+  await withMinimalDom(async (container) => {
+    const previous = useAppStore.getState();
+    const root = createRoot(container);
+    const rows = [1, 2].map((id) =>
+      makeChannel(
+        id,
+        `#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="${id}",Test`,
+      ),
+    );
+    const exported: ChannelResult[][] = [];
+    const win = window as unknown as Record<string, unknown>;
+    const internals = win.__TAURI_INTERNALS__;
+    win.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args: { results: ChannelResult[] }) => {
+        if (cmd === "plugin:dialog|save") return "/tmp/test.csv";
+        if (cmd === "export_csv") exported.push(args.results);
+        return null;
+      },
+      transformCallback: () => 0,
+    };
+    const noop = () => {};
+    try {
+      await preloadExportMenu();
+      useAppStore.setState({
+        playlist: {
+          file_name: "test.m3u",
+          file_path: "/tmp/test.m3u",
+          groups: [],
+          channels: rows,
+        } as unknown as PlaylistPreview,
+        resultChunks: [rows],
+        resultCount: rows.length,
+        dispatcharrOrders: { 10: [2] },
+        selectedRowCount: 0,
+        selectedChannelIndices: [],
+        scanState: "idle",
+      });
+      previous.queueMenuExportRequest("csv");
+      await act(async () => {
+        root.render(
+          React.createElement(ToolbarFull, {
+            onOpen: noop,
+            onOpenFolder: noop,
+            onOpenUrl: noop,
+            onOpenXtream: noop,
+            onOpenDispatcharr: noop,
+            onSavePlaylist: noop,
+            onManageSavedPlaylists: noop,
+            onStartScan: noop,
+            onPauseScan: noop,
+            onResumeScan: noop,
+            onStopScan: noop,
+            onOpenSettings: noop,
+            onToggleReport: noop,
+          }),
+        );
+      });
+      await act(async () => {
+        await loadDispatcharrModule();
+      });
+      expect(useAppStore.getState().menuExportRequest).toBeNull();
+      expect(exported.map((items) => items.map((item) => item.index))).toEqual([[2]]);
+    } finally {
+      await act(async () => root.unmount());
+      useAppStore.setState(previous);
+      win.__TAURI_INTERNALS__ = internals;
+    }
+  });
+});
+
+test("Verify All checks a surviving native cast before runtime mount and rechecks occupancy after IPC", async () => {
+  await withMinimalDom(async (container) => {
+    const previous = useAppStore.getState();
+    const root = createRoot(container);
+    const row = { ...makeChannel(1), catchup_days: 1 };
+    const probe = makeDeferred<CastSession | null>();
+    const getCastStatus = mock(() => probe.promise);
+    try {
+      useAppStore.setState({
+        playlist: {
+          file_path: "/tmp/test.m3u",
+          channels: [row],
+          single_provider: true,
+        } as unknown as PlaylistPreview,
+        resultChunks: [[row]],
+        scanState: "idle",
+        castActive: false,
+        playIntentActive: false,
+        externalLaunchPendingCount: 0,
+        externalPlaybackActive: false,
+      });
+      await act(async () => {
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "/tmp/test.m3u",
+            options: { getCastStatus },
+            onHandle: () => {},
+          }),
+        );
+      });
+      const verify = verifyAllArchives("quick");
+      expect(getCastStatus).toHaveBeenCalledTimes(1);
+      probe.resolve({
+        deviceId: "test",
+        deviceName: "Test",
+        state: "playing",
+        channelName: "Test",
+        errorMessage: null,
+      });
+      expect(await verify).toBe("blocked");
+      const next = makeDeferred<CastSession | null>();
+      getCastStatus.mockImplementation(() => next.promise);
+      const retry = verifyAllArchives("quick");
+      previous.beginExternalLaunch();
+      next.resolve(null);
+      expect(await retry).toBe("blocked");
+      previous.endExternalLaunch();
+      getCastStatus.mockImplementation(async () => {
+        throw new Error("Unavailable");
+      });
+      expect(await verifyAllArchives("quick")).toBe("blocked");
+      expect(getCastStatus).toHaveBeenCalledTimes(3);
+      expect(useAppStore.getState().archiveVerifyRun).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      useAppStore.setState(previous);
+    }
+  });
+});
+
+test("filtered verification rejects targets unlinked while the verifier loaded, including on retry", async () => {
+  const previous = useAppStore.getState();
+  const row = { ...makeChannel(1), catchup_days: 1 };
+  const orders = { 10: [1, 2] };
+  try {
+    const status = makeDeferred<{ kind: "ready" }>();
+    const checkCast = mock(() => status.promise);
+    useAppStore.setState({
+      playlist: { single_provider: true } as PlaylistPreview,
+      dispatcharrOrders: orders,
+      checkNativeCastActiveForConnection: checkCast,
+      scanState: "idle",
+      castActive: false,
+      playIntentActive: false,
+      externalLaunchPendingCount: 0,
+    });
+    const launch = () =>
+      verifyArchives(
+        [row],
+        "quick",
+        previous.archiveProbeGeneration,
+        previous.scanRunToken,
+        orders,
+      );
+    const pending = launch();
+    expect(checkCast).toHaveBeenCalledTimes(1);
+    useAppStore.setState({ dispatcharrOrders: { 10: [2] } });
+    status.resolve({ kind: "ready" });
+    expect(await pending).toBe("stale");
+    expect(await launch()).toBe("stale");
+    expect(checkCast).toHaveBeenCalledTimes(1);
+  } finally {
+    useAppStore.setState(previous);
+  }
 });

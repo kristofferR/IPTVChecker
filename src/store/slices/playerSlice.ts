@@ -4,6 +4,7 @@ import type { AppStore, PlayerSlice } from "../types";
 export const createPlayerSlice: StateCreator<AppStore, [], [], PlayerSlice> = (set) => ({
   playIntentActive: false,
   castActive: false,
+  checkNativeCastActiveForConnection: null,
   externalPlaybackActive: false,
   externalLaunchPendingCount: 0,
   pendingPlaybackChannel: null,

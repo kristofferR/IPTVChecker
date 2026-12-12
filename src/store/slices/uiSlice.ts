@@ -118,6 +118,7 @@ export const createUiSlice: StateCreator<AppStore, [], [], UiSlice> = (set, get)
           id: nextMenuExportRequestId,
           action,
           sourceIdentity,
+          sourceGeneration: state.playlistSourceGeneration,
         },
       };
     }),

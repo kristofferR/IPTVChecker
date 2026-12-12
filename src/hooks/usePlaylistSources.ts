@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { dispatcharrTableLazy } from "../components/channelTableLoader";
 import { formatCount, t } from "../i18n";
 import { applyXtreamArchiveUpdates, applyXtreamArchiveUpdatesToPreview } from "../lib/archive";
 import { suspendArchiveProbes } from "../lib/archiveProbe";
@@ -13,7 +14,6 @@ import {
 import { cancelEpgLoadsBridge as cancelEpgLoads } from "../lib/epgCancelBridge";
 import { errorToString, formatPlaylistOpenError, formatSourceReloadError } from "../lib/errors";
 import { logger } from "../lib/logger";
-import { clearPlaybackTelemetry } from "../lib/playbackTelemetryBridge";
 import {
   parseDispatcharrRecent,
   parseXtreamRecent,
@@ -60,6 +60,7 @@ import type {
   XtreamOpenRequest,
 } from "../lib/types";
 import { selectResultByIndex, useAppStore } from "../store";
+import { playlistSourcePatch } from "../store/slices/playlistSlice";
 import type { SyncFromPlaylistOptions } from "./useScan";
 
 // Non-reactive store access for writes inside callbacks/effects.
@@ -214,12 +215,6 @@ export async function runHideVodUpdate({
       buildCommitPatch: (s) => {
         const preview = nextPreview!;
         const visible = visibleIndices!;
-        const previousIdentity = s.playlist?.source_identity ?? s.playlist?.file_path;
-        const nextIdentity = preview.source_identity ?? preview.file_path;
-        const sourceChanged = previousIdentity !== nextIdentity;
-        if (sourceChanged) {
-          clearPlaybackTelemetry();
-        }
         const latestNextSelected = s.selectedChannelIndices.filter((index) => visible.has(index));
         const latestNextRowCount =
           latestNextSelected.length === s.selectedChannelIndices.length
@@ -233,13 +228,7 @@ export async function runHideVodUpdate({
           runningArchiveProbeCount: 0,
           archiveProbeGeneration: s.archiveProbeGeneration + 1,
           epgLoadSummary: null,
-          playlist: preview,
-          ...(sourceChanged
-            ? {
-                playlistSourceGeneration: s.playlistSourceGeneration + 1,
-                menuExportRequest: null,
-              }
-            : {}),
+          ...playlistSourcePatch(s, preview),
           groupFilter: resolvePreservedGroupFilter(s.groupFilter, preview.groups),
           // The table recounts its rows once some drop out; until then the count
           // only has to stay within what is left.
@@ -429,9 +418,10 @@ export function usePlaylistSources({
           return null;
         }
 
+        const dispatcharr = hasDispatcharrSource(cachedPreview);
         const [restoreAddedRows] = await Promise.all([
           mode === "reapplySourceFilter" &&
-          (hasDispatcharrSource(cachedPreview) || getStore().dispatcharrAddedRows.length > 0)
+          (dispatcharr || getStore().dispatcharrAddedRows.length > 0)
             ? import("../lib/dispatcharrEdits")
                 .then((m) => m.computeRestoredAddedRows)
                 .catch((error) => {
@@ -439,12 +429,13 @@ export function usePlaylistSources({
                   return null;
                 })
             : Promise.resolve(null),
-          hasDispatcharrSource(cachedPreview)
+          dispatcharr
             ? loadDispatcharrModule().catch((error) => {
                 logger.warn("[Playlist] Failed to preload Dispatcharr module:", error);
                 return null;
               })
             : Promise.resolve(null),
+          dispatcharr && dispatcharrTableLazy.preload(),
         ]);
         if (!shouldApply()) {
           return null;
@@ -474,22 +465,12 @@ export function usePlaylistSources({
             // Cancel any outgoing EPG load that started while `initFromPlaylist`
             // was awaiting scan reset; incoming loads serialize behind this.
             void cancelEpgLoads();
-            const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
-            const nextIdentity = preview.source_identity ?? preview.file_path;
-            const sourceChanged = previousIdentity !== nextIdentity;
-            if (sourceChanged) {
-              clearPlaybackTelemetry();
-            }
             return {
-              playlist: preview,
-              ...(sourceChanged || mode === "freshOpen"
-                ? { playlistSourceGeneration: state.playlistSourceGeneration + 1 }
-                : {}),
+              ...playlistSourcePatch(state, preview, mode === "freshOpen"),
               cachedSourcePreview: cachedPreview,
               currentSourceDescriptor: descriptor,
               lastAppliedSourceFilter: appliedSourceFilter,
               playlistOpenError: null,
-              ...(sourceChanged ? { menuExportRequest: null } : {}),
               ...(mode === "freshOpen"
                 ? {
                     search: "",

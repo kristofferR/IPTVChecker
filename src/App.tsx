@@ -14,6 +14,7 @@ import {
 } from "react";
 import { setLiquidGlassEffect } from "tauri-plugin-liquid-glass-api";
 import { AppBanners } from "./components/AppBanners";
+import { channelTableLazy, dispatcharrTableLazy } from "./components/channelTableLoader";
 import { LazyFeature } from "./components/FeatureErrorBoundary";
 import { FilterBar } from "./components/FilterBar";
 import { ProgressBar } from "./components/ProgressBar";
@@ -70,9 +71,6 @@ import type {
 import { selectResultByIndex, useAppStore } from "./store";
 import type { OpenSourceDialogState } from "./store/types";
 
-const channelTableLazy = createRetryableLazy(() =>
-  import("./components/ChannelTable").then((m) => ({ default: m.ChannelTable })),
-);
 const archiveVerifyBarLazy = createRetryableLazy(() =>
   import("./components/ArchiveVerifyBar").then((m) => ({ default: m.ArchiveVerifyBar })),
 );
@@ -1141,13 +1139,13 @@ export default function App() {
    *  account allows; a scan would take another. Says so and returns true. */
   const playbackHoldsProvider = useCallback(() => {
     const state = getStore();
+    if (!isSingleConnectionPlaylist(state.playlist)) return false;
     // Never allow a scan (or offer "confirm closed") while an external player
     // launch IPC is still in flight on any single-connection playlist.
-    if (hasPendingExternalLaunch() && isSingleConnectionPlaylist(state.playlist)) {
+    if (hasPendingExternalLaunch()) {
       state.setScanInputError(t("app.scan.stopPlaybackFirst"));
       return true;
     }
-    if (!state.playlist?.dispatcharr_limited_accounts) return false;
     // The app cannot see an external player close; ask, as catch-up does.
     if (
       state.externalPlaybackActive &&
@@ -1184,7 +1182,7 @@ export default function App() {
         return false;
       }
       if (playbackHoldsProvider()) return false;
-      if (state.playlist.dispatcharr_limited_accounts && !state.castActive) {
+      if (isSingleConnectionPlaylist(state.playlist) && !state.castActive) {
         const castStatus = await checkNativeCastActiveForConnection();
         if (castStatus.kind === "aborted_stale") return false;
         if (castStatus.kind === "active") {
@@ -1792,6 +1790,20 @@ export default function App() {
 
   const handleCaptureSample = useCallback(
     async (result: ChannelResult) => {
+      const initial = getStore();
+      if (isSingleConnectionPlaylist(initial.playlist) && !initial.castActive) {
+        const status = await checkNativeCastActiveForConnection();
+        const latest = getStore();
+        if (
+          status.kind === "aborted_stale" ||
+          latest.playlistSourceGeneration !== initial.playlistSourceGeneration ||
+          latest.scanRunToken !== initial.scanRunToken ||
+          isScanActive(latest.scanState)
+        )
+          return;
+        if (status.kind === "active") throw new Error(t("app.sample.stopCasting"));
+        if (status.kind === "unknown") throw status.error;
+      }
       const {
         playlist: playlistAtStart,
         playIntentActive,
@@ -1843,7 +1855,7 @@ export default function App() {
         getStore().setSelectedChannel(updated);
       }
     },
-    [handleStopPlayer, updateResult],
+    [checkNativeCastActiveForConnection, handleStopPlayer, updateResult],
   );
 
   const handleToggleSidebar = useCallback(() => {
@@ -2014,7 +2026,7 @@ export default function App() {
   const channelTableElement = (
     <LazyFeature
       key="ChannelTable"
-      loader={channelTableLazy}
+      loader={hasDispatcharrSource(playlist) ? dispatcharrTableLazy : channelTableLazy}
       featureName="ChannelTable"
       suspenseFallback={<div className="flex-1 min-h-0" />}
       componentProps={{
