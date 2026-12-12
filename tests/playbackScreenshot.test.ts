@@ -13,9 +13,11 @@ import {
   parseCanvasDataUrl,
 } from "../src/lib/playbackScreenshot";
 import {
+  cancelScan,
   captureSampleClip,
   openChannelInPlayer,
   quickCheckChannel,
+  resetScan,
   startScan,
 } from "../src/lib/tauri";
 import type { ChannelResult, PlaylistPreview, ScanConfig } from "../src/lib/types";
@@ -123,6 +125,42 @@ describe("playbackScreenshot", () => {
     await drain;
     expect(wakes).toEqual([false]);
     expect(queue.pending).toEqual([target]);
+  });
+
+  test("Stop and playlist reset cancel scan starts waiting for thumbnail teardown", async () => {
+    const previous = globalThis.window;
+    try {
+      for (const stop of [cancelScan, resetScan]) {
+        const exit = Promise.withResolvers<void>();
+        const entered = Promise.withResolvers<void>();
+        const released = Promise.withResolvers<void>();
+        const calls: string[] = [];
+        globalThis.window = {
+          __TAURI_INTERNALS__: {
+            invoke: (cmd: string, args: { blocked?: boolean }) => {
+              calls.push(cmd);
+              if (cmd === "cancel_playback_screenshot") {
+                if (args.blocked) {
+                  entered.resolve();
+                  return exit.promise;
+                }
+                released.resolve();
+              }
+              return Promise.resolve("run-id");
+            },
+          },
+        } as unknown as Window & typeof globalThis;
+        const scan = startScan({} as ScanConfig);
+        await entered.promise;
+        await stop();
+        exit.resolve();
+        expect(await scan).toBeNull();
+        await released.promise;
+        expect(calls).not.toContain("start_scan");
+      }
+    } finally {
+      globalThis.window = previous;
+    }
   });
 
   test("failed writes, failed captures and queue eviction all permit replay", async () => {
