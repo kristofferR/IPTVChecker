@@ -98,11 +98,11 @@ fn generate_synthetic_xmltv(
     gz_path: &Path,
     channels: usize,
     programmes_per_channel: usize,
-) -> Result<(u64, u64), String> {
-    let xml_file = File::create(xml_path).map_err(|e| format!("create xml: {e}"))?;
+) -> Result<(), String> {
+    let xml_file = File::create_new(xml_path).map_err(|e| format!("create xml: {e}"))?;
     let mut xml_writer = BufWriter::with_capacity(256 * 1024, xml_file);
 
-    let gz_file = File::create(gz_path).map_err(|e| format!("create gz: {e}"))?;
+    let gz_file = File::create_new(gz_path).map_err(|e| format!("create gz: {e}"))?;
     let mut gz_writer = GzEncoder::new(
         BufWriter::with_capacity(256 * 1024, gz_file),
         Compression::default(),
@@ -180,13 +180,7 @@ fn generate_synthetic_xmltv(
     let mut gz_inner = gz_writer.finish().map_err(|e| format!("finish gz: {e}"))?;
     gz_inner.flush().map_err(|e| format!("flush gz: {e}"))?;
 
-    let xml_bytes = fs::metadata(xml_path)
-        .map_err(|e| format!("stat xml: {e}"))?
-        .len();
-    let gz_bytes = fs::metadata(gz_path)
-        .map_err(|e| format!("stat gz: {e}"))?
-        .len();
-    Ok((xml_bytes, gz_bytes))
+    Ok(())
 }
 
 fn median_ms(samples: &mut [f64]) -> f64 {
@@ -229,7 +223,8 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Usage: cargo run --release --example epg_bench -- [--channels N] [--programmes-per-channel N] [--runs N] [--queries N]"
+            "Usage: cargo run --release --example epg_bench -- [--channels N] [--programmes-per-channel N] [--runs N] [--queries N] [--fixture-dir DIR]\n\
+             Use the same --fixture-dir across revisions to generate once and reuse identical XML and gzip bytes."
         );
         return Ok(());
     }
@@ -244,12 +239,27 @@ fn main() -> Result<(), String> {
     let runs = parse_arg_usize(&args, "--runs", DEFAULT_RUNS).max(1);
     let queries = parse_arg_usize(&args, "--queries", DEFAULT_QUERIES).max(1);
 
-    let temp_dir = TempBenchDir::new()?;
-    let xml_path = temp_dir.path.join("synthetic-guide.xml");
-    let gz_path = temp_dir.path.join("synthetic-guide.xml.gz");
-
-    let (xml_bytes, gz_bytes) =
+    let temp_dir;
+    let dir = if let Some(i) = args.iter().position(|arg| arg == "--fixture-dir") {
+        let dir = Path::new(args.get(i + 1).ok_or("missing --fixture-dir path")?);
+        fs::create_dir_all(dir).map_err(|e| format!("create fixture directory: {e}"))?;
+        dir
+    } else {
+        temp_dir = TempBenchDir::new()?;
+        &temp_dir.path
+    };
+    let name = format!("synthetic-{channels}x{programmes_per_channel}.xml");
+    let xml_path = dir.join(&name);
+    let gz_path = dir.join(format!("{name}.gz"));
+    if !xml_path.exists() && !gz_path.exists() {
         generate_synthetic_xmltv(&xml_path, &gz_path, channels, programmes_per_channel)?;
+    }
+    let xml_bytes = fs::metadata(&xml_path)
+        .map_err(|e| format!("stat xml: {e}"))?
+        .len();
+    let gz_bytes = fs::metadata(&gz_path)
+        .map_err(|e| format!("stat gz: {e}"))?
+        .len();
 
     let wanted_10pct: HashSet<String> = (0..channels)
         .step_by(10)

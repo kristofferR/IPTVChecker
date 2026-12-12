@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::Manager;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -72,6 +72,8 @@ struct EpgLoadContext {
     force_refresh: bool,
     cancel: CancellationToken,
     any_downloaded_fresh: AtomicBool,
+    active_paths: Mutex<HashSet<PathBuf>>,
+    max_cache_bytes: u64,
 }
 
 async fn load_one_epg_source(
@@ -92,6 +94,11 @@ async fn load_one_epg_source(
     .await?;
     if downloaded_fresh {
         ctx.any_downloaded_fresh.store(true, Ordering::Release);
+        // Hold the lock through eviction so a new reader cannot start using
+        // a cache hit between the directory scan and removal.
+        let active = ctx.active_paths.lock().await;
+        epg::prune_epg_cache_async_with_limit(&ctx.cache_dir, active.clone(), ctx.max_cache_bytes)
+            .await;
     }
     let source_identity = source;
     let parse_path = path.clone();
@@ -146,7 +153,11 @@ fn spawn_next_epg_group(
                 if ctx.cancel.is_cancelled() {
                     break;
                 }
-                match load_one_epg_source(source.clone(), Arc::clone(&ctx)).await {
+                let path = epg::cache_path_for(&ctx.cache_dir, &source);
+                ctx.active_paths.lock().await.insert(path.clone());
+                let result = load_one_epg_source(source.clone(), Arc::clone(&ctx)).await;
+                ctx.active_paths.lock().await.remove(&path);
+                match result {
                     Ok(partial) => {
                         group_index.merge(partial);
                         statuses.push((idx, source, Ok(())));
@@ -240,20 +251,22 @@ async fn load_epg_sources_with_cache_limit(
         force_refresh,
         cancel: cancel.clone(),
         any_downloaded_fresh: AtomicBool::new(false),
+        active_paths: Mutex::default(),
+        max_cache_bytes,
     });
 
-    // Group sources sharing the same cache path so repeated URLs run strictly
-    // in request order while distinct cache paths load concurrently.
+    // Some providers allow only one active download. Keep their URLs in
+    // request order while loading independent origins concurrently.
     let total = sources.len();
     let mut groups: Vec<Vec<(usize, String)>> = Vec::new();
-    let mut group_indices: HashMap<PathBuf, usize> = HashMap::new();
+    let mut group_indices: HashMap<Option<url::Origin>, usize> = HashMap::new();
     for (idx, source) in sources.into_iter().enumerate() {
-        let cache_path = epg::cache_path_for(&cache_dir, &source);
-        if let Some(&group_idx) = group_indices.get(&cache_path) {
+        let origin = url::Url::parse(&source).ok().map(|url| url.origin());
+        if let Some(&group_idx) = group_indices.get(&origin) {
             groups[group_idx].push((idx, source));
         } else {
             let group_idx = groups.len();
-            group_indices.insert(cache_path, group_idx);
+            group_indices.insert(origin, group_idx);
             groups.push(vec![(idx, source)]);
         }
     }
@@ -272,7 +285,7 @@ async fn load_epg_sources_with_cache_limit(
         match joined {
             Ok(group_result) => {
                 if !cancel.is_cancelled() && join_error.is_none() {
-                    // Distinct cache-path groups carry disjoint source keys, while
+                    // Distinct origin groups carry disjoint source keys, while
                     // repeated URLs were already merged in request order within their group.
                     index.merge(group_result.index);
                 }
@@ -294,7 +307,7 @@ async fn load_epg_sources_with_cache_limit(
     // All spawned readers have finished; enforce the cache cap even if the
     // batch was cancelled or failed after committing fresh downloads.
     if ctx.any_downloaded_fresh.load(Ordering::Acquire) {
-        epg::prune_epg_cache_async_with_limit(&cache_dir, None, max_cache_bytes).await;
+        epg::prune_epg_cache_async_with_limit(&cache_dir, HashSet::new(), max_cache_bytes).await;
     }
 
     if let Some(error) = join_error {
@@ -498,16 +511,18 @@ mod tests {
             .expect("bind fail_b server");
         let fail_b_addr = fail_b_listener.local_addr().expect("fail_b addr");
 
-        // Both /s1.xml and /s2.xml block on a 2-party barrier, proving real
-        // concurrent overlap (a sequential loader would time out here).
+        // The first content request must overlap a different origin (fail_a),
+        // while the second request to the same provider has to wait.
         let overlap_barrier = Arc::new(Barrier::new(2));
         let barrier_clone = Arc::clone(&overlap_barrier);
         let content_server = tokio::spawn(async move {
+            let first_finished = Arc::new(AtomicBool::new(false));
             loop {
                 let Ok((mut socket, _)) = content_listener.accept().await else {
                     break;
                 };
                 let barrier = Arc::clone(&barrier_clone);
+                let first_finished = Arc::clone(&first_finished);
                 tokio::spawn(async move {
                     let mut req = vec![0u8; 1024];
                     let n = socket.read(&mut req).await.unwrap_or(0);
@@ -517,7 +532,7 @@ mod tests {
                         .next()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    if path == "/s1.xml" || path == "/s2.xml" {
+                    if path == "/s1.xml" {
                         tokio::time::timeout(Duration::from_secs(5), barrier.wait())
                             .await
                             .expect("concurrent EPG requests must overlap at barrier");
@@ -527,6 +542,9 @@ mod tests {
                             "200 OK",
                             "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>Source 1</title></programme></tv>",
                         ),
+                        "/s2.xml" if !first_finished.load(Ordering::Acquire) => {
+                            ("429 Too Many Requests", "busy")
+                        }
                         "/s2.xml" => (
                             "200 OK",
                             "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>Source 2</title></programme></tv>",
@@ -538,6 +556,9 @@ mod tests {
                         body.len()
                     );
                     let _ = socket.write_all(response.as_bytes()).await;
+                    if path == "/s1.xml" {
+                        first_finished.store(true, Ordering::Release);
+                    }
                 });
             }
         });
@@ -548,6 +569,9 @@ mod tests {
             if let Ok((mut socket, _)) = fail_a_listener.accept().await {
                 let mut req = vec![0u8; 512];
                 let _ = socket.read(&mut req).await;
+                tokio::time::timeout(Duration::from_secs(5), overlap_barrier.wait())
+                    .await
+                    .expect("different origins should overlap");
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 let _ = socket
                     .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops")
@@ -950,21 +974,18 @@ mod tests {
         let fast_cache_path = epg::cache_path_for(&dir_cancel, &fast_url);
         let cancel = CancellationToken::new();
         let cancel_trigger = cancel.clone();
-        let fast_path_wait = fast_cache_path.clone();
-
         let trigger_task = tokio::spawn(async move {
-            let _ = slow_started_rx.await;
-            for _ in 0..200 {
-                if fast_path_wait.exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            assert!(
-                fast_path_wait.exists(),
-                "fast source should commit before cancel"
-            );
+            slow_started_rx.await.expect("second download started");
+            let bytes_before_cancel = cached_bin_bytes(fast_cache_path.parent().unwrap());
             cancel_trigger.cancel();
+            assert!(
+                fast_cache_path.exists(),
+                "first source should commit before cancel"
+            );
+            assert!(
+                bytes_before_cancel <= cap,
+                "prune before the next download completes"
+            );
         });
 
         let err = load_epg_sources_with_cache_limit(
