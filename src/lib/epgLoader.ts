@@ -142,8 +142,9 @@ export function ensureEpgLoaded(): Promise<void> {
   }
   // A superseded load hands its waiters to the replacement, so no guide row
   // queries programmes before the load that answers it has finished.
-  function replacement(): Promise<void> | undefined {
-    return epgLoad && epgLoad.promise !== promise ? epgLoad.promise : undefined;
+  function replacement(): Promise<void> {
+    if (epgLoad && epgLoad.promise !== promise) return epgLoad.promise;
+    throw new Error("EPG load cancelled");
   }
   const promise: Promise<void> = pendingEpgCancel.then(() => {
     if (!currentLoad()) return replacement();
