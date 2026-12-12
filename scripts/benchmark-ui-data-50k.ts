@@ -210,6 +210,8 @@ function main(): void {
     single_provider: true,
     xtream_max_connections: null,
     xtream_account_info: null,
+    dispatcharr_connection: null,
+    dispatcharr_limited_accounts: false,
     total_channels: channels50k.length,
     live_count: channels50k.filter((c) => c.content_type === "live").length,
     movie_count: channels50k.filter((c) => c.content_type === "movie").length,

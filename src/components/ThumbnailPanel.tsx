@@ -135,6 +135,7 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
   const sidebarScreenshotRef = useRef<HTMLImageElement>(null);
   const lightboxPlayerRef = useRef<HTMLDivElement>(null);
   const lightboxMediaRef = useRef<HTMLDivElement>(null);
+  const closingMediaRef = useRef<HTMLDivElement | null>(null);
   const mediaAnimRef = useRef<Animation | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingOpenRectRef = useRef<RectLike | null>(null);
@@ -183,6 +184,7 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
     clearCloseTimer();
     mediaAnimRef.current?.cancel();
     mediaAnimRef.current = null;
+    closingMediaRef.current = null;
     if (theaterMode) {
       setTheaterMode(false);
     }
@@ -226,6 +228,7 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
       closingFromTheaterRef.current = false;
 
       const mediaEl = lightboxMediaRef.current;
+      closingMediaRef.current = null;
       const sidebarRect =
         pendingOpenRectRef.current ??
         sidebarMediaRect(sidebarMediaRef.current, sidebarScreenshotRef.current);
@@ -276,10 +279,12 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
       finished = true;
       clearCloseTimer();
       mediaAnimRef.current = null;
+      closingMediaRef.current = null;
       setLightboxRendered(false);
     };
 
     const mediaEl = lightboxMediaRef.current;
+    closingMediaRef.current = mediaEl;
     const sidebarRect = sidebarMediaRect(sidebarMediaRef.current, sidebarScreenshotRef.current);
 
     if (mediaEl) {
@@ -299,11 +304,24 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
     );
   }, [lightboxOpen, lightboxRendered, clearCloseTimer]);
 
+  // A stopped player can be replaced by a screenshot during close. Remove the
+  // portal before paint instead of showing replacement media without its fade.
+  useLayoutEffect(() => {
+    if (!lightboxOpen && lightboxRendered && closingMediaRef.current !== lightboxMediaRef.current) {
+      clearCloseTimer();
+      mediaAnimRef.current?.cancel();
+      mediaAnimRef.current = null;
+      closingMediaRef.current = null;
+      setLightboxRendered(false);
+    }
+  });
+
   useEffect(() => {
     return () => {
       clearCloseTimer();
       mediaAnimRef.current?.cancel();
       mediaAnimRef.current = null;
+      closingMediaRef.current = null;
     };
   }, [clearCloseTimer]);
 
