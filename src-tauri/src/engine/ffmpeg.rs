@@ -21,7 +21,7 @@ const FFPROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const FFMPEG_BITRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Time allowed for ffmpeg to connect and start reading before a sample
 /// clip's own duration begins to count against the capture timeout.
-const SAMPLE_CLIP_OPEN_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const SAMPLE_CLIP_OPEN_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 const SAMPLE_CLIP_REMUX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// A capture holding only PAT/PMT tables is a few hundred bytes; anything
 /// below this carries no meaningful media.

@@ -794,6 +794,7 @@ async fn probe_in_parallel(
     let combined_diag_timeout = resolve_combined_diag_timeout(
         run_bitrate,
         want_screenshot,
+        sample_clip_secs,
         ffmpeg_bitrate_timeout_secs,
         ffprobe_timeout_secs,
     );
@@ -1042,12 +1043,12 @@ async fn probe_in_parallel(
     format_bitrate_kbps
 }
 
-/// Combined ffmpeg diagnostics timeout: use `ffmpeg_bitrate_timeout_secs` when
-/// profiling bitrate (otherwise `ffprobe_timeout_secs`), always honoring
-/// `MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS` whenever a screenshot is requested.
+/// Keep mixed-provider clip capture within its normal budget while holding the
+/// scan-wide clip lock. An incomplete bitrate sample retries after releasing it.
 fn resolve_combined_diag_timeout(
     run_bitrate: bool,
     want_screenshot: bool,
+    sample_clip_secs: Option<u32>,
     ffmpeg_bitrate_timeout_secs: f64,
     ffprobe_timeout_secs: f64,
 ) -> f64 {
@@ -1056,10 +1057,15 @@ fn resolve_combined_diag_timeout(
     } else {
         ffprobe_timeout_secs
     };
-    if want_screenshot {
+    let timeout = if want_screenshot {
         base.max(MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS)
     } else {
         base
+    };
+    if let Some(secs) = sample_clip_secs {
+        timeout.min(f64::from(secs) + ffmpeg::SAMPLE_CLIP_OPEN_GRACE.as_secs_f64())
+    } else {
+        timeout
     }
 }
 
@@ -5458,15 +5464,48 @@ mod tests {
     #[test]
     fn combined_diag_timeout_preserves_screenshot_floor_when_bitrate_timeout_is_low() {
         assert_eq!(
-            resolve_combined_diag_timeout(true, true, 5.0, 8.0),
+            resolve_combined_diag_timeout(true, true, None, 5.0, 8.0),
             MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS
         );
-        assert_eq!(resolve_combined_diag_timeout(true, true, 30.0, 8.0), 30.0);
-        assert_eq!(resolve_combined_diag_timeout(true, false, 5.0, 8.0), 5.0);
         assert_eq!(
-            resolve_combined_diag_timeout(false, true, 5.0, 8.0),
+            resolve_combined_diag_timeout(true, true, None, 30.0, 8.0),
+            30.0
+        );
+        assert_eq!(
+            resolve_combined_diag_timeout(true, false, None, 5.0, 8.0),
+            5.0
+        );
+        assert_eq!(
+            resolve_combined_diag_timeout(false, true, None, 5.0, 8.0),
             MIN_SCREENSHOT_DIAGNOSTIC_TIMEOUT_SECS
         );
-        assert_eq!(resolve_combined_diag_timeout(false, false, 5.0, 8.0), 8.0);
+        assert_eq!(
+            resolve_combined_diag_timeout(false, false, None, 5.0, 8.0),
+            8.0
+        );
+    }
+
+    #[test]
+    fn combined_clip_capture_does_not_hold_lock_for_extended_diagnostics_timeout() {
+        for run_bitrate in [false, true] {
+            for want_screenshot in [false, true] {
+                for secs in [5, 10] {
+                    assert_eq!(
+                        resolve_combined_diag_timeout(
+                            run_bitrate,
+                            want_screenshot,
+                            Some(secs),
+                            300.0,
+                            300.0,
+                        ),
+                        f64::from(secs) + 20.0,
+                    );
+                }
+                assert_eq!(
+                    resolve_combined_diag_timeout(run_bitrate, want_screenshot, None, 300.0, 300.0,),
+                    300.0,
+                );
+            }
+        }
     }
 }
