@@ -693,6 +693,12 @@ export function useScan() {
 
       try {
         const runId = await startScan(config);
+        if (runId === null) {
+          if (getStore().scanState === "cancelling") {
+            getStore().applyScanRuntime({ scanState: "idle" });
+          }
+          return;
+        }
         activeRunId.current = runId;
         runClock.current = {
           runId,

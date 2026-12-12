@@ -185,6 +185,7 @@ export function usePlaybackScreenshot({
             const savedPath = await savePlaybackScreenshot({
               channelIndex: current.index,
               channelName: current.name,
+              channelUrl: current.url,
               source: sourceKey,
               format: capture.format,
               dataBase64: capture.dataBase64,

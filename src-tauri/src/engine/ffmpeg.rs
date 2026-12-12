@@ -1372,9 +1372,21 @@ async fn capture_screenshot_with_format_using_binary(
     user_agent: &str,
     format: ScreenshotFormat,
     cancel: &CancellationToken,
+    temporary_output: bool,
 ) -> Result<String, AppError> {
-    let output_path =
-        unique_screenshot_output_path(Path::new(output_dir), file_name, format.extension());
+    let output_path = if temporary_output {
+        // Never let ffmpeg write a published cache path. Reserve its own short
+        // name, including when another webview captures this channel on canvas.
+        let path = Path::new(output_dir).join(format!(
+            ".playback-capture-{:032x}.{}",
+            rand::random::<u128>(),
+            format.extension(),
+        ));
+        std::fs::File::create_new(&path)?;
+        path
+    } else {
+        unique_screenshot_output_path(Path::new(output_dir), file_name, format.extension())
+    };
     let output_str = output_path.to_string_lossy().to_string();
     let timeout_duration = std::time::Duration::from_secs(15);
 
@@ -1390,8 +1402,24 @@ async fn capture_screenshot_with_format_using_binary(
         cancel,
         Some(timeout_duration),
     )
-    .await?;
+    .await;
+    let command_output = match command_output {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = std::fs::remove_file(&output_path);
+            return Err(error);
+        }
+    };
     let stderr_summary = stderr_excerpt(&command_output.stderr);
+
+    if temporary_output
+        && !command_output.success
+        && std::fs::metadata(&output_path).is_ok_and(|meta| meta.len() == 0)
+    {
+        // Preserve the input/codec failure instead of blaming the empty
+        // reservation file, which would cause an inappropriate PNG retry.
+        let _ = std::fs::remove_file(&output_path);
+    }
 
     if output_path.exists() {
         if let Err(error) = validate_captured_screenshot(&output_path, format) {
@@ -1446,10 +1474,27 @@ async fn capture_screenshot_with_format(
     user_agent: &str,
     format: ScreenshotFormat,
     cancel: &CancellationToken,
+    own_proxy: bool,
 ) -> Result<String, AppError> {
     let resolved_bin = resolve_binary(host, "ffmpeg");
-    let input_url = prepare_stream_tool_url(host, url, route_hint_url).await;
-    capture_screenshot_with_format_using_binary(
+    let proxy =
+        if own_proxy && should_route_tool_through_stream_proxy_with_hint(url, route_hint_url) {
+            Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                proxy = crate::engine::stream_proxy::start_capture_proxy(
+                    host, proxy_upstream_source_url(url, route_hint_url),
+                ) => proxy?,
+            })
+        } else {
+            None
+        };
+    let input_url = if own_proxy {
+        proxy.as_ref().map_or(url, |proxy| &proxy.url).to_owned()
+    } else {
+        prepare_stream_tool_url(host, url, route_hint_url).await
+    };
+    let result = capture_screenshot_with_format_using_binary(
         resolved_bin,
         &input_url,
         output_dir,
@@ -1457,8 +1502,13 @@ async fn capture_screenshot_with_format(
         user_agent,
         format,
         cancel,
+        own_proxy,
     )
-    .await
+    .await;
+    if let Some(proxy) = proxy {
+        proxy.close().await;
+    }
+    result
 }
 
 /// Capture a screenshot frame from a stream via ffmpeg.
@@ -1473,6 +1523,48 @@ pub async fn capture_screenshot(
     format: ScreenshotFormat,
     cancel: &CancellationToken,
 ) -> Result<String, AppError> {
+    capture_screenshot_inner(
+        host,
+        url,
+        route_hint_url,
+        output_dir,
+        file_name,
+        user_agent,
+        format,
+        cancel,
+        false,
+    )
+    .await
+}
+
+/// Unlike scan captures, foreground playback can interrupt this capture at any
+/// instant. Its proxy must finish before the caller releases the provider slot.
+pub async fn capture_playback_screenshot(
+    host: &dyn Host,
+    url: &str,
+    output_dir: &str,
+    file_name: &str,
+    user_agent: &str,
+    format: ScreenshotFormat,
+    cancel: &CancellationToken,
+) -> Result<String, AppError> {
+    capture_screenshot_inner(
+        host, url, None, output_dir, file_name, user_agent, format, cancel, true,
+    )
+    .await
+}
+
+async fn capture_screenshot_inner(
+    host: &dyn Host,
+    url: &str,
+    route_hint_url: Option<&str>,
+    output_dir: &str,
+    file_name: &str,
+    user_agent: &str,
+    format: ScreenshotFormat,
+    cancel: &CancellationToken,
+    own_proxy: bool,
+) -> Result<String, AppError> {
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
     }
@@ -1486,6 +1578,7 @@ pub async fn capture_screenshot(
         user_agent,
         format,
         cancel,
+        own_proxy,
     )
     .await
     {
@@ -1508,6 +1601,7 @@ pub async fn capture_screenshot(
                 user_agent,
                 ScreenshotFormat::Png,
                 cancel,
+                own_proxy,
             )
             .await
         }
@@ -2778,6 +2872,7 @@ mod tests {
                 "UnitTest",
                 format,
                 &CancellationToken::new(),
+                false,
             )
             .await
             .expect("valid screenshot should be accepted despite non-zero exit");
@@ -2810,6 +2905,7 @@ mod tests {
             "UnitTest",
             ScreenshotFormat::Png,
             &CancellationToken::new(),
+            true,
         )
         .await
         .expect_err("missing output should fail");
@@ -2822,6 +2918,50 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&test_dir).expect("temp dir should be removable");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn playback_capture_never_writes_or_removes_a_concurrent_canvas_image() {
+        for valid_output in [false, true] {
+            let dir = temp_dir("iptv-playback-concurrent");
+            let binary = write_executable_script(
+                &dir,
+                "fake-ffmpeg.sh",
+                &format!(
+                    "#!/bin/sh\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'canvas frame' > \"$(dirname \"$out\")/channel.png\"\nprintf '{}' > \"$out\"\n",
+                    if valid_output {
+                        screenshot_fixture_bytes(ScreenshotFormat::Png)
+                    } else {
+                        "partial image"
+                    },
+                ),
+            );
+            let result = capture_screenshot_with_format_using_binary(
+                binary,
+                "https://example.com/live.m3u8",
+                &dir.to_string_lossy(),
+                "channel",
+                "UnitTest",
+                ScreenshotFormat::Png,
+                &CancellationToken::new(),
+                true,
+            )
+            .await;
+            assert_eq!(
+                std::fs::read(dir.join("channel.png")).unwrap(),
+                b"canvas frame"
+            );
+            if valid_output {
+                let output = PathBuf::from(result.unwrap());
+                assert_ne!(output, dir.join("channel.png"));
+                validate_captured_screenshot(&output, ScreenshotFormat::Png).unwrap();
+            } else {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// Fake ffmpeg that writes fixture media to every output argument (not

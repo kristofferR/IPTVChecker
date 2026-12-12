@@ -1199,6 +1199,11 @@ pub fn run() {
             commands::server_test::test_xtream_servers,
         ])
         .on_page_load(|webview, payload| {
+            if payload.event() == PageLoadEvent::Started {
+                webview
+                    .state::<Arc<AppState>>()
+                    .clear_playback_capture_window(webview.window().label());
+            }
             if payload.event() != PageLoadEvent::Finished {
                 return;
             }
@@ -1220,7 +1225,7 @@ pub fn run() {
                 clear_menu_window_state(_window.label());
                 _window
                     .state::<Arc<AppState>>()
-                    .release_playback_capture_block(_window.label());
+                    .clear_playback_capture_window(_window.label());
                 _window
                     .state::<Arc<AppState>>()
                     .local_playback

@@ -196,6 +196,14 @@ impl AppState {
     }
 
     pub async fn try_playback_capture(&self, window: &str) -> Option<PlaybackCapture<'_>> {
+        // Casts and manual captures can survive a webview reload, which clears
+        // that webview's reservations. Their backend lifetime still wins.
+        let _cast_lifecycle = self.cast_lifecycle_lock.try_lock().ok()?;
+        let cast = self.cast_state.try_lock().ok()?;
+        let _sample = self.sample_capture_lock.try_lock().ok()?;
+        if cast.session.is_some() {
+            return None;
+        }
         let scans = self.window_scan_states.lock().await;
         let mut gate = self.screenshots();
         if !gate.blocked_windows.is_empty()
@@ -234,6 +242,16 @@ impl AppState {
 
     pub fn release_playback_capture_block(&self, window: &str) {
         self.screenshots().blocked_windows.remove(window);
+    }
+
+    pub fn clear_playback_capture_window(&self, window: &str) {
+        let mut gate = self.screenshots();
+        gate.blocked_windows.remove(window);
+        if let Some((owner, cancel, _)) = &gate.active
+            && owner == window
+        {
+            cancel.cancel();
+        }
     }
 
     pub async fn with_window_scan_state<R>(
@@ -498,6 +516,46 @@ mod tests {
             .with_window_scan_state("second", |scan| scan.scanning = true)
             .await;
         assert!(state.try_playback_capture("first").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_releases_only_its_window_and_cancels_its_capture() {
+        let state = AppState::new();
+        state.interrupt_playback_capture("first", true).await;
+        state.interrupt_playback_capture("second", true).await;
+        state.clear_playback_capture_window("first");
+        assert!(state.try_playback_capture("first").await.is_none());
+        state.clear_playback_capture_window("second");
+        let capture = state.try_playback_capture("first").await.unwrap();
+        state.clear_playback_capture_window("second");
+        assert!(!capture.cancel.is_cancelled());
+        state.clear_playback_capture_window("first");
+        assert!(capture.cancel.is_cancelled());
+        // Reload cannot free an upstream connection before it actually closes.
+        assert!(state.try_playback_capture("second").await.is_none());
+        drop(capture);
+        assert!(state.try_playback_capture("second").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn backend_sample_capture_remains_protected_after_reload() {
+        let state = AppState::new();
+        let sample = state.sample_capture_lock.lock().await;
+        state.clear_playback_capture_window("first");
+        assert!(state.try_playback_capture("second").await.is_none());
+        drop(sample);
+        assert!(state.try_playback_capture("second").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn cast_start_and_swap_remain_protected_after_reload() {
+        let state = AppState::new();
+        let cast_transition = state.cast_lifecycle_lock.lock().await;
+        assert!(state.cast_state.lock().await.session.is_none());
+        state.clear_playback_capture_window("first");
+        assert!(state.try_playback_capture("second").await.is_none());
+        drop(cast_transition);
+        assert!(state.try_playback_capture("second").await.is_some());
     }
 
     fn preview() -> PlaylistPreview {

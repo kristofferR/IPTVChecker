@@ -209,11 +209,22 @@ export async function dispatcharrSetAccountServer(
   return invoke("dispatcharr_set_account_server", { ...target, accountId, server, expected });
 }
 
-export async function startScan(config: ScanConfig): Promise<string> {
-  return invokeWithPlaybackConnection("start_scan", { config });
+let scanStartGeneration = 0;
+
+export async function startScan(config: ScanConfig): Promise<string | null> {
+  const generation = ++scanStartGeneration;
+  const connection = reservePlaybackConnection();
+  try {
+    await connection.ready;
+    if (generation !== scanStartGeneration) return null;
+    return await invoke<string>("start_scan", { config });
+  } finally {
+    connection.release();
+  }
 }
 
 export async function cancelScan(): Promise<void> {
+  scanStartGeneration++;
   return invoke("cancel_scan");
 }
 
@@ -226,6 +237,7 @@ export async function resumeScan(): Promise<void> {
 }
 
 export async function resetScan(): Promise<void> {
+  scanStartGeneration++;
   return invoke("reset_scan");
 }
 
@@ -394,6 +406,7 @@ export async function readScreenshot(path: string): Promise<string> {
 export async function savePlaybackScreenshot(params: {
   channelIndex: number;
   channelName: string;
+  channelUrl: string;
   source: string;
   format: "webp" | "png";
   dataBase64: string;
@@ -427,9 +440,12 @@ export function reservePlaybackConnection() {
   if (++providerUsers === 1) {
     reservation = reservation.then(() => cancelPlaybackScreenshot(true));
   }
+  let released = false;
   return {
     ready: reservation,
     release() {
+      if (released) return;
+      released = true;
       if (--providerUsers === 0) {
         reservation = reservation
           .catch(() => {})
