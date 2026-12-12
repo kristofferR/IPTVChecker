@@ -21,14 +21,13 @@ struct TempBenchDir {
 }
 
 impl TempBenchDir {
-    fn new() -> Result<Self, String> {
+    fn new_in(parent: &Path) -> Result<Self, String> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| format!("clock error: {e}"))?
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("iptv-epg-bench-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&path).map_err(|e| format!("failed to create temp dir: {e}"))?;
+        let path = parent.join(format!("iptv-epg-bench-{}-{nanos}", std::process::id()));
+        fs::create_dir(&path).map_err(|e| format!("failed to create temp dir: {e}"))?;
         Ok(Self { path })
     }
 }
@@ -245,14 +244,26 @@ fn main() -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("create fixture directory: {e}"))?;
         dir
     } else {
-        temp_dir = TempBenchDir::new()?;
+        temp_dir = TempBenchDir::new_in(&std::env::temp_dir())?;
         &temp_dir.path
     };
     let name = format!("synthetic-{channels}x{programmes_per_channel}.xml");
     let xml_path = dir.join(&name);
     let gz_path = dir.join(format!("{name}.gz"));
-    if !xml_path.exists() && !gz_path.exists() {
-        generate_synthetic_xmltv(&xml_path, &gz_path, channels, programmes_per_channel)?;
+    if !xml_path.is_file() || !gz_path.is_file() {
+        let staging = TempBenchDir::new_in(dir)?;
+        let xml = staging.path.join("guide.xml");
+        let gz = staging.path.join("guide.xml.gz");
+        generate_synthetic_xmltv(&xml, &gz, channels, programmes_per_channel)?;
+
+        // Replace a leftover file first so an interruption still leaves a missing file.
+        let mut files = [(xml, &xml_path), (gz, &gz_path)];
+        if gz_path.is_file() {
+            files.reverse();
+        }
+        for (from, to) in files {
+            fs::rename(from, to).map_err(|e| format!("publish {}: {e}", to.display()))?;
+        }
     }
     let xml_bytes = fs::metadata(&xml_path)
         .map_err(|e| format!("stat xml: {e}"))?
