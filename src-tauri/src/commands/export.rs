@@ -31,7 +31,8 @@ fn now_epoch_ms() -> u64 {
 struct ScanLogJsonExport {
     version: u32,
     exported_at_epoch_ms: u64,
-    /// Channels a scoped export left out. `summary` still covers the whole run.
+    /// Logged channels a scoped export left out. `summary` still covers the
+    /// whole latest run.
     #[serde(skip_serializing_if = "Option::is_none")]
     channels_omitted_by_scope: Option<usize>,
     #[serde(flatten)]
@@ -52,8 +53,8 @@ fn serialize_scan_log_json_with_version(
         .map_err(|error| AppError::Parse(format!("Failed to serialize scan log JSON: {}", error)))
 }
 
-/// Narrows the log to the given channels. A scope the last scan never covered
-/// is an error rather than an export with no channels in it.
+/// Narrows the log to the given channels. A scope no scan has covered is an
+/// error rather than an export with no channels in it.
 fn scope_scan_log(
     mut scan_log: ScanDebugLog,
     channel_indices: &[usize],
@@ -64,7 +65,7 @@ fn scope_scan_log(
         .retain(|channel| wanted.contains(&channel.channel_index));
     if scan_log.channels.is_empty() {
         return Err(AppError::Other(
-            "The last scan has no log entries for those channels.".to_string(),
+            "None of those channels have been scanned yet.".to_string(),
         ));
     }
     Ok(scan_log)
