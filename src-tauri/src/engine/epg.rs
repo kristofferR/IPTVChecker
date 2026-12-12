@@ -2794,6 +2794,8 @@ pub(crate) async fn prune_epg_cache_async_with_limit(
 
 pub fn build_epg_http_client(accept_invalid_certs: bool) -> Result<reqwest::Client, AppError> {
     reqwest::Client::builder()
+        // Provider aliases may share a connection limit, including idle sockets.
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::limited(10))
         .connect_timeout(EPG_DOWNLOAD_CONNECT_TIMEOUT)
         .timeout(EPG_DOWNLOAD_TIMEOUT)

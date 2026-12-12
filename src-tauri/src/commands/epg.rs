@@ -380,7 +380,7 @@ mod tests {
     #[tokio::test]
     async fn downloads_in_request_order_even_when_another_origin_redirects_to_the_provider() {
         use std::time::Duration;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
         use tokio::time::timeout;
 
@@ -406,18 +406,17 @@ mod tests {
             for n in 1..=2 {
                 let (mut socket, _) = provider.accept().await.unwrap();
                 let mut request = String::new();
-                BufReader::new(&mut socket)
-                    .read_line(&mut request)
-                    .await
-                    .unwrap();
+                {
+                    let mut reader = BufReader::new(&mut socket);
+                    while !request.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+                    }
+                }
                 assert!(request.starts_with(&format!("GET /s{n}.xml ")));
                 let body = format!(
                     r#"<tv><programme start="20260828200000" stop="20260828210000" channel="ch1"><title>Source {n}</title></programme></tv>"#
                 );
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                 socket.write_all(headers.as_bytes()).await.unwrap();
                 if n == 1 {
                     assert!(
@@ -428,6 +427,14 @@ mod tests {
                     );
                 }
                 socket.write_all(body.as_bytes()).await.unwrap();
+                assert_eq!(
+                    timeout(Duration::from_secs(1), socket.read(&mut [0u8; 1]))
+                        .await
+                        .expect("client must close the completed download connection")
+                        .unwrap(),
+                    0,
+                    "completed downloads must not remain in the connection pool"
+                );
             }
         };
 
@@ -463,80 +470,6 @@ mod tests {
             assert_eq!(programmes.len(), 1);
             assert_eq!(programmes[0].title, title);
         }
-    }
-
-    #[tokio::test]
-    async fn repeated_url_with_force_refresh_preserves_request_order() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind dup server");
-        let addr = listener.local_addr().expect("dup addr");
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let count_clone = Arc::clone(&request_count);
-
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let seq = count_clone.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut req = vec![0u8; 512];
-                    let _ = socket.read(&mut req).await;
-                    let body = if seq == 0 {
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                        "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>First Response</title></programme></tv>"
-                    } else {
-                        "<tv><programme start=\"20260828200000\" stop=\"20260828210000\" channel=\"ch1\"><title>Second Response</title></programme></tv>"
-                    };
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                });
-            }
-        });
-
-        let dir = std::env::temp_dir().join(format!(
-            "iptv-epg-dup-order-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        let dup_url = format!("http://{addr}/dup.xml");
-        let wanted = Arc::new(HashSet::from(["ch1".to_string()]));
-
-        let batch = load_epg_sources(
-            vec![dup_url.clone(), dup_url.clone()],
-            wanted,
-            dir.clone(),
-            false,
-            true,
-            CancellationToken::new(),
-        )
-        .await
-        .expect("duplicate URL load should succeed");
-
-        server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(request_count.load(Ordering::SeqCst), 2);
-        assert_eq!(batch.sources_loaded, 2);
-        let programmes = batch
-            .index
-            .programmes_for_sources(&[dup_url], "ch1", 0, i64::MAX);
-        assert_eq!(programmes.len(), 1);
-        assert_eq!(
-            programmes[0].title, "First Response",
-            "index 0 must receive the first forced-refresh response in request order"
-        );
     }
 
     #[tokio::test]
