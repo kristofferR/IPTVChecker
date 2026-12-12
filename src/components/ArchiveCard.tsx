@@ -5,6 +5,7 @@ import type { ArchivePlayOptions, ArchiveSession } from "../hooks/useStreamPlaye
 import { formatCount, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
 import { archivePickerDefault, archiveTitle, hasArchive, MAX_CATCHUP_DAYS } from "../lib/archive";
+import { archiveRequestIsCurrent, checkArchiveCast } from "../lib/archiveConnection";
 import type { ArchiveProbeOutcome } from "../lib/archiveProbe";
 import {
   isArchiveProbesSuspended,
@@ -75,9 +76,14 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
   const outcomes = entry?.outcomes ?? [];
   const failure = archiveVerdict(result, entry) === "fake" ? archiveFailure(entry) : null;
 
-  const runProbe = () => {
+  const runProbe = async () => {
+    const initial = useAppStore.getState();
+    if (isSingleConnectionPlaylist(initial.playlist)) {
+      if (!(await checkArchiveCast(initial)) || !archiveRequestIsCurrent(initial)) return;
+    }
     const state = useAppStore.getState();
     if (
+      state.archiveVerifyRun ||
       isArchiveProbesSuspended() ||
       isScanActive(state.scanState) ||
       state.archiveGuideTestRunning ||

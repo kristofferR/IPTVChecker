@@ -11,6 +11,7 @@ import { isScanActive, type ScanState } from "../lib/scanState";
 import { readStoredVisibleColumnOrder } from "../lib/tableColumns";
 import { exportCsv, exportM3u, exportRenamed, exportScanLogJson, exportSplit } from "../lib/tauri";
 import type { ChannelResult } from "../lib/types";
+import { useAppStore } from "../store";
 import type { MenuExportRequest } from "../store/types";
 import { SFChevronDown, SFSquareArrowUp } from "./SFSymbols";
 
@@ -23,6 +24,7 @@ export function shouldExecuteMenuExportRequest(
 ): boolean {
   if (!request || lastHandledId === request.id) return false;
   if (exporting || disabled) return false;
+  if (request.sourceGeneration !== useAppStore.getState().playlistSourceGeneration) return false;
   if (
     request.sourceIdentity !== undefined &&
     currentSourceIdentity !== undefined &&

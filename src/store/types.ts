@@ -9,6 +9,7 @@ import type { ArchiveProbeEntry } from "../lib/archiveProbe";
 import type { ArchiveVerifyRun } from "../lib/archiveVerifyRun";
 import type { DispatcharrOrders } from "../lib/dispatcharr";
 import type { OrderChange } from "../lib/dispatcharrEdits";
+import type { ConnectionCastCheckOutcome } from "../lib/lazyPlaybackQueue";
 import type { Platform } from "../lib/platform";
 import type { ScanState } from "../lib/scanState";
 import type {
@@ -227,6 +228,7 @@ export interface MenuExportRequest {
   id: number;
   action: "csv" | "split" | "renamed" | "m3u" | "scanlog";
   sourceIdentity?: string | null;
+  sourceGeneration: number;
 }
 
 export type { UpdateNotice, UpdatePhase } from "../lib/updateState";
@@ -303,6 +305,7 @@ export interface UiSlice {
 export interface PlayerSlice {
   playIntentActive: boolean;
   castActive: boolean;
+  checkNativeCastActiveForConnection: (() => Promise<ConnectionCastCheckOutcome>) | null;
   externalPlaybackActive: boolean;
   /** Number of `openChannelInPlayer` IPC launches currently in flight. */
   externalLaunchPendingCount: number;

@@ -2,6 +2,7 @@ import { isResultChunks, type ResultList } from "../hooks/useScan.helpers";
 import { t } from "../i18n";
 import { useAppStore } from "../store";
 import { hasArchive } from "./archive";
+import { archiveRequestIsCurrent, checkArchiveCast } from "./archiveConnection";
 import { isArchiveDownloadRunning } from "./archiveDownload";
 import { type ArchiveProbeEntry, isArchiveProbesSuspended } from "./archiveProbe";
 import {
@@ -10,6 +11,7 @@ import {
   verifyChannelArchive,
 } from "./archiveVerification";
 import { registerArchiveVerifyCancelHandler } from "./archiveVerifyCancelBridge";
+import type { DispatcharrOrders } from "./dispatcharr";
 import { hasPendingExternalLaunch } from "./externalPlayback";
 import { isSingleConnectionPlaylist } from "./playbackMeta";
 import { isScanActive } from "./scanState";
@@ -94,7 +96,7 @@ export type ArchiveVerifyBlocker =
   | "playback";
 
 export function archiveVerifyBlocker(state = useAppStore.getState()): ArchiveVerifyBlocker | null {
-  if (bulkRunActive) return "verifying";
+  if (bulkRunActive || state.archiveVerifyRun) return "verifying";
   if (isArchiveProbesSuspended()) return "updating";
   if (isScanActive(state.scanState)) return "scanning";
   if (state.archiveGuideTestRunning || state.runningArchiveProbeCount > 0) return "otherTest";
@@ -122,6 +124,7 @@ export async function verifyArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
   expectedGeneration?: number,
   expectedScanToken?: number,
+  expectedOrders?: DispatcharrOrders,
 ): Promise<ArchiveVerifyOutcome> {
   const initialState = useAppStore.getState();
   const playlist = initialState.playlist;
@@ -132,12 +135,18 @@ export async function verifyArchives(
   if (expectedScanToken !== undefined && initialState.scanRunToken !== expectedScanToken) {
     return "stale";
   }
+  if (expectedOrders && initialState.dispatcharrOrders !== expectedOrders) return "stale";
   const singleConnection = isSingleConnectionPlaylist(playlist);
   if (archiveVerifyBlocker(initialState) !== null) {
     return "blocked";
   }
+  if (singleConnection) {
+    const ready = await checkArchiveCast(initialState);
+    if (!archiveRequestIsCurrent(initialState)) return "stale";
+    if (!ready || archiveVerifyBlocker() !== null) return "blocked";
+  }
   if (
-    initialState.externalPlaybackActive &&
+    useAppStore.getState().externalPlaybackActive &&
     singleConnection &&
     !window.confirm(t("archive.confirmCloseExternalPlayerVerify"))
   ) {
