@@ -201,7 +201,6 @@ describe("logoCache", () => {
   });
 
   test("stalled fetches revert to idle with retry cooldown and hung decode() after onload settles ready", async () => {
-    const originalDateNow = Date.now;
     const originalSetTimeout = globalThis.setTimeout;
     const originalClearTimeout = globalThis.clearTimeout;
     let now = 1_000_000;
@@ -224,7 +223,6 @@ describe("logoCache", () => {
         entry?.fn();
       }
     };
-    Date.now = () => now;
     (globalThis as Record<string, unknown>).setTimeout = (fn: () => void, delay = 0) => {
       const id = nextTimerId++;
       timers.set(id, { at: now + delay, fn });
@@ -304,8 +302,21 @@ describe("logoCache", () => {
       expect(totalStarted).toBe(total);
       duringCooldownUnsub();
 
-      // Advance past cooldown boundary: remounting slot 1 retries cleanly and transitions to "ready".
+      // Still-mounted URLs retry through the queue. Slot 1 has no subscriber.
+      setLogoScrolling(true);
       advanceClock(1);
+      expect(getLogoCacheStateForTests().queuedCount).toBe(MAX_CONCURRENT_LOGO_LOADS - 2);
+      expect(totalStarted).toBe(total);
+      setLogoScrolling(false);
+      const retries = pendingLoads.splice(0);
+      expect(retries.map((load) => load.url)).toEqual(
+        stalledBatch.slice(2).map((load) => load.url),
+      );
+      retries[0].succeed();
+      await Promise.resolve();
+      expect(getLogoStatus(retries[0].url)).toBe("ready");
+
+      // A fresh subscription after cooldown still retries cleanly.
       let retryNotifies = 0;
       const afterCooldownUnsub = subscribeToLogo(
         "https://logos.example.invalid/stall-1.png",
@@ -313,7 +324,7 @@ describe("logoCache", () => {
           retryNotifies += 1;
         },
       );
-      expect(totalStarted).toBe(total + 1);
+      expect(totalStarted).toBe(total + retries.length + 1);
       expect(pendingLoads.length).toBe(1);
       pendingLoads.pop()?.succeed();
       await Promise.resolve();
@@ -322,8 +333,13 @@ describe("logoCache", () => {
       expect(retryNotifies).toBe(1);
 
       afterCooldownUnsub();
+
+      // The other retries stall again. They must not start an endless retry loop.
+      advanceClock(25);
+      advanceClock(5_000);
+      expect(totalStarted).toBe(total + retries.length + 1);
+      expect(getLogoCacheStateForTests().activeLoadCount).toBe(0);
     } finally {
-      Date.now = originalDateNow;
       globalThis.setTimeout = originalSetTimeout;
       globalThis.clearTimeout = originalClearTimeout;
       for (const unsub of unsubs) unsub();
