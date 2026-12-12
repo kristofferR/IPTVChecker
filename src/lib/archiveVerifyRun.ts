@@ -2,7 +2,7 @@ import { isResultChunks, type ResultList } from "../hooks/useScan.helpers";
 import { t } from "../i18n";
 import { useAppStore } from "../store";
 import { hasArchive } from "./archive";
-import { archiveRequestIsCurrent, checkArchiveCast } from "./archiveConnection";
+import { archiveRequestIsCurrent } from "./archiveConnection";
 import { isArchiveDownloadRunning } from "./archiveDownload";
 import { type ArchiveProbeEntry, isArchiveProbesSuspended } from "./archiveProbe";
 import {
@@ -108,12 +108,34 @@ export function archiveVerifyBlocker(state = useAppStore.getState()): ArchiveVer
   return null;
 }
 
+export function archiveVerifyBlockedReason(outcome: ArchiveVerifyOutcome): string | null {
+  if (outcome === "castError") return t("cast.sessionError");
+  if (outcome !== "blocked") return null;
+  switch (archiveVerifyBlocker()) {
+    case "verifying":
+      return t("toolbar.verify.busyVerifying");
+    case "updating":
+      return t("archive.card.waitForPlaylistUpdate");
+    case "scanning":
+      return t("toolbar.verify.busyScanning");
+    case "otherTest":
+      return t("toolbar.verify.busyOtherTest");
+    case "download":
+      return t("toolbar.verify.busyDownloading");
+    case "capture":
+      return t("toolbar.verify.busyCapturing");
+    case "playback":
+    case null: // A surviving native cast may precede the runtime's first status update.
+      return t("report.catchup.stopPlaybackFirst");
+  }
+}
+
 /**
  * How a verification request ended: it ran (possibly with nothing to verify),
- * its playlist or scan was replaced, the provider was busy, or the user kept
- * an external player open.
+ * its playlist or scan was replaced, the provider was busy, cast status was
+ * unavailable, or the user kept an external player open.
  */
-export type ArchiveVerifyOutcome = "ran" | "stale" | "blocked" | "declined";
+export type ArchiveVerifyOutcome = "ran" | "stale" | "blocked" | "castError" | "declined";
 
 /**
  * Verify the catch-up channels among `candidates` sequentially (provider
@@ -141,9 +163,10 @@ export async function verifyArchives(
     return "blocked";
   }
   if (singleConnection) {
-    const ready = await checkArchiveCast(initialState);
-    if (!archiveRequestIsCurrent(initialState)) return "stale";
-    if (!ready || archiveVerifyBlocker() !== null) return "blocked";
+    const status = await initialState.checkNativeCastActiveForConnection?.();
+    if (!archiveRequestIsCurrent(initialState) || status?.kind === "aborted_stale") return "stale";
+    if (!status || status.kind === "unknown") return "castError";
+    if (status.kind === "active" || archiveVerifyBlocker() !== null) return "blocked";
   }
   if (
     useAppStore.getState().externalPlaybackActive &&

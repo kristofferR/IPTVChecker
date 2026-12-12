@@ -38,7 +38,6 @@ import { flattenResultChunks, resultAtIndex } from "../hooks/useScan.helpers";
 import { formatCount, getLocale, localeDirection, type MessageKey, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
 import { type ArchiveVerifyMode, archiveVerdict } from "../lib/archiveVerification";
-import type { ArchiveVerifyBlocker, ArchiveVerifyOutcome } from "../lib/archiveVerifyRun";
 import type { DispatcharrOrders } from "../lib/dispatcharr";
 import {
   type DispatcharrStatusFilter,
@@ -105,25 +104,6 @@ function storeArchiveVerifyMode(mode: ArchiveVerifyMode): void {
   }
 }
 
-function verifyBlockedReason(blocker: ArchiveVerifyBlocker | null): string {
-  switch (blocker) {
-    case "verifying":
-      return t("toolbar.verify.busyVerifying");
-    case "updating":
-      return t("archive.card.waitForPlaylistUpdate");
-    case "scanning":
-      return t("toolbar.verify.busyScanning");
-    case "otherTest":
-      return t("toolbar.verify.busyOtherTest");
-    case "download":
-      return t("toolbar.verify.busyDownloading");
-    case "capture":
-      return t("toolbar.verify.busyCapturing");
-    default:
-      return t("report.catchup.stopPlaybackFirst");
-  }
-}
-
 type VerifyTargets = Parameters<typeof import("../lib/archiveVerifyRun")["verifyArchives"]>[0];
 
 interface VerifyRequest {
@@ -138,12 +118,9 @@ interface VerifyRequest {
 
 async function runVerifyArchives(
   request: VerifyRequest,
-): Promise<
-  | { ok: true; outcome: ArchiveVerifyOutcome; blocker: ArchiveVerifyBlocker | null }
-  | { ok: false; error: unknown }
-> {
+): Promise<{ kind: "blocked" | "load"; message: string } | null> {
   try {
-    const { archiveVerifyBlocker, verifyArchives } = await import("../lib/archiveVerifyRun");
+    const { archiveVerifyBlockedReason, verifyArchives } = await import("../lib/archiveVerifyRun");
     const outcome = await verifyArchives(
       request.targets,
       request.mode,
@@ -151,10 +128,11 @@ async function runVerifyArchives(
       request.expectedScanToken,
       request.dispatcharrOrders,
     );
-    return { ok: true, outcome, blocker: outcome === "blocked" ? archiveVerifyBlocker() : null };
+    const message = archiveVerifyBlockedReason(outcome);
+    return message ? { kind: "blocked", message } : null;
   } catch (error) {
     console.warn("[Toolbar] Failed to load archive verification module:", error);
-    return { ok: false, error };
+    return { kind: "load", message: errorToString(error) };
   }
 }
 
@@ -505,8 +483,8 @@ const ToolbarFull = memo(function ToolbarFull({
   };
   const launchVerification = (request: VerifyRequest, attempts = 0) => {
     setVerifyLoadFailure(null);
-    void runVerifyArchives(request).then((result) => {
-      if (result.ok && result.outcome !== "blocked") return;
+    void runVerifyArchives(request).then((failure) => {
+      if (!failure) return;
       const latest = useAppStore.getState();
       if (
         latest.archiveProbeGeneration !== request.expectedGeneration ||
@@ -514,12 +492,7 @@ const ToolbarFull = memo(function ToolbarFull({
       ) {
         return;
       }
-      setVerifyLoadFailure({
-        kind: result.ok ? "blocked" : "load",
-        request,
-        attempts,
-        message: result.ok ? verifyBlockedReason(result.blocker) : errorToString(result.error),
-      });
+      setVerifyLoadFailure({ ...failure, request, attempts });
     });
   };
   const startVerification = () => {

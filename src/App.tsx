@@ -130,7 +130,8 @@ async function runVerifyAllArchives(
     ) {
       return { ok: true };
     }
-    await verifyAllArchives(undefined, expectedGeneration, expectedScanToken);
+    const outcome = await verifyAllArchives(undefined, expectedGeneration, expectedScanToken);
+    if (outcome === "castError") return { ok: false, error: t("cast.sessionError") };
     return { ok: true };
   } catch (error) {
     logger.warn("[App] Failed to load archive verification module:", error);
@@ -1186,10 +1187,6 @@ export default function App() {
         const castStatus = await checkNativeCastActiveForConnection();
         if (castStatus.kind === "aborted_stale") return false;
         if (castStatus.kind === "active") {
-          // Mount PlaybackRuntime so the live `cast://status` listener takes over
-          // and publishes `castActive`. Leave `castActive` unset until the listener
-          // mounts so a failed runtime import remains recoverable via fresh probe.
-          activatePlayback();
           getStore().setScanInputError(t("app.scan.stopPlaybackFirst"));
           return false;
         }
@@ -1358,13 +1355,7 @@ export default function App() {
       await start(config, currentPlaylist.total_channels, effectiveSelection);
       return true;
     },
-    [
-      activatePlayback,
-      checkNativeCastActiveForConnection,
-      ensureSourceFilterApplied,
-      playbackHoldsProvider,
-      start,
-    ],
+    [checkNativeCastActiveForConnection, ensureSourceFilterApplied, playbackHoldsProvider, start],
   );
 
   const handleStartScan = useCallback(
@@ -1792,10 +1783,12 @@ export default function App() {
     async (result: ChannelResult) => {
       const initial = getStore();
       if (isSingleConnectionPlaylist(initial.playlist) && !initial.castActive) {
+        const capturedActionToken = getPlaybackActionToken();
         const status = await checkNativeCastActiveForConnection();
         const latest = getStore();
         if (
           status.kind === "aborted_stale" ||
+          getPlaybackActionToken() !== capturedActionToken ||
           latest.playlistSourceGeneration !== initial.playlistSourceGeneration ||
           latest.scanRunToken !== initial.scanRunToken ||
           isScanActive(latest.scanState)
@@ -1855,7 +1848,7 @@ export default function App() {
         getStore().setSelectedChannel(updated);
       }
     },
-    [checkNativeCastActiveForConnection, handleStopPlayer, updateResult],
+    [checkNativeCastActiveForConnection, getPlaybackActionToken, handleStopPlayer, updateResult],
   );
 
   const handleToggleSidebar = useCallback(() => {

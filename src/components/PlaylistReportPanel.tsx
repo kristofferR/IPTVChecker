@@ -11,7 +11,11 @@ import {
   archiveVerdict,
   measuredDepthDays,
 } from "../lib/archiveVerification";
-import { cancelArchiveVerification, verifyAllArchives } from "../lib/archiveVerifyRun";
+import {
+  archiveVerifyBlockedReason,
+  cancelArchiveVerification,
+  verifyAllArchives,
+} from "../lib/archiveVerifyRun";
 import { computeCatchupScore, withCatchupScore } from "../lib/catchupScore";
 import { summarizeEpgCoverage } from "../lib/epgCoverage";
 import { formatNumber } from "../lib/format";
@@ -113,6 +117,11 @@ function formatEpoch(epoch: number | null | undefined): string {
 function accountToneClass(account: XtreamAccountInfo | null): string {
   if (!account || account.state === "ok") return "text-text-primary";
   return isUnusableAccount(account.state) ? "text-red-400" : "text-amber-400";
+}
+
+async function handleVerifyAll() {
+  const message = archiveVerifyBlockedReason(await verifyAllArchives());
+  if (message) useAppStore.getState().setMenuInfo(message);
 }
 
 export const PlaylistReportPanel = memo(function PlaylistReportPanel(
@@ -650,7 +659,7 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel(
               ) : (
                 <button
                   type="button"
-                  onClick={() => void verifyAllArchives()}
+                  onClick={handleVerifyAll}
                   disabled={
                     playbackBlocksVerification ||
                     isScanActive(scanState) ||

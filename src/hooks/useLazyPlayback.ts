@@ -585,14 +585,18 @@ export function useLazyPlayback(
       const hasSyncedListener =
         runtimeRef.current?.chromecast.statusSynced === true &&
         runtimeRef.current?.chromecast.statusListenerActive === true;
-      return getCastReadiness().checkActiveForConnection({
+      const status = await getCastReadiness().checkActiveForConnection({
         getCastStatus: getCastStatusFn,
         isStillCurrent: () =>
           useAppStore.getState().playlistSourceGeneration === capturedGen &&
           sourceEpochRef.current === capturedEpoch,
         forceFreshProbe: !hasSyncedListener,
       });
-    }, [getCastReadiness, getCastStatusFn]);
+      // Restore controls for a cast that survived reload. Let the runtime publish
+      // castActive so a failed import stays recoverable through a fresh probe.
+      if (status.kind === "active" && !runtimeRef.current) activate();
+      return status;
+    }, [activate, getCastReadiness, getCastStatusFn]);
 
   // Archive actions can run before any row mounts the playback runtime.
   useLayoutEffect(() => {

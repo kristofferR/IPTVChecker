@@ -485,12 +485,14 @@ export function GuideView({
   const testRequestRef = useRef(0);
   const selectionRef = useRef<GuideSelection | null>(null);
 
-  useEffect(() => {
-    testRequestRef.current += 1;
+  useLayoutEffect(() => {
     selectionRef.current = null;
     setSelection(null);
     setMenu(null);
     setTestOutcome(null);
+    return () => {
+      testRequestRef.current += 1;
+    };
   }, [playlist]);
 
   // Esc closes the menu, then returns to the table view.

@@ -14,11 +14,16 @@ import { type UseLazyPlaybackOptions, useLazyPlayback } from "../src/hooks/useLa
 import { usePlaybackAutoStop } from "../src/hooks/usePlaybackAutoStop";
 import type { UseStreamPlayerReturn } from "../src/hooks/useStreamPlayer";
 import { useStrictModeSafeDrain } from "../src/hooks/useStrictModeSafeDrain";
+import { t } from "../src/i18n";
 import {
   cancelArchiveVerificationBridge,
   registerArchiveVerifyCancelHandler,
 } from "../src/lib/archiveVerifyCancelBridge";
-import { verifyAllArchives, verifyArchives } from "../src/lib/archiveVerifyRun";
+import {
+  archiveVerifyBlockedReason,
+  verifyAllArchives,
+  verifyArchives,
+} from "../src/lib/archiveVerifyRun";
 import {
   type DispatcharrModule,
   finalizeScanLaunch,
@@ -2901,6 +2906,7 @@ test("Verify All checks a surviving native cast before runtime mount and recheck
     const row = { ...makeChannel(1), catchup_days: 1 };
     const probe = makeDeferred<CastSession | null>();
     const getCastStatus = mock(() => probe.promise);
+    let activated = false;
     try {
       useAppStore.setState({
         playlist: {
@@ -2920,20 +2926,29 @@ test("Verify All checks a surviving native cast before runtime mount and recheck
           React.createElement(DeferredPlaybackHarness, {
             sourceIdentity: "/tmp/test.m3u",
             options: { getCastStatus },
-            onHandle: () => {},
+            onHandle: (handle) => {
+              activated = handle.activated;
+            },
           }),
         );
       });
       const verify = verifyAllArchives("quick");
       expect(getCastStatus).toHaveBeenCalledTimes(1);
-      probe.resolve({
-        deviceId: "test",
-        deviceName: "Test",
-        state: "playing",
-        channelName: "Test",
-        errorMessage: null,
+      expect(activated).toBe(false);
+      await act(async () => {
+        probe.resolve({
+          deviceId: "test",
+          deviceName: "Test",
+          state: "playing",
+          channelName: "Test",
+          errorMessage: null,
+        });
+        const outcome = await verify;
+        expect(outcome).toBe("blocked");
+        expect(archiveVerifyBlockedReason(outcome)).toBe(t("report.catchup.stopPlaybackFirst"));
       });
-      expect(await verify).toBe("blocked");
+      expect(activated).toBe(true);
+      expect(useAppStore.getState().castActive).toBe(false);
       const next = makeDeferred<CastSession | null>();
       getCastStatus.mockImplementation(() => next.promise);
       const retry = verifyAllArchives("quick");
@@ -2944,7 +2959,9 @@ test("Verify All checks a surviving native cast before runtime mount and recheck
       getCastStatus.mockImplementation(async () => {
         throw new Error("Unavailable");
       });
-      expect(await verifyAllArchives("quick")).toBe("blocked");
+      const failure = await verifyAllArchives("quick");
+      expect(failure).toBe("castError");
+      expect(archiveVerifyBlockedReason(failure)).toBe(t("cast.sessionError"));
       expect(getCastStatus).toHaveBeenCalledTimes(3);
       expect(useAppStore.getState().archiveVerifyRun).toBeNull();
     } finally {
