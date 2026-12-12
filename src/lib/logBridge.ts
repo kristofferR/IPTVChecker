@@ -115,24 +115,9 @@ export function createLogBridgeController({
         };
       }
 
-      if (maxEntries <= 0) {
-        history = [];
-        return;
-      }
-
-      if (entries.length >= maxEntries) {
-        const capped = entries.slice(-maxEntries);
-        history = capped.slice();
-        emitBatch(capped);
-        return;
-      }
-
-      const overflow = history.length + entries.length - maxEntries;
-      if (overflow > 0) {
-        history = history.slice(overflow);
-      }
-      for (let i = 0; i < entries.length; i++) {
-        history.push(entries[i]);
+      for (const entry of entries) history.push(entry);
+      if (history.length > maxEntries) {
+        history = history.slice(history.length - maxEntries);
       }
 
       emitBatch(entries);

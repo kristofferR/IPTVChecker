@@ -42,7 +42,8 @@ fn queue() -> &'static Queue {
 }
 
 /// A log target that queues records for the webviews. Records logged before
-/// [`start`] runs are kept and delivered once it does.
+/// [`start`] runs are kept and emitted once it does; like any Tauri event,
+/// they only reach webviews that are already listening.
 pub fn target() -> Target {
     let tx = queue().tx.clone();
     Target::new(TargetKind::Dispatch(fern::Dispatch::new().chain(

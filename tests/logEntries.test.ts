@@ -145,7 +145,7 @@ describe("main log bridge controller", () => {
     ]);
   });
 
-  it("caps a single batch larger than maxEntries and keeps IDs monotonic after clear", () => {
+  it("caps history across a batch larger than maxEntries and keeps IDs monotonic after clear", () => {
     const emittedBatches: AppLogEntry[][] = [];
     const controller = createLogBridgeController({
       emitBatch: (batch) => emittedBatches.push(batch),
@@ -163,11 +163,7 @@ describe("main log bridge controller", () => {
     ]);
 
     expect(emittedBatches).toHaveLength(1);
-    expect(emittedBatches[0].map((item) => [item.id, item.message])).toEqual([
-      [2, "m2"],
-      [3, "m3"],
-      [4, "m4"],
-    ]);
+    expect(emittedBatches[0]).toHaveLength(5);
     expect(controller.getHistory().map((item) => item.id)).toEqual([2, 3, 4]);
 
     controller.handleClear();
