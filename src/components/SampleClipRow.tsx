@@ -5,6 +5,7 @@ import { withFinally } from "../lib/asyncCleanup";
 import { getSampleClipActions } from "../lib/sampleClip";
 import { getSampleClipPreviewUrl, openMediaArtifact, revealMediaArtifact } from "../lib/tauri";
 import type { ChannelResult } from "../lib/types";
+import { useAppStore } from "../store";
 
 const iconButtonClass =
   "p-1 rounded text-text-secondary hover:text-text-primary hover:bg-btn-hover transition-colors disabled:opacity-40 disabled:pointer-events-none";
@@ -45,7 +46,9 @@ export function SampleClipRow({ result, scanActive, durationSecs, onCapture }: S
   const [previewing, setPreviewing] = useState(false);
   const [previewFailed, setPreviewFailed] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const scanRunToken = useAppStore((state) => state.scanRunToken);
+  const [failure, setFailure] = useState<{ message: string; scanRunToken: number } | null>(null);
+  const error = failure?.scanRunToken === scanRunToken ? failure.message : null;
   const videoRef = useRef<HTMLVideoElement>(null);
   const autoStartPendingRef = useRef(false);
   const clipPath = result.sample_clip_path ?? null;
@@ -88,14 +91,19 @@ export function SampleClipRow({ result, scanActive, durationSecs, onCapture }: S
     };
   }, [previewUrl]);
 
-  if (!actions.visible) return null;
+  const errorNotice = (
+    <p role="alert" className="text-[11px] text-red-300 break-words empty:hidden">
+      {error}
+    </p>
+  );
+  if (!actions.visible) return error ? errorNotice : null;
 
   const run = async (action: () => Promise<void>) => {
-    setError(null);
+    setFailure(null);
     try {
       await action();
     } catch (err) {
-      setError(errorMessage(err));
+      setFailure({ message: errorMessage(err), scanRunToken: useAppStore.getState().scanRunToken });
     }
   };
 
@@ -222,9 +230,7 @@ export function SampleClipRow({ result, scanActive, durationSecs, onCapture }: S
       {previewFailed && (
         <p className="text-[11px] text-text-tertiary">{t("player.sample.previewUnavailable")}</p>
       )}
-      <p role="alert" className="text-[11px] text-red-300 break-words empty:hidden">
-        {error}
-      </p>
+      {errorNotice}
       <span role="status" className="sr-only">
         {capturing
           ? t("player.sample.recordingStatus", { count: durationSecs })

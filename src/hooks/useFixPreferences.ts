@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { type FixPreferences, fixPreferencesFrom } from "../lib/dispatcharr";
+import { type FixPreferences, fixPreferencesFrom } from "../lib/dispatcharrMeta";
 import { useAppStore } from "../store";
 
 /** Fix order preferences from settings, stable while they are unchanged. */

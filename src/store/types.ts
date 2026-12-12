@@ -9,8 +9,10 @@ import type { ArchiveProbeEntry } from "../lib/archiveProbe";
 import type { ArchiveVerifyRun } from "../lib/archiveVerifyRun";
 import type { DispatcharrOrders } from "../lib/dispatcharr";
 import type { OrderChange } from "../lib/dispatcharrEdits";
+import type { ConnectionCastCheckOutcome } from "../lib/lazyPlaybackQueue";
 import type { Platform } from "../lib/platform";
 import type { ScanState } from "../lib/scanState";
+import type { TableSelectionRow } from "../lib/tableSelection";
 import type {
   AppSettings,
   ChannelResult,
@@ -35,6 +37,8 @@ import type { UpdateNotice, UpdatePhase } from "../lib/updateState";
 
 export interface PlaylistSlice {
   playlist: PlaylistPreview | null;
+  /** Monotonic counter incremented synchronously whenever the committed playlist source changes or clears. */
+  playlistSourceGeneration: number;
   cachedSourcePreview: PlaylistPreview | null;
   playlistLoading: boolean;
   playlistLoadProgress: PlaylistLoadProgress | null;
@@ -76,6 +80,7 @@ export interface ScanCollectionsUpdate {
 
 export interface ScanRuntimeUpdate {
   duplicateIndices?: Set<number>;
+  duplicateCheckError?: string | null;
   progress?: ScanProgress | null;
   summary?: ScanSummary | null;
   scanState?: ScanState;
@@ -104,9 +109,12 @@ export interface ScanSlice {
   /** Incremental status & flag tallies maintained in O(batch). */
   statusCounts: ScanStatusCounts;
   duplicateIndices: Set<number>;
+  duplicateCheckError: string | null;
   progress: ScanProgress | null;
   summary: ScanSummary | null;
   scanState: ScanState;
+  /** Monotonic token incremented whenever a new scan starts or resets. */
+  scanRunToken: number;
   scanError: string | null;
   telemetry: ScanTelemetry;
   screenshotsPaused: boolean;
@@ -196,9 +204,17 @@ export interface SelectionSlice {
   /** Table rows the selection was made of. A Dispatcharr channel row stands
    *  for all of its streams, so this can be lower than the index count. */
   selectedRowCount: number;
+  selectedTableSelection: {
+    sourceGeneration: number;
+    rows: TableSelectionRow[];
+  } | null;
 
   setSelectedChannel: (channel: ChannelResult | null) => void;
-  setSelectedChannelIndices: (indices: number[], rowCount: number) => void;
+  setSelectedChannelIndices: (
+    indices: number[],
+    rowCount: number,
+    rows?: TableSelectionRow[],
+  ) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +236,8 @@ export interface OpenSourceDialogState {
 export interface MenuExportRequest {
   id: number;
   action: "csv" | "split" | "renamed" | "m3u" | "scanlog";
+  sourceIdentity?: string | null;
+  sourceGeneration: number;
 }
 
 export type { UpdateNotice, UpdatePhase } from "../lib/updateState";
@@ -282,6 +300,7 @@ export interface UiSlice {
   ) => void;
   setMenuExportRequest: (request: MenuExportRequest | null) => void;
   queueMenuExportRequest: (action: MenuExportRequest["action"]) => void;
+  consumeMenuExportRequest: (id: number) => void;
   setUpdateNotice: (notice: UpdateNotice | null) => void;
   setUpdatePhase: (phase: UpdatePhase) => void;
   setAppVersion: (version: string) => void;
@@ -295,7 +314,10 @@ export interface UiSlice {
 export interface PlayerSlice {
   playIntentActive: boolean;
   castActive: boolean;
+  checkNativeCastActiveForConnection: (() => Promise<ConnectionCastCheckOutcome>) | null;
   externalPlaybackActive: boolean;
+  /** Number of `openChannelInPlayer` IPC launches currently in flight. */
+  externalLaunchPendingCount: number;
   pendingPlaybackChannel: ChannelResult | null;
   /** A manual sample capture holds an upstream connection. */
   sampleCaptureActive: boolean;
@@ -303,6 +325,8 @@ export interface PlayerSlice {
   setPlayIntentActive: (active: boolean) => void;
   setCastActive: (active: boolean) => void;
   setExternalPlaybackActive: (active: boolean) => void;
+  beginExternalLaunch: () => void;
+  endExternalLaunch: () => void;
   setPendingPlaybackChannel: (channel: ChannelResult | null) => void;
   setSampleCaptureActive: (active: boolean) => void;
 }

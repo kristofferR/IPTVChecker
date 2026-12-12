@@ -466,6 +466,8 @@ export default {
       invalidSourceFilter: "Ungültiger Regex im Quellfilter: {error}",
     },
     verify: {
+      scopeChanged:
+        "Die Kanalstreams haben sich geändert. Bestätige, welche Kanäle geprüft werden sollen.",
       label: "Catch-up prüfen",
       title: "Catch-up prüfen: echt oder fake",
       button: "Prüfen",
@@ -473,6 +475,8 @@ export default {
       busyVerifying: "Prüfung läuft; brich sie in der Fortschrittszeile ab",
       busyScanning: "Warte, bis der Scan fertig ist",
       busyOtherTest: "Ein anderer Catch-up-Test läuft",
+      busyDownloading: "Warte, bis der Catch-up-Download fertig ist",
+      busyCapturing: "Warte, bis die Probeaufnahme fertig ist",
       mode: "Modus",
       modeQuick: "Schnell · echt oder fake",
       modeQuickCost: "1 Anfrage / Sender",

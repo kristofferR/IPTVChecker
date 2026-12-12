@@ -2,6 +2,7 @@ import { isResultChunks, type ResultList } from "../hooks/useScan.helpers";
 import { t } from "../i18n";
 import { useAppStore } from "../store";
 import { hasArchive } from "./archive";
+import { archiveRequestIsCurrent } from "./archiveConnection";
 import { isArchiveDownloadRunning } from "./archiveDownload";
 import { type ArchiveProbeEntry, isArchiveProbesSuspended } from "./archiveProbe";
 import {
@@ -9,7 +10,10 @@ import {
   archiveVerdict,
   verifyChannelArchive,
 } from "./archiveVerification";
-import { isSingleConnectionPlaylist } from "./playback";
+import { registerArchiveVerifyCancelHandler } from "./archiveVerifyCancelBridge";
+import type { DispatcharrOrders } from "./dispatcharr";
+import { hasPendingExternalLaunch } from "./externalPlayback";
+import { isSingleConnectionPlaylist } from "./playbackMeta";
 import { isScanActive } from "./scanState";
 import type { ChannelResult } from "./types";
 
@@ -52,6 +56,8 @@ export function cancelArchiveVerification(): void {
   bulkAbortController?.abort();
 }
 
+registerArchiveVerifyCancelHandler(cancelArchiveVerification);
+
 export function isArchiveVerificationBlockingPlayback(): boolean {
   const state = useAppStore.getState();
   return (
@@ -64,11 +70,95 @@ export function isArchiveVerificationBlockingPlayback(): boolean {
 }
 
 /** Verify every catch-up channel in the loaded playlist. */
-export function verifyAllArchives(
+export async function verifyAllArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
-): Promise<void> {
-  return verifyArchives(useAppStore.getState().resultChunks, mode);
+  expectedGeneration?: number,
+  expectedScanToken?: number,
+): Promise<ArchiveVerifyOutcome> {
+  const state = useAppStore.getState();
+  if (expectedGeneration !== undefined && state.archiveProbeGeneration !== expectedGeneration) {
+    return "stale";
+  }
+  if (expectedScanToken !== undefined && state.scanRunToken !== expectedScanToken) {
+    return "stale";
+  }
+  const outcome = await verifyArchives(
+    state.resultChunks,
+    mode,
+    expectedGeneration,
+    expectedScanToken,
+  );
+  const current = useAppStore.getState();
+  if (
+    outcome === "stale" &&
+    current.playlist !== state.playlist &&
+    current.playlistSourceGeneration === state.playlistSourceGeneration &&
+    current.archiveProbeGeneration === state.archiveProbeGeneration &&
+    current.scanRunToken === state.scanRunToken
+  ) {
+    return "changed";
+  }
+  return outcome;
 }
+
+/** What keeps a verification run from starting right now. */
+export type ArchiveVerifyBlocker =
+  | "verifying"
+  | "updating"
+  | "scanning"
+  | "otherTest"
+  | "download"
+  | "capture"
+  | "playback";
+
+export function archiveVerifyBlocker(state = useAppStore.getState()): ArchiveVerifyBlocker | null {
+  if (bulkRunActive || state.archiveVerifyRun) return "verifying";
+  if (isArchiveProbesSuspended()) return "updating";
+  if (isScanActive(state.scanState)) return "scanning";
+  if (state.archiveGuideTestRunning || state.runningArchiveProbeCount > 0) return "otherTest";
+  // The rest only hold the provider's single connection.
+  if (!isSingleConnectionPlaylist(state.playlist)) return null;
+  if (isArchiveDownloadRunning(state.archiveDownloads)) return "download";
+  if (state.sampleCaptureActive) return "capture";
+  if (state.playIntentActive || state.castActive || hasPendingExternalLaunch()) return "playback";
+  return null;
+}
+
+export function archiveVerifyBlockedReason(outcome: ArchiveVerifyOutcome): string | null {
+  if (outcome === "castError") return t("cast.sessionError");
+  if (outcome === "changed") return t("toolbar.verify.scopeChanged");
+  if (typeof outcome === "string") return null;
+  switch (outcome.reason) {
+    case "verifying":
+      return t("toolbar.verify.busyVerifying");
+    case "updating":
+      return t("archive.card.waitForPlaylistUpdate");
+    case "scanning":
+      return t("toolbar.verify.busyScanning");
+    case "otherTest":
+      return t("toolbar.verify.busyOtherTest");
+    case "download":
+      return t("toolbar.verify.busyDownloading");
+    case "capture":
+      return t("toolbar.verify.busyCapturing");
+    case "playback":
+      return t("report.catchup.stopPlaybackFirst");
+  }
+}
+
+/**
+ * How a verification request ended: it ran (possibly with nothing to verify),
+ * it was cancelled, its playlist or scan was replaced, its targets changed, the provider was busy, cast status was
+ * unavailable, or the user kept an external player open.
+ */
+export type ArchiveVerifyOutcome =
+  | "ran"
+  | "cancelled"
+  | "stale"
+  | "changed"
+  | "castError"
+  | "declined"
+  | { kind: "blocked"; reason: NonNullable<ReturnType<typeof archiveVerifyBlocker>> };
 
 /**
  * Verify the catch-up channels among `candidates` sequentially (provider
@@ -77,31 +167,38 @@ export function verifyAllArchives(
 export async function verifyArchives(
   candidates: ResultList,
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
-): Promise<void> {
+  expectedGeneration?: number,
+  expectedScanToken?: number,
+  expectedOrders?: DispatcharrOrders,
+): Promise<ArchiveVerifyOutcome> {
   const initialState = useAppStore.getState();
   const playlist = initialState.playlist;
   const generation = initialState.archiveProbeGeneration;
+  if (expectedGeneration !== undefined && generation !== expectedGeneration) {
+    return "stale";
+  }
+  if (expectedScanToken !== undefined && initialState.scanRunToken !== expectedScanToken) {
+    return "stale";
+  }
+  if (expectedOrders && initialState.dispatcharrOrders !== expectedOrders) return "stale";
   const singleConnection = isSingleConnectionPlaylist(playlist);
-  if (
-    bulkRunActive ||
-    isArchiveProbesSuspended() ||
-    isScanActive(initialState.scanState) ||
-    initialState.archiveGuideTestRunning ||
-    initialState.runningArchiveProbeCount > 0 ||
-    (isArchiveDownloadRunning(initialState.archiveDownloads) && singleConnection) ||
-    ((initialState.playIntentActive ||
-      initialState.castActive ||
-      initialState.sampleCaptureActive) &&
-      singleConnection)
-  ) {
-    return;
+  const blocker = archiveVerifyBlocker(initialState);
+  if (blocker !== null) {
+    return { kind: "blocked", reason: blocker };
+  }
+  if (singleConnection) {
+    const status = await initialState.checkNativeCastActiveForConnection?.();
+    if (!archiveRequestIsCurrent(initialState) || status?.kind === "aborted_stale") return "stale";
+    if (!status || status.kind === "unknown") return "castError";
+    const blocker = status.kind === "active" ? "playback" : archiveVerifyBlocker();
+    if (blocker !== null) return { kind: "blocked", reason: blocker };
   }
   if (
-    initialState.externalPlaybackActive &&
+    useAppStore.getState().externalPlaybackActive &&
     singleConnection &&
     !window.confirm(t("archive.confirmCloseExternalPlayerVerify"))
   ) {
-    return;
+    return "declined";
   }
   initialState.setVerifyCatchupAfterScan(false);
   if (singleConnection) {
@@ -121,7 +218,7 @@ export async function verifyArchives(
     }
   }
   if (targets.length === 0) {
-    return;
+    return "ran";
   }
   bulkRunActive = true;
   bulkCancelRequested = false;
@@ -194,7 +291,10 @@ export async function verifyArchives(
       bulkCancelRequested ||
       state.archiveProbeGeneration !== generation ||
       isScanActive(state.scanState) ||
-      ((state.playIntentActive || state.castActive || state.externalPlaybackActive) &&
+      ((state.playIntentActive ||
+        state.castActive ||
+        state.externalPlaybackActive ||
+        state.externalLaunchPendingCount > 0) &&
         singleConnection)
     );
   };
@@ -269,4 +369,5 @@ export async function verifyArchives(
       bulkAbortController = null;
     }
   }
+  return run.done < run.total ? "cancelled" : "ran";
 }

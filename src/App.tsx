@@ -1,12 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
-import {
-  isPermissionGranted,
-  onAction,
-  requestPermission,
-  sendNotification,
-} from "@tauri-apps/plugin-notification";
 import {
   lazy,
   Profiler,
@@ -20,51 +13,52 @@ import {
   useState,
 } from "react";
 import { setLiquidGlassEffect } from "tauri-plugin-liquid-glass-api";
-import { AppBanners } from "./components/AppBanners";
-import { ArchiveVerifyBar } from "./components/ArchiveVerifyBar";
-import type { CastStartHandler } from "./components/CastMenu";
-import { ChannelTable } from "./components/ChannelTable";
-import { DispatcharrFindPanel } from "./components/DispatcharrFindPanel";
+import { AppBanners, CastSessionBanner } from "./components/AppBanners";
+import { channelTableLazy, dispatcharrTableLazy } from "./components/channelTableLoader";
+import { LazyFeature } from "./components/FeatureErrorBoundary";
 import { FilterBar } from "./components/FilterBar";
-import { GuideView } from "./components/GuideView";
-import { PlaylistReportPanel } from "./components/PlaylistReportPanel";
 import { ProgressBar } from "./components/ProgressBar";
 import { StartScreen } from "./components/StartScreen";
-import { StatsPanel } from "./components/StatsPanel";
-import { ThumbnailPanel } from "./components/ThumbnailPanel";
-import { Toolbar } from "./components/Toolbar";
-import { type UseChromecastResult, useChromecast } from "./hooks/useChromecast";
+import { preloadStatsPanel, StatsPanel } from "./components/StatsPanel";
+import { preloadToolbar, Toolbar } from "./components/Toolbar";
+import type { UseChromecastResult } from "./hooks/useChromecast";
 import { useDispatcharrStatsPush } from "./hooks/useDispatcharrStatsPush";
+import { useLazyPlayback } from "./hooks/useLazyPlayback";
 import { useMenuEventBridge } from "./hooks/useMenuEventBridge";
+import { usePlaybackAutoStop } from "./hooks/usePlaybackAutoStop";
 import { usePlaylistSources } from "./hooks/usePlaylistSources";
 import { useScan } from "./hooks/useScan";
 import { firstResultInChunks } from "./hooks/useScan.helpers";
 import { useSettings } from "./hooks/useSettings";
-import { type ArchivePlayOptions, useStreamPlayer } from "./hooks/useStreamPlayer";
 import { useUpdateCheck } from "./hooks/useUpdateCheck";
 import { getLanguageSuggestion, getLocale, localeDirection, t } from "./i18n";
 import { resolveArchivePlayback } from "./lib/archive";
-import { cancelArchiveProbes } from "./lib/archiveProbe";
 import { registerArchiveTimezoneResolver } from "./lib/archiveTimezone";
-import { isArchiveVerificationBlockingPlayback, verifyAllArchives } from "./lib/archiveVerifyRun";
 import { buildCastRequest, isCastSessionActive } from "./lib/cast";
 import {
-  channelPrimary,
-  dispatcharrLinkedIndices,
-  expandDispatcharrSelection,
-  getDispatcharrView,
-  isDispatcharrPlaceholder,
-} from "./lib/dispatcharr";
+  type DispatcharrModule,
+  finalizeScanLaunch,
+  getLoadedDispatcharrModule,
+  hasDispatcharrSource,
+  hasDispatcharrWriteInFlight,
+  isDispatcharrPlaceholderFast,
+  resolveDispatcharrLinkedForScan,
+} from "./lib/dispatcharrMeta";
+import {
+  blockPlaybackDuringArchiveVerification,
+  hasPendingExternalLaunch,
+  isArchiveVerificationBlockingPlayback,
+  openExternalWithGuards,
+} from "./lib/externalPlayback";
 import { formatNumber } from "./lib/format";
+import { createRetryableLazy } from "./lib/lazyWithRetry";
 import {
   captureSampleClip,
   checkFfmpegAvailable,
   clearScanHistory,
   getScanHistory,
   getTitleBarVisibility,
-  openChannelInPlayer,
   quickCheckChannel,
-  readScreenshot,
   testXtreamServers,
 } from "./lib/tauri";
 import type {
@@ -75,8 +69,25 @@ import type {
   ScanConfig,
 } from "./lib/types";
 import { selectResultByIndex, useAppStore } from "./store";
-import type { AppStore, OpenSourceDialogState } from "./store/types";
+import type { OpenSourceDialogState } from "./store/types";
 
+const archiveVerifyBarLazy = createRetryableLazy(() =>
+  import("./components/ArchiveVerifyBar").then((m) => ({ default: m.ArchiveVerifyBar })),
+);
+const guideViewLazy = createRetryableLazy(() =>
+  import("./components/GuideView").then((m) => ({ default: m.GuideView })),
+);
+const playlistReportPanelLazy = createRetryableLazy(() =>
+  import("./components/PlaylistReportPanel").then((m) => ({ default: m.PlaylistReportPanel })),
+);
+const dispatcharrFindPanelLazy = createRetryableLazy(() =>
+  import("./components/DispatcharrFindPanel").then((m) => ({ default: m.DispatcharrFindPanel })),
+);
+const selectedChannelSidebarLazy = createRetryableLazy(
+  () => import("./components/SelectedChannelSidebar"),
+);
+const playbackRuntimeLazy = createRetryableLazy(() => import("./components/PlaybackRuntime"));
+const EMPTY_COMPONENT_PROPS: Record<string, never> = {};
 const KeyboardShortcutsDialog = lazy(() => import("./components/KeyboardShortcutsDialog"));
 const LanguagePromptDialog = lazy(() => import("./components/LanguagePromptDialog"));
 const HistoryPanel = lazy(() => import("./components/HistoryPanel"));
@@ -86,19 +97,74 @@ const SavedPlaylistsDialog = lazy(() => import("./components/SavedPlaylistsDialo
 const SavedPlaylistEditorDialog = lazy(() => import("./components/SavedPlaylistEditorDialog"));
 
 import { AlertTriangle } from "lucide-react";
+import { cancelArchiveVerificationBridge } from "./lib/archiveVerifyCancelBridge";
 import { mergeSuccessfulPlaybackResult, toPendingChannelResult } from "./lib/channelResults";
 import { errorToString } from "./lib/errors";
 import { HapticFeedbackPattern, PerformanceTime, triggerHaptic } from "./lib/haptics";
 import { logger } from "./lib/logger";
 import { recordUiPerf, startLongTaskObserver, uiPerfEnabled } from "./lib/perf";
-import { supportsPictureInPicture, togglePictureInPicture } from "./lib/pictureInPicture";
 import { detectPlatform } from "./lib/platform";
-import { isSingleConnectionPlaylist } from "./lib/playback";
+import { type ArchivePlayOptions, isSingleConnectionPlaylist } from "./lib/playbackMeta";
 import { shouldAutoRevealReportPanel } from "./lib/playlistReportVisibility";
 import { withSampleClip } from "./lib/sampleClip";
 import { isScanActive } from "./lib/scanState";
 import { isInputLikeTarget, isPrimaryModifierPressed } from "./lib/shortcuts";
 import { normalizeSourceFilter, validateSourceFilterPattern } from "./lib/sourceFilter";
+import { captureTableSelection } from "./lib/tableSelection";
+
+async function loadWebviewWindow() {
+  const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+  return WebviewWindow;
+}
+
+async function runVerifyAllArchives(
+  expectedGeneration: number,
+  expectedScanToken: number,
+): Promise<{ ok: true } | { ok: false; kind: "load" | "blocked"; error: unknown }> {
+  let verifier: typeof import("./lib/archiveVerifyRun");
+  try {
+    verifier = await import("./lib/archiveVerifyRun");
+  } catch (error) {
+    logger.warn("[App] Failed to load archive verification module:", error);
+    return { ok: false, kind: "load", error };
+  }
+  try {
+    const { archiveVerifyBlockedReason, verifyAllArchives } = verifier;
+    const state = getStore();
+    if (
+      state.archiveProbeGeneration !== expectedGeneration ||
+      state.scanRunToken !== expectedScanToken ||
+      isScanActive(state.scanState)
+    ) {
+      return { ok: true };
+    }
+    const outcome = await verifyAllArchives(undefined, expectedGeneration, expectedScanToken);
+    const message = archiveVerifyBlockedReason(outcome);
+    if (message) return { ok: false, kind: "blocked", error: message };
+    return { ok: true };
+  } catch (error) {
+    logger.warn("[App] Archive verification failed:", error);
+    return { ok: false, kind: "blocked", error };
+  }
+}
+
+async function runCancelArchiveProbes(): Promise<void> {
+  const { cancelArchiveProbes } = await import("./lib/archiveProbe");
+  await cancelArchiveProbes();
+}
+
+async function registerNotificationAction(
+  handler: () => void,
+): Promise<{ unregister: () => Promise<void> }> {
+  const { onAction } = await import("@tauri-apps/plugin-notification");
+  return onAction(handler);
+}
+
+function sourceIdentityOf(
+  playlist: { source_identity?: string | null; file_path: string } | null,
+): string | null {
+  return playlist ? (playlist.source_identity ?? playlist.file_path) : null;
+}
 
 async function restoreAndFocusWindow(window: {
   unminimize: () => Promise<void>;
@@ -108,6 +174,52 @@ async function restoreAndFocusWindow(window: {
   await window.unminimize().catch(() => {});
   await window.show().catch(() => {});
   await window.setFocus();
+}
+
+async function openSecondaryWindow(kind: "settings" | "log", platform: string): Promise<void> {
+  const title = kind === "settings" ? t("app.windows.settings") : t("app.windows.log");
+  try {
+    const WebviewWindow = await loadWebviewWindow();
+    const existing = await WebviewWindow.getByLabel(kind);
+    if (existing) {
+      await restoreAndFocusWindow(existing);
+      return;
+    }
+    const devUrl = "http://localhost:1420";
+    const baseUrl = import.meta.env.DEV ? devUrl : window.location.origin;
+    const geometry =
+      kind === "settings"
+        ? {
+            width: 620,
+            height: 680,
+            minWidth: 520,
+            minHeight: 400,
+            minimizable: false,
+            maximizable: false,
+          }
+        : {
+            width: 900,
+            height: 600,
+            minWidth: 500,
+            minHeight: 300,
+            minimizable: true,
+            maximizable: true,
+          };
+    new WebviewWindow(kind, {
+      url: `${baseUrl}?window=${kind}`,
+      ...(platform === "windows" ? { dataDirectory: `${kind}-webview` } : {}),
+      ...(platform === "linux" ? { decorations: await getTitleBarVisibility() } : {}),
+      title,
+      ...geometry,
+      resizable: true,
+      center: true,
+      hiddenTitle: true,
+      titleBarStyle: "overlay",
+    });
+  } catch (error) {
+    logger.warn(`[App] Failed to open ${kind} window:`, error);
+    getStore().setMenuInfo(`${title}: ${errorToString(error)}`, "warn");
+  }
 }
 
 function isPlaylistLikePath(path: string): boolean {
@@ -122,11 +234,6 @@ const TABLE_PROFILER_ROW_LIMIT = 50_000;
 const getStore = () => useAppStore.getState();
 // Xtream panels interpret timeshift starts in their own timezone.
 registerArchiveTimezoneResolver(() => getStore().playlist?.xtream_account_info?.timezone ?? null);
-function blockPlaybackDuringArchiveVerification(): boolean {
-  if (!isArchiveVerificationBlockingPlayback()) return false;
-  getStore().setPlaybackError(t("app.playback.blockedByArchiveVerification"));
-  return true;
-}
 
 function formatScanNotificationBody(stats: {
   alive: number;
@@ -151,28 +258,34 @@ function formatScanNotificationBody(stats: {
   return parts.join(" | ");
 }
 
-async function canSendNotifications(requiresPermission: boolean): Promise<boolean> {
-  if (!requiresPermission) {
-    return true;
-  }
-
+async function sendScanCompleteNotification(
+  requiresPermission: boolean,
+  title: string,
+  body: string,
+): Promise<void> {
   try {
-    if (await isPermissionGranted()) {
-      return true;
+    const notifications = await import("@tauri-apps/plugin-notification");
+    if (requiresPermission) {
+      try {
+        const granted = await notifications.isPermissionGranted();
+        if (!granted) {
+          const permission = await notifications.requestPermission();
+          if (permission !== "granted") return;
+        }
+      } catch {
+        return;
+      }
     }
-    const permission = await requestPermission();
-    return permission === "granted";
-  } catch {
-    return false;
+
+    notifications.sendNotification({
+      title,
+      body,
+      autoCancel: true,
+    });
+  } catch (error) {
+    logger.warn("Failed to send scan notification", error);
   }
 }
-
-const selectLiveSelectedChannel = (state: AppStore): ChannelResult | null => {
-  const selected = state.selectedChannel;
-  return selected ? (selectResultByIndex(state, selected.index) ?? selected) : null;
-};
-
-type StreamPlayerController = ReturnType<typeof useStreamPlayer>;
 
 function ScanPauseBanners() {
   const scanState = useAppStore((s) => s.scanState);
@@ -227,156 +340,6 @@ async function runSampleCaptureScoped(
   } finally {
     getStore().setSampleCaptureActive(false);
   }
-}
-
-function SelectedChannelSidebar({
-  sidebarWidth,
-  onResizeStart,
-  streamPlayer,
-  chromecast,
-  onPlayChannel,
-  onPlayArchive,
-  onScanChannel,
-  onCaptureSample,
-  onStopPlayer,
-  onCastStart,
-  onOpenExternal,
-  onPip,
-}: {
-  sidebarWidth: number;
-  onResizeStart: (event: React.MouseEvent) => void;
-  streamPlayer: StreamPlayerController;
-  chromecast: UseChromecastResult;
-  onPlayChannel: (result: ChannelResult) => void;
-  onPlayArchive: (result: ChannelResult, options: ArchivePlayOptions) => void;
-  onScanChannel: (indices: number[]) => void;
-  onCaptureSample: (result: ChannelResult) => Promise<void>;
-  onStopPlayer: () => void;
-  onCastStart: CastStartHandler;
-  onOpenExternal: (result: ChannelResult) => void;
-  onPip?: () => void;
-}) {
-  const liveSelectedChannel = useAppStore(selectLiveSelectedChannel);
-  const playlist = useAppStore((s) => s.playlist);
-  const scanState = useAppStore((s) => s.scanState);
-  const lightboxOpen = useAppStore((s) => s.lightboxOpen);
-  const screenshotsEnabled = useAppStore((s) => !s.settings.skip_screenshots);
-  const sampleClipDurationSecs = useAppStore((s) => s.settings.sample_clip_duration_secs);
-  const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
-  const [screenshotLoading, setScreenshotLoading] = useState(false);
-  const [screenshotLoadError, setScreenshotLoadError] = useState(false);
-  // LRU-capped: entries are 50-200 KB base64 data URLs, and a long browsing
-  // session would otherwise retain every screenshot ever viewed.
-  const SCREENSHOT_CACHE_LIMIT = 50;
-  const screenshotCacheRef = useRef(new Map<string, string>());
-
-  useEffect(() => {
-    screenshotCacheRef.current.clear();
-  }, [playlist]);
-
-  useEffect(() => {
-    const path = liveSelectedChannel?.screenshot_path?.trim() || null;
-
-    if (!path) {
-      setScreenshotUrl(null);
-      setScreenshotLoading(false);
-      setScreenshotLoadError(false);
-      return;
-    }
-
-    const cached = screenshotCacheRef.current.get(path);
-    if (cached) {
-      // Re-insert to refresh recency (Map preserves insertion order).
-      screenshotCacheRef.current.delete(path);
-      screenshotCacheRef.current.set(path, cached);
-      setScreenshotUrl(cached);
-      setScreenshotLoading(false);
-      setScreenshotLoadError(false);
-      return;
-    }
-
-    let stale = false;
-    setScreenshotLoading(true);
-    setScreenshotLoadError(false);
-    readScreenshot(path)
-      .then((dataUrl) => {
-        if (!stale) {
-          const cache = screenshotCacheRef.current;
-          while (cache.size >= SCREENSHOT_CACHE_LIMIT) {
-            const oldest = cache.keys().next().value;
-            if (oldest === undefined) break;
-            cache.delete(oldest);
-          }
-          cache.set(path, dataUrl);
-          setScreenshotUrl(dataUrl);
-          setScreenshotLoading(false);
-          setScreenshotLoadError(false);
-        }
-      })
-      .catch(() => {
-        if (!stale) {
-          setScreenshotUrl(null);
-          setScreenshotLoading(false);
-          setScreenshotLoadError(true);
-        }
-      });
-    return () => {
-      stale = true;
-    };
-  }, [liveSelectedChannel?.screenshot_path]);
-
-  if (!liveSelectedChannel) {
-    return null;
-  }
-
-  return (
-    <div
-      className="relative border-e border-border-app bg-panel-muted shrink-0"
-      style={{ width: `var(--sidebar-width, ${sidebarWidth}px)` }}
-    >
-      <div
-        onMouseDown={onResizeStart}
-        className="absolute end-0 top-0 bottom-0 w-1 translate-x-1/2 rtl:-translate-x-1/2 cursor-col-resize z-10 hover:bg-blue-500/30 active:bg-blue-500/40 transition-colors"
-      />
-      <ThumbnailPanel
-        result={liveSelectedChannel}
-        screenshotUrl={screenshotUrl}
-        screenshotLoading={screenshotLoading}
-        screenshotLoadError={screenshotLoadError}
-        screenshotsEnabled={screenshotsEnabled}
-        scanState={scanState}
-        lightboxOpen={lightboxOpen}
-        onLightboxChange={(value) => getStore().setLightboxOpen(value)}
-        onPlayChannel={onPlayChannel}
-        onScanChannel={onScanChannel}
-        onCaptureSample={onCaptureSample}
-        sampleClipDurationSecs={sampleClipDurationSecs}
-        chromecast={chromecast}
-        isPlaying={streamPlayer.playerState !== "idle"}
-        playerState={streamPlayer.playerState}
-        errorMessage={streamPlayer.errorMessage}
-        isPaused={streamPlayer.isPaused}
-        isRecovering={streamPlayer.isRecovering}
-        recoveryAttempt={streamPlayer.recoveryAttempt}
-        recoveryMessage={streamPlayer.recoveryMessage}
-        volume={streamPlayer.volume}
-        muted={streamPlayer.muted}
-        videoElement={streamPlayer.videoElement}
-        archiveSession={streamPlayer.archiveSession}
-        onPlayArchive={onPlayArchive}
-        onSeekArchive={streamPlayer.seekArchive}
-        onGoLive={streamPlayer.goLive}
-        onTogglePause={streamPlayer.togglePause}
-        onStopPlayer={onStopPlayer}
-        onCastStart={onCastStart}
-        onSetVolume={streamPlayer.setVolume}
-        onToggleMute={streamPlayer.toggleMute}
-        onOpenExternal={onOpenExternal}
-        onRetryPlay={streamPlayer.retry}
-        onPip={supportsPictureInPicture(streamPlayer.videoElement) ? onPip : undefined}
-      />
-    </div>
-  );
 }
 
 function ScanRuntimeEffects({ refreshHistory }: { refreshHistory: () => Promise<void> }) {
@@ -457,19 +420,7 @@ function ScanRuntimeEffects({ refreshHistory }: { refreshHistory: () => Promise<
     const playlistPrefix = playlist ? `${playlist.file_name} | ` : "";
     const body = `${playlistPrefix}${formatScanNotificationBody(summary)}`;
 
-    void (async () => {
-      if (!(await canSendNotifications(isMac))) return;
-
-      try {
-        sendNotification({
-          title,
-          body,
-          autoCancel: true,
-        });
-      } catch (error) {
-        logger.warn("Failed to send scan notification", error);
-      }
-    })();
+    void sendScanCompleteNotification(isMac, title, body);
   }, [scanNotifications, scanState, summary, playlist, refreshHistory, isMac]);
 
   useEffect(() => {
@@ -591,13 +542,82 @@ export default function App() {
   const viewMode = useAppStore((s) => s.viewMode);
   const verifyCatchupAfterScan = useAppStore((s) => s.verifyCatchupAfterScan);
   const scanState = useAppStore((s) => s.scanState);
+  const archiveProbeGeneration = useAppStore((s) => s.archiveProbeGeneration);
+  const scanRunToken = useAppStore((s) => s.scanRunToken);
   const playIntentActive = useAppStore((s) => s.playIntentActive);
   const castActive = useAppStore((s) => s.castActive);
+  const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
+  const externalLaunchPendingCount = useAppStore((s) => s.externalLaunchPendingCount);
+  const rowArchiveProbeActive = useAppStore((s) => s.runningArchiveProbeCount > 0);
+  const guideArchiveTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
   const verifyCatchupScanStartedRef = useRef(false);
+  const postScanVerifyRequestRef = useRef<{ generation: number; scanToken: number } | null>(null);
+  const [postScanVerifyFailure, setPostScanVerifyFailure] = useState<{
+    kind: "load" | "blocked";
+    expectedGeneration: number;
+    expectedScanToken: number;
+    attempts: number;
+    message: string;
+  } | null>(null);
   useDispatcharrStatsPush();
 
+  useEffect(() => {
+    setPostScanVerifyFailure((prev) =>
+      prev &&
+      prev.expectedGeneration === archiveProbeGeneration &&
+      prev.expectedScanToken === scanRunToken &&
+      !isScanActive(scanState)
+        ? prev
+        : null,
+    );
+  }, [archiveProbeGeneration, scanRunToken, scanState]);
+
+  const startPostScanVerification = useCallback(
+    (expectedGeneration: number, expectedScanToken: number, attempts = 0) => {
+      const pending = postScanVerifyRequestRef.current;
+      if (pending?.generation === expectedGeneration && pending.scanToken === expectedScanToken)
+        return;
+      const request = { generation: expectedGeneration, scanToken: expectedScanToken };
+      postScanVerifyRequestRef.current = request;
+      setPostScanVerifyFailure(null);
+      void runVerifyAllArchives(expectedGeneration, expectedScanToken)
+        .then((outcome) => {
+          if (!outcome.ok) {
+            const latest = getStore();
+            if (
+              latest.archiveProbeGeneration === expectedGeneration &&
+              latest.scanRunToken === expectedScanToken &&
+              !isScanActive(latest.scanState)
+            ) {
+              setPostScanVerifyFailure({
+                kind: outcome.kind,
+                expectedGeneration,
+                expectedScanToken,
+                attempts,
+                message: errorToString(outcome.error),
+              });
+            }
+          }
+        })
+        .finally(() => {
+          if (postScanVerifyRequestRef.current === request) postScanVerifyRequestRef.current = null;
+        });
+    },
+    [],
+  );
+
+  const handleVerifyAllCompleted = useCallback((generation: number, scanToken: number) => {
+    setPostScanVerifyFailure((failure) =>
+      failure?.expectedGeneration === generation && failure.expectedScanToken === scanToken
+        ? null
+        : failure,
+    );
+  }, []);
+
   // Opt-in "Scan + Verify Catch-up": run the verification pass once the scan
-  // finishes; a cancelled or reset scan drops the request.
+  // finishes; a cancelled or reset scan drops the request. Also re-check when
+  // sample capture, a pending external-player launch, or a row or Guide
+  // catch-up test releases the provider. The verifier keeps the request when it is busy.
   useEffect(() => {
     if (!verifyCatchupAfterScan) {
       verifyCatchupScanStartedRef.current = false;
@@ -605,12 +625,30 @@ export default function App() {
     }
     if (!verifyCatchupScanStartedRef.current) return;
     if (scanState === "complete") {
-      if ((playIntentActive || castActive) && isSingleConnectionPlaylist(playlist)) return;
-      void verifyAllArchives();
+      if (rowArchiveProbeActive || guideArchiveTestRunning) return;
+      if (
+        (playIntentActive || castActive || sampleCaptureActive || externalLaunchPendingCount > 0) &&
+        isSingleConnectionPlaylist(playlist)
+      ) {
+        return;
+      }
+      const current = getStore();
+      startPostScanVerification(current.archiveProbeGeneration, current.scanRunToken, 0);
     } else if (scanState === "idle" || scanState === "cancelled") {
       getStore().setVerifyCatchupAfterScan(false);
     }
-  }, [verifyCatchupAfterScan, scanState, playIntentActive, castActive, playlist]);
+  }, [
+    verifyCatchupAfterScan,
+    scanState,
+    playIntentActive,
+    castActive,
+    sampleCaptureActive,
+    externalLaunchPendingCount,
+    rowArchiveProbeActive,
+    guideArchiveTestRunning,
+    playlist,
+    startPostScanVerification,
+  ]);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const showReportPanel = useAppStore((s) => s.showReportPanel);
   const dispatcharrFind = useAppStore((s) => s.dispatcharrFind);
@@ -627,7 +665,7 @@ export default function App() {
     "scan" | "archive_probe" | "sample_capture" | null
   >(null);
   const archiveProbeActive = useAppStore((state) => state.runningArchiveProbeCount > 0);
-  const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
+  const archiveVerifyRunActive = useAppStore((state) => state.archiveVerifyRun !== null);
   const selectedChannelIndex = useAppStore((s) => s.selectedChannel?.index ?? null);
   const showHistory = useAppStore((s) => s.showHistory);
   const modKey = isMac ? "Cmd" : "Ctrl";
@@ -644,18 +682,54 @@ export default function App() {
     currentWidth: number;
   } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const pendingSearchFocusRef = useRef<number | null>(null);
   const pendingArchivePlaybackRef = useRef<ArchivePlayOptions | null>(null);
+  const playlistSourceIdentity = playlist ? (playlist.source_identity ?? playlist.file_path) : null;
 
   const handlePlaybackFailedRef = useRef<((result: ChannelResult) => void) | undefined>(undefined);
-  const streamPlayer = useStreamPlayer({
-    onPlaybackFailed: (result, affectsChannelHealth) => {
+  const handlePlaybackRuntimeFailed = useCallback(
+    (result: ChannelResult, affectsChannelHealth: boolean) => {
       getStore().setPlayIntentActive(false);
       if (affectsChannelHealth) {
         handlePlaybackFailedRef.current?.(result);
       }
     },
-    onPlaybackFinished: () => getStore().setPlayIntentActive(false),
+    [],
+  );
+  const handlePlaybackRuntimeFinished = useCallback(() => {
+    getStore().setPlayIntentActive(false);
+  }, []);
+  const handleCastStopFailed = useCallback((error: unknown) => {
+    getStore().setPlayIntentActive(false);
+    getStore().setPlaybackError(errorToString(error));
+  }, []);
+  const handlePlaybackActionSuperseded = useCallback(() => {
+    getStore().setPlayIntentActive(false);
+  }, []);
+  const {
+    activated: playbackActivated,
+    activate: activatePlayback,
+    syncRuntime: syncPlaybackRuntime,
+    drainQueuedCommands,
+    failPendingCommands,
+    prepareExternalPlayback,
+    checkNativeCastActiveForConnection,
+    getPlaybackActionToken,
+    streamPlayer,
+    baseChromecast,
+  } = useLazyPlayback(playlistSourceIdentity, {
+    onCastStopFailed: handleCastStopFailed,
+    onActionSuperseded: handlePlaybackActionSuperseded,
   });
+  const handlePlaybackRuntimeLoadError = useCallback(
+    (error: Error) => {
+      playbackRuntimeLazy.reset();
+      failPendingCommands(error);
+      getStore().setPlayIntentActive(false);
+      getStore().setPlaybackError(errorToString(error));
+    },
+    [failPendingCommands],
+  );
   const {
     activeChannelIndex: playbackChannelIndex,
     play: playStream,
@@ -663,14 +737,48 @@ export default function App() {
     resumeArchive,
     stop: stopStream,
     setArchiveSession,
-    videoElement: playbackVideoElement,
   } = streamPlayer;
 
-  const baseChromecast = useChromecast();
+  // Activate the lazy playback/cast runtime when the channel sidebar opens.
+  useEffect(() => {
+    if (selectedChannelIndex !== null && !sidebarHidden) {
+      activatePlayback();
+    }
+  }, [selectedChannelIndex, sidebarHidden, activatePlayback]);
+
+  // Idle-prefetch workspace chunks on StartScreen and immediately prefetch when
+  // opening a playlist starts, so opening a playlist has zero extra latency.
+  useEffect(() => {
+    const prefetchWorkspace = () => {
+      void channelTableLazy.preload();
+      preloadToolbar();
+      preloadStatsPanel();
+    };
+    if (playlist || playlistLoading) {
+      prefetchWorkspace();
+      return;
+    }
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const id = win.requestIdleCallback(prefetchWorkspace, { timeout: 2000 });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(prefetchWorkspace, 1500);
+    return () => window.clearTimeout(timer);
+  }, [playlist, playlistLoading]);
   // mDNS discovery is best-effort; the device list can drop a device between
   // scans even while a cast is live. Stash the device every time we cast so
   // redirect attempts can fall back to it instead of giving up.
   const lastCastDeviceRef = useRef<ChromecastDevice | null>(null);
+  const pendingCastCountRef = useRef(0);
+  const [castPendingCount, setCastPendingCount] = useState(0);
+  const baseChromecastRef = useRef(baseChromecast);
+  useEffect(() => {
+    baseChromecastRef.current = baseChromecast;
+  }, [baseChromecast]);
   const baseCastFn = baseChromecast.cast;
   const wrappedCast = useCallback<UseChromecastResult["cast"]>(
     async (device, request) => {
@@ -678,12 +786,27 @@ export default function App() {
         throw new Error(t("app.playback.blockedByArchiveVerification"));
       }
       lastCastDeviceRef.current = device;
+      const nextCount = pendingCastCountRef.current + 1;
+      pendingCastCountRef.current = nextCount;
+      setCastPendingCount(nextCount);
       getStore().setCastActive(true);
+      let castError: unknown = null;
+      let failed = false;
       try {
         await baseCastFn(device, request);
-      } catch (error) {
-        getStore().setCastActive(false);
-        throw error;
+      } catch (err) {
+        failed = true;
+        castError = err;
+      }
+      const remaining = Math.max(0, pendingCastCountRef.current - 1);
+      pendingCastCountRef.current = remaining;
+      setCastPendingCount(remaining);
+      const receiverOccupied =
+        baseChromecastRef.current.hasActiveSession?.() ??
+        isCastSessionActive(baseChromecastRef.current.session);
+      getStore().setCastActive(remaining > 0 || receiverOccupied);
+      if (failed) {
+        throw castError;
       }
     },
     [baseCastFn],
@@ -698,22 +821,10 @@ export default function App() {
   }, [chromecast]);
   const castSession = baseChromecast.session;
   const isCasting = isCastSessionActive(castSession);
-  const hadActiveCastRef = useRef(false);
 
   useEffect(() => {
-    if (isCasting) {
-      hadActiveCastRef.current = true;
-      return;
-    }
-    if (hadActiveCastRef.current && streamPlayer.archiveSession) {
-      setArchiveSession(null);
-    }
-    hadActiveCastRef.current = false;
-  }, [isCasting, setArchiveSession, streamPlayer.archiveSession]);
-
-  useEffect(() => {
-    getStore().setCastActive(isCasting);
-  }, [isCasting]);
+    getStore().setCastActive(isCasting || castPendingCount > 0);
+  }, [isCasting, castPendingCount]);
 
   const { settings, save: saveSettings, applyExternal: applyExternalSettings } = useSettings();
   const {
@@ -930,11 +1041,13 @@ export default function App() {
     void refreshHistory();
   }, [playlist, refreshHistory]);
 
+  const hasPlaylistLoaded = playlist !== null;
   useEffect(() => {
+    if (!hasPlaylistLoaded) return;
     let active = true;
     let actionListener: { unregister: () => Promise<void> } | null = null;
 
-    onAction(() => {
+    void registerNotificationAction(() => {
       if (!active) return;
       const mainWindow = getCurrentWindow();
       void mainWindow.unminimize().catch(() => {});
@@ -958,7 +1071,7 @@ export default function App() {
         void actionListener.unregister();
       }
     };
-  }, []);
+  }, [hasPlaylistLoaded]);
 
   useEffect(() => {
     if (!playlist) {
@@ -1052,11 +1165,17 @@ export default function App() {
     return () => window.removeEventListener("contextmenu", handler);
   }, []);
 
-  /** Playback holds a connection a limited Dispatcharr account allows; a
-   *  scan would take another. Says so and returns true in that case. */
+  /** Playback holds a connection a single-connection or limited Dispatcharr
+   *  account allows; a scan would take another. Says so and returns true. */
   const playbackHoldsProvider = useCallback(() => {
     const state = getStore();
-    if (!state.playlist?.dispatcharr_limited_accounts) return false;
+    if (!isSingleConnectionPlaylist(state.playlist)) return false;
+    // Never allow a scan (or offer "confirm closed") while an external player
+    // launch IPC is still in flight on any single-connection playlist.
+    if (hasPendingExternalLaunch()) {
+      state.setScanInputError(t("app.scan.stopPlaybackFirst"));
+      return true;
+    }
     // The app cannot see an external player close; ask, as catch-up does.
     if (
       state.externalPlaybackActive &&
@@ -1077,6 +1196,12 @@ export default function App() {
   const startScanWithSelection = useCallback(
     async (selection: number[], verifyCatchup = false) => {
       const state = getStore();
+      const initialSourceGeneration = state.playlistSourceGeneration;
+      const initialSourceIdentity = sourceIdentityOf(state.playlist);
+      const selectionSourceFilter = state.lastAppliedSourceFilter;
+      if (!state.playlist) {
+        return false;
+      }
       if (
         state.archiveVerifyRun ||
         state.archiveGuideTestRunning ||
@@ -1087,16 +1212,36 @@ export default function App() {
         return false;
       }
       if (playbackHoldsProvider()) return false;
+      if (isSingleConnectionPlaylist(state.playlist) && !state.castActive) {
+        const castStatus = await checkNativeCastActiveForConnection();
+        if (castStatus.kind === "aborted_stale") return false;
+        if (castStatus.kind === "active") {
+          getStore().setScanInputError(t("app.scan.stopPlaybackFirst"));
+          return false;
+        }
+        if (castStatus.kind === "unknown") {
+          getStore().setScanInputError(errorToString(castStatus.error));
+          return false;
+        }
+      }
       // A scan snapshots the stream order; one still being written would
       // change underneath it.
-      if (Object.values(state.dispatcharrRowStates).some((row) => row?.kind === "writing")) {
-        state.setScanInputError(t("app.scan.waitForDispatcharrSave"));
+      const preFilterState = getStore();
+      if (
+        !preFilterState.playlist ||
+        preFilterState.playlistSourceGeneration !== initialSourceGeneration ||
+        sourceIdentityOf(preFilterState.playlist) !== initialSourceIdentity
+      ) {
         return false;
       }
-      const currentChannelSearchError = validateSourceFilterPattern(state.channelSearch);
+      if (hasDispatcharrWriteInFlight(preFilterState.dispatcharrRowStates)) {
+        preFilterState.setScanInputError(t("app.scan.waitForDispatcharrSave"));
+        return false;
+      }
+      const currentChannelSearchError = validateSourceFilterPattern(preFilterState.channelSearch);
 
       if (currentChannelSearchError) {
-        state.setScanInputError(
+        preFilterState.setScanInputError(
           t("app.scan.invalidSourceFilter", { error: currentChannelSearchError }),
         );
         return false;
@@ -1106,52 +1251,103 @@ export default function App() {
       if (!applyResult.ok) {
         return false;
       }
+      if (applyResult.reapplied && selection.length > 0) {
+        return false;
+      }
 
       const appliedState = getStore();
       if (appliedState.runningArchiveProbeCount > 0) {
-        await cancelArchiveProbes();
+        await runCancelArchiveProbes();
       }
 
-      const refreshedState = getStore();
+      const postProbeState = getStore();
       if (
-        refreshedState.archiveVerifyRun ||
-        refreshedState.archiveGuideTestRunning ||
-        refreshedState.runningArchiveProbeCount > 0 ||
-        refreshedState.sampleCaptureActive
+        !postProbeState.playlist ||
+        postProbeState.playlistSourceGeneration !== initialSourceGeneration ||
+        sourceIdentityOf(postProbeState.playlist) !== initialSourceIdentity ||
+        postProbeState.archiveVerifyRun ||
+        postProbeState.archiveGuideTestRunning ||
+        postProbeState.runningArchiveProbeCount > 0 ||
+        postProbeState.sampleCaptureActive ||
+        isScanActive(postProbeState.scanState)
       ) {
         return false;
       }
-      const currentPlaylist = refreshedState.playlist;
-      const currentChannelSearch = normalizeSourceFilter(refreshedState.channelSearch);
-      const currentGroupFilter = refreshedState.groupFilter;
-      const currentSettings = refreshedState.settings;
-      const explicitSelection = applyResult.reapplied ? [] : selection;
+      const explicitSelection = selection;
       // Scans of a Dispatcharr source skip streams unlinked this session.
-      const linked = dispatcharrLinkedIndices(
-        refreshedState.resultChunks,
-        refreshedState.dispatcharrOrders,
-      );
-      const linkedSet = linked ? new Set(linked) : null;
-      const effectiveSelection =
-        explicitSelection.length > 0
-          ? linkedSet
-            ? explicitSelection.filter((index) => linkedSet.has(index))
-            : explicitSelection
-          : (linked ?? []);
-      if (linked && linked.length === 0 && explicitSelection.length === 0) {
+      let dispatcharrMod: Pick<DispatcharrModule, "dispatcharrLinkedIndices"> | null = null;
+      if (hasDispatcharrSource(postProbeState.playlist, postProbeState.resultChunks)) {
+        const resolved = await resolveDispatcharrLinkedForScan({
+          initialSourceGeneration,
+          initialSourceIdentity,
+          getState: getStore,
+          isScanActive,
+          computeLinked: false,
+        });
+        if (resolved.kind === "stale") {
+          return false;
+        }
+        if (resolved.kind === "writing") {
+          getStore().setScanInputError(t("app.scan.waitForDispatcharrSave"));
+          return false;
+        }
+        if (resolved.kind === "load_failed") {
+          logger.warn("[Scan] Failed to load Dispatcharr helper:", resolved.error);
+          getStore().setScanInputError(errorToString(resolved.error));
+          return false;
+        }
+        dispatcharrMod = resolved.dispatcharrMod;
+      }
+
+      // Final synchronous revalidation after ALL awaits with zero intervening
+      // awaits before calling `start(...)`.
+      const finalized = finalizeScanLaunch({
+        initialSourceGeneration,
+        initialSourceIdentity,
+        explicitSelection,
+        selectionSourceFilter,
+        dispatcharrMod,
+        getState: getStore,
+        isScanActive,
+        playbackHoldsProvider,
+      });
+      if (finalized.kind === "stale" || finalized.kind === "blocked_playback") {
+        return false;
+      }
+      if (finalized.kind === "writing") {
+        getStore().setScanInputError(t("app.scan.waitForDispatcharrSave"));
+        return false;
+      }
+      if (finalized.kind === "reload_to_scan_linked") {
         // Only streams linked from Find streams are left; the source has no
         // row to scan them from until it is reloaded.
         getStore().setMenuInfo(t("app.scan.reloadToScanLinked"));
         return false;
       }
-      if (explicitSelection.length > 0 && effectiveSelection.length === 0) {
+      if (finalized.kind === "selected_streams_removed") {
         // Everything selected was unlinked; an empty selection must not
         // widen into a scan of the whole playlist.
         getStore().setMenuInfo(t("app.scan.selectedStreamsRemoved"));
         return false;
       }
 
-      if (!currentPlaylist) return false;
+      const { state: finalState, playlist: currentPlaylist, effectiveSelection } = finalized;
+      const finalSearchError = validateSourceFilterPattern(finalState.channelSearch);
+      if (finalSearchError) {
+        getStore().setScanInputError(
+          t("app.scan.invalidSourceFilter", { error: finalSearchError }),
+        );
+        return false;
+      }
+      const appliedChannelSearch = normalizeSourceFilter(finalState.lastAppliedSourceFilter);
+      const draftChannelSearch = normalizeSourceFilter(finalState.channelSearch);
+      if (draftChannelSearch !== appliedChannelSearch) {
+        getStore().setScanInputError(t("filters.applyHint"));
+        return false;
+      }
+      const currentChannelSearch = appliedChannelSearch;
+      const currentGroupFilter = finalState.groupFilter;
+      const currentSettings = finalState.settings;
 
       const config: ScanConfig = {
         file_path: currentPlaylist.file_path,
@@ -1186,14 +1382,12 @@ export default function App() {
         },
       };
 
-      // Playback may have started while the steps above awaited.
-      if (playbackHoldsProvider()) return false;
       verifyCatchupScanStartedRef.current = verifyCatchup;
-      refreshedState.setVerifyCatchupAfterScan(verifyCatchup);
+      finalState.setVerifyCatchupAfterScan(verifyCatchup);
       await start(config, currentPlaylist.total_channels, effectiveSelection);
       return true;
     },
-    [ensureSourceFilterApplied, start],
+    [checkNativeCastActiveForConnection, ensureSourceFilterApplied, playbackHoldsProvider, start],
   );
 
   const handleStartScan = useCallback(
@@ -1326,55 +1520,11 @@ export default function App() {
   }, []);
 
   const handleOpenSettings = useCallback(async () => {
-    const existing = await WebviewWindow.getByLabel("settings");
-    if (existing) {
-      await restoreAndFocusWindow(existing);
-      return;
-    }
-    const devUrl = "http://localhost:1420";
-    const baseUrl = import.meta.env.DEV ? devUrl : window.location.origin;
-    new WebviewWindow("settings", {
-      url: `${baseUrl}?window=settings`,
-      ...(platform === "windows" ? { dataDirectory: "settings-webview" } : {}),
-      ...(platform === "linux" ? { decorations: await getTitleBarVisibility() } : {}),
-      title: t("app.windows.settings"),
-      width: 620,
-      height: 680,
-      minWidth: 520,
-      minHeight: 400,
-      resizable: true,
-      minimizable: false,
-      maximizable: false,
-      center: true,
-      hiddenTitle: true,
-      titleBarStyle: "overlay",
-    });
+    await openSecondaryWindow("settings", platform);
   }, [platform]);
 
   const handleOpenLog = useCallback(async () => {
-    const existing = await WebviewWindow.getByLabel("log");
-    if (existing) {
-      await restoreAndFocusWindow(existing);
-      return;
-    }
-    const devUrl = "http://localhost:1420";
-    const baseUrl = import.meta.env.DEV ? devUrl : window.location.origin;
-    new WebviewWindow("log", {
-      url: `${baseUrl}?window=log`,
-      ...(platform === "windows" ? { dataDirectory: "log-webview" } : {}),
-      ...(platform === "linux" ? { decorations: await getTitleBarVisibility() } : {}),
-      title: t("app.windows.log"),
-      width: 900,
-      height: 600,
-      minWidth: 500,
-      minHeight: 300,
-      resizable: true,
-      minimizable: true,
-      maximizable: true,
-      center: true,
-      hiddenTitle: true,
-      titleBarStyle: "overlay",
-    });
+    await openSecondaryWindow("log", platform);
   }, [platform]);
 
   const handleToggleReport = useCallback(() => {
@@ -1391,6 +1541,7 @@ export default function App() {
   }, [stopStream]);
 
   const handleCastStart = useCallback(() => {
+    const capturedSourceGen = getStore().playlistSourceGeneration;
     const archiveSession = streamPlayer.archiveSession;
     const liveChannel =
       archiveSession || playbackChannelIndex == null
@@ -1398,55 +1549,44 @@ export default function App() {
         : selectResultByIndex(getStore(), playbackChannelIndex);
     getStore().setPlayIntentActive(false);
     stopStream({ preserveArchiveSession: true });
+    // Capture token AFTER stopStream so any subsequent source switch or newer
+    // playback action discards this rollback closure.
+    const capturedActionToken = getPlaybackActionToken();
+    const canRollback = () =>
+      getStore().playlistSourceGeneration === capturedSourceGen &&
+      getPlaybackActionToken() === capturedActionToken;
     if (archiveSession) {
       return () => {
+        if (!canRollback()) return;
         getStore().setPlayIntentActive(true);
         resumeArchive(archiveSession);
       };
     }
     if (liveChannel) {
       return () => {
+        if (!canRollback()) return;
         getStore().setPlayIntentActive(true);
         playStream(liveChannel);
       };
     }
-  }, [playStream, playbackChannelIndex, resumeArchive, stopStream, streamPlayer.archiveSession]);
+  }, [
+    getPlaybackActionToken,
+    playStream,
+    playbackChannelIndex,
+    resumeArchive,
+    stopStream,
+    streamPlayer.archiveSession,
+  ]);
 
   const handleOpenExternal = useCallback(
     async (result: ChannelResult) => {
-      if (isDispatcharrPlaceholder(result)) return;
-      if (blockPlaybackDuringArchiveVerification()) return;
-      // An external player opens its own provider connection, which a
-      // running scan of a connection-limited source may already hold.
-      if (isScanActive(getStore().scanState) && isSingleConnectionPlaylist(getStore().playlist)) {
-        getStore().setPlaybackError(t("app.playback.stopScanFirst"));
-        return;
-      }
-      if (isSingleConnectionPlaylist(getStore().playlist) && getStore().sampleCaptureActive) {
-        getStore().setPlaybackError(t("app.playback.waitForSampleCapture"));
-        return;
-      }
-      try {
-        if (isSingleConnectionPlaylist(getStore().playlist)) {
-          handleStopPlayer();
-          const currentChromecast = chromecastRef.current;
-          if (isCastSessionActive(currentChromecast.session)) {
-            await currentChromecast.stop();
-          }
-        }
-
-        await openChannelInPlayer({
-          extinf_line: result.extinf_line,
-          metadata_lines: result.metadata_lines,
-          url: result.url,
-        });
-        getStore().setExternalPlaybackActive(true);
-      } catch (err) {
-        logger.error("[Player] Failed to open channel in external player:", errorToString(err));
-        getStore().setPlaybackError(errorToString(err));
-      }
+      await openExternalWithGuards({
+        result,
+        handleStopPlayer,
+        prepareExternalPlayback,
+      });
     },
-    [handleStopPlayer],
+    [handleStopPlayer, prepareExternalPlayback],
   );
 
   const handlePlayInApp = useCallback(
@@ -1456,17 +1596,28 @@ export default function App() {
       // still shows it, and scans and exports of "selected" follow the store.
       if (!getStore().selectedChannelIndices.includes(result.index)) {
         // A Dispatcharr channel stands for all of its streams (Guide playback).
-        getStore().setSelectedChannelIndices(
-          expandDispatcharrSelection(
-            getDispatcharrView(getStore().resultChunks, getStore().dispatcharrOrders),
-            [result.index],
-          ),
+        const currentState = getStore();
+        const dispatcharr = hasDispatcharrSource(currentState.playlist, currentState.resultChunks)
+          ? getLoadedDispatcharrModule()
+          : null;
+        const view = dispatcharr
+          ? dispatcharr.getDispatcharrView(
+              currentState.resultChunks,
+              currentState.dispatcharrOrders,
+            )
+          : null;
+        const expanded = dispatcharr
+          ? dispatcharr.expandDispatcharrSelection(view, [result.index])
+          : [result.index];
+        currentState.setSelectedChannelIndices(
+          expanded,
           1,
+          captureTableSelection(view, [result.index]),
         );
       }
       getStore().setSidebarHidden(false);
       pendingArchivePlaybackRef.current = null;
-      if (isDispatcharrPlaceholder(result)) return;
+      if (isDispatcharrPlaceholderFast(result)) return;
       if (isScanActive(getStore().scanState) && isSingleConnectionPlaylist(getStore().playlist)) {
         pendingArchivePlaybackRef.current = null;
         getStore().setPendingPlaybackChannel(result);
@@ -1550,10 +1701,22 @@ export default function App() {
   const handleGuidePlayArchive = useCallback(
     (result: ChannelResult, options: ArchivePlayOptions) => {
       // The result may be a channel's catch-up stream; select the whole channel.
-      const view = getDispatcharrView(getStore().resultChunks, getStore().dispatcharrOrders);
-      const primary = channelPrimary(view, result);
-      getStore().setSelectedChannel(primary);
-      getStore().setSelectedChannelIndices(expandDispatcharrSelection(view, [primary.index]), 1);
+      const currentState = getStore();
+      const dispatcharr = hasDispatcharrSource(currentState.playlist, currentState.resultChunks)
+        ? getLoadedDispatcharrModule()
+        : null;
+      const view = dispatcharr
+        ? dispatcharr.getDispatcharrView(currentState.resultChunks, currentState.dispatcharrOrders)
+        : null;
+      const primary = dispatcharr ? dispatcharr.channelPrimary(view, result) : result;
+      currentState.setSelectedChannel(primary);
+      currentState.setSelectedChannelIndices(
+        dispatcharr
+          ? dispatcharr.expandDispatcharrSelection(view, [primary.index])
+          : [primary.index],
+        1,
+        captureTableSelection(view, [primary.index]),
+      );
       getStore().setSidebarHidden(false);
       const state = getStore();
       const singleConnection = isSingleConnectionPlaylist(state.playlist);
@@ -1581,17 +1744,6 @@ export default function App() {
     },
     [playGuideArchive],
   );
-
-  const handlePip = useCallback(() => {
-    const video = playbackVideoElement;
-    if (!video) return;
-    void togglePictureInPicture(video).catch((error) => {
-      logger.warn("[Player] Picture-in-picture failed:", errorToString(error));
-      getStore().setPlaybackError(
-        t("app.playback.pictureInPictureFailed", { error: errorToString(error) }),
-      );
-    });
-  }, [playbackVideoElement]);
 
   const handleProceedPlayback = useCallback(() => {
     setPendingPlaybackReason(null);
@@ -1666,11 +1818,30 @@ export default function App() {
 
   const handleCaptureSample = useCallback(
     async (result: ChannelResult) => {
+      const initial = getStore();
+      if (isSingleConnectionPlaylist(initial.playlist) && !initial.castActive) {
+        const capturedActionToken = getPlaybackActionToken();
+        const status = await checkNativeCastActiveForConnection();
+        const latest = getStore();
+        if (
+          status.kind === "aborted_stale" ||
+          getPlaybackActionToken() !== capturedActionToken ||
+          latest.playlistSourceGeneration !== initial.playlistSourceGeneration
+        )
+          return;
+        if (isScanActive(latest.scanState)) throw new Error(t("toolbar.verify.busyScanning"));
+        if (latest.scanRunToken !== initial.scanRunToken) return;
+        if (status.kind === "active") throw new Error(t("app.sample.stopCasting"));
+        if (status.kind === "unknown") throw status.error;
+      }
+      const captureTarget = selectResultByIndex(getStore(), result.index);
+      if (!captureTarget || captureTarget.url !== result.url) return;
       const {
         playlist: playlistAtStart,
         playIntentActive,
         castActive,
         externalPlaybackActive,
+        externalLaunchPendingCount,
         sampleCaptureActive,
       } = getStore();
       // One capture at a time: the shared flag gates scans and playback.
@@ -1682,6 +1853,9 @@ export default function App() {
       if (isSingleConnectionPlaylist(playlistAtStart)) {
         if (castActive) {
           throw new Error(t("app.sample.stopCasting"));
+        }
+        if (externalLaunchPendingCount > 0) {
+          throw new Error(t("app.scan.stopPlaybackFirst"));
         }
         // The app cannot see an external player exit, so ask instead of
         // refusing forever, matching the catch-up flows.
@@ -1698,7 +1872,7 @@ export default function App() {
       }
       const sourceKey = (playlist: typeof playlistAtStart) =>
         playlist ? (playlist.source_identity ?? playlist.file_path) : null;
-      const clip = await runSampleCaptureScoped(result, sourceKey(playlistAtStart) ?? "");
+      const clip = await runSampleCaptureScoped(captureTarget, sourceKey(playlistAtStart) ?? "");
       const state = getStore();
       // Indices restart per playlist, so a capture that outlives its playlist
       // must not land on an unrelated channel. Compare the source, not the
@@ -1713,7 +1887,7 @@ export default function App() {
         getStore().setSelectedChannel(updated);
       }
     },
-    [handleStopPlayer, updateResult],
+    [checkNativeCastActiveForConnection, getPlaybackActionToken, handleStopPlayer, updateResult],
   );
 
   const handleToggleSidebar = useCallback(() => {
@@ -1789,9 +1963,14 @@ export default function App() {
         void shortcutHandlersRef.current.handleOpen();
       }
       if (hasPrimaryModifier && !e.shiftKey && lowerKey === "f") {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        if (searchInputRef.current) {
+          e.preventDefault();
+          searchInputRef.current.focus();
+          searchInputRef.current.select();
+        } else if (getStore().playlist !== null) {
+          e.preventDefault();
+          pendingSearchFocusRef.current = getStore().playlistSourceGeneration;
+        }
       }
       if (hasPrimaryModifier && !e.shiftKey && (e.key === "," || e.code === "Comma")) {
         e.preventDefault();
@@ -1870,28 +2049,27 @@ export default function App() {
     },
     [],
   );
-  // Auto-stop player when selected channel changes or is deselected
-  useEffect(() => {
-    if (playbackChannelIndex === null) return;
-    if (selectedChannelIndex === null || selectedChannelIndex !== playbackChannelIndex) {
-      getStore().setPlayIntentActive(false);
-      stopStream();
-    }
-  }, [selectedChannelIndex, playbackChannelIndex, stopStream]);
+  usePlaybackAutoStop(selectedChannelIndex, playbackChannelIndex, stopStream);
 
   const headerPortalRef = useRef<HTMLDivElement>(null);
   const [toolbarHeight, setToolbarHeight] = useState(0);
   const tableProfilerEnabled =
     uiPerfEnabled() && (playlist?.channels.length ?? 0) <= TABLE_PROFILER_ROW_LIMIT;
   const channelTableElement = (
-    <ChannelTable
-      onSelectChannel={handleSelectChannel}
-      onOpenChannel={handlePlayInApp}
-      onOpenExternal={handleOpenExternal}
-      onScanSelected={handleScanSelected}
-      isCasting={isCasting}
-      headerPortalRef={isMac ? headerPortalRef : undefined}
-      toolbarHeight={toolbarHeight}
+    <LazyFeature
+      key={hasDispatcharrSource(playlist) ? "DispatcharrTable" : "ChannelTable"}
+      loader={hasDispatcharrSource(playlist) ? dispatcharrTableLazy : channelTableLazy}
+      featureName="ChannelTable"
+      suspenseFallback={<div className="flex-1 min-h-0" />}
+      componentProps={{
+        onSelectChannel: handleSelectChannel,
+        onOpenChannel: handlePlayInApp,
+        onOpenExternal: handleOpenExternal,
+        onScanSelected: handleScanSelected,
+        isCasting,
+        headerPortalRef: isMac ? headerPortalRef : undefined,
+        toolbarHeight,
+      }}
     />
   );
   const toolbarMeasureRef = useRef<HTMLDivElement>(null);
@@ -1924,6 +2102,21 @@ export default function App() {
   return (
     <div ref={appShellRef} className="flex flex-col h-screen bg-surface">
       <ScanRuntimeEffects refreshHistory={refreshHistory} />
+      {playbackActivated && (
+        <LazyFeature
+          key="PlaybackRuntime"
+          loader={playbackRuntimeLazy}
+          featureName="PlaybackRuntime"
+          silent
+          onError={handlePlaybackRuntimeLoadError}
+          componentProps={{
+            onPlaybackFailed: handlePlaybackRuntimeFailed,
+            onPlaybackFinished: handlePlaybackRuntimeFinished,
+            onSync: syncPlaybackRuntime,
+            onDrain: drainQueuedCommands,
+          }}
+        />
+      )}
       <div
         ref={toolbarMeasureRef}
         className={`relative z-20 ${isMac && playlist ? "glass-material bg-panel" : ""} ${isMac && !playlist ? "pb-4" : ""}`}
@@ -1949,6 +2142,7 @@ export default function App() {
             onOpenSettings={handleOpenSettings}
             onToggleReport={handleToggleReport}
             searchInputRef={searchInputRef}
+            pendingSearchFocusRef={pendingSearchFocusRef}
           />
           {isMac && playlist && (
             <div className="flex flex-col" style={tableChromeStyle}>
@@ -1968,6 +2162,10 @@ export default function App() {
         )}
         <ScanPauseBanners />
 
+        {isCasting && (selectedChannelIndex === null || sidebarHidden) && (
+          <CastSessionBanner chromecast={chromecast} />
+        )}
+
         <AppBanners
           onInstallUpdate={installUpdate}
           onScanRows={handleScanSelected}
@@ -1977,29 +2175,45 @@ export default function App() {
         <div className="flex flex-col flex-1 min-h-0">
           <div className="flex flex-1 min-h-0 bg-content">
             {selectedChannelIndex !== null && !sidebarHidden && (
-              <SelectedChannelSidebar
-                sidebarWidth={sidebarWidth}
-                onResizeStart={handleSidebarDragStart}
-                streamPlayer={streamPlayer}
-                chromecast={chromecast}
-                onPlayChannel={handlePlayInApp}
-                onPlayArchive={handleGuidePlayArchive}
-                onScanChannel={handleScanSelected}
-                onCaptureSample={handleCaptureSample}
-                onStopPlayer={handleStopPlayer}
-                onCastStart={handleCastStart}
-                onOpenExternal={handleOpenExternal}
-                onPip={handlePip}
+              <LazyFeature
+                key="SelectedChannelSidebar"
+                loader={selectedChannelSidebarLazy}
+                featureName="SelectedChannelSidebar"
+                suspenseFallback={
+                  <div
+                    className="relative border-e border-border-app bg-panel-muted shrink-0"
+                    style={{ width: `var(--sidebar-width, ${sidebarWidth}px)` }}
+                  />
+                }
+                componentProps={{
+                  sidebarWidth,
+                  onResizeStart: handleSidebarDragStart,
+                  streamPlayer,
+                  chromecast,
+                  onPlayChannel: handlePlayInApp,
+                  onPlayArchive: handleGuidePlayArchive,
+                  onScanChannel: handleScanSelected,
+                  onCaptureSample: handleCaptureSample,
+                  onStopPlayer: handleStopPlayer,
+                  onCastStart: handleCastStart,
+                  onOpenExternal: handleOpenExternal,
+                }}
               />
             )}
             <div className="flex flex-col flex-1 min-w-0">
               {!isMac && <FilterBar onApply={handleApplySourceFilter} />}
               {playlist ? (
                 viewMode === "guide" ? (
-                  <GuideView
-                    onPlayArchive={handleGuidePlayArchive}
-                    onPlayLive={handlePlayInApp}
-                    headerPortalRef={isMac ? headerPortalRef : undefined}
+                  <LazyFeature
+                    key="GuideView"
+                    loader={guideViewLazy}
+                    featureName="GuideView"
+                    suspenseFallback={<div className="flex-1 min-h-0" />}
+                    componentProps={{
+                      onPlayArchive: handleGuidePlayArchive,
+                      onPlayLive: handlePlayInApp,
+                      headerPortalRef: isMac ? headerPortalRef : undefined,
+                    }}
                   />
                 ) : tableProfilerEnabled ? (
                   <Profiler id="ChannelTable" onRender={handleTableProfilerRender}>
@@ -2029,22 +2243,121 @@ export default function App() {
             </div>
 
             {playlist && dispatcharrFind ? (
-              <DispatcharrFindPanel />
+              <LazyFeature
+                key="DispatcharrFindPanel"
+                loader={dispatcharrFindPanelLazy}
+                featureName="DispatcharrFindPanel"
+                componentProps={EMPTY_COMPONENT_PROPS}
+              />
             ) : (
               playlist &&
               showReportPanel && (
-                <PlaylistReportPanel
-                  placement="right"
-                  widthPx={reportSidebarWidth}
-                  onResizeStart={handleReportSidebarDragStart}
-                  onClose={handleCloseReport}
+                <LazyFeature
+                  key="PlaylistReportPanel"
+                  loader={playlistReportPanelLazy}
+                  featureName="PlaylistReportPanel"
+                  componentProps={{
+                    placement: "right",
+                    widthPx: reportSidebarWidth,
+                    onResizeStart: handleReportSidebarDragStart,
+                    onClose: handleCloseReport,
+                    onVerifyAllCompleted: handleVerifyAllCompleted,
+                  }}
                 />
               )
             )}
           </div>
 
           <StatsPanel />
-          <ArchiveVerifyBar />
+          {postScanVerifyFailure && (
+            <div
+              className="flex items-center justify-between gap-2 px-4 py-2 border-t border-red-500/20 bg-red-500/10 text-[12px] text-red-400"
+              title={postScanVerifyFailure.message}
+            >
+              <span>
+                {t("toolbar.verify.label")}:{" "}
+                {postScanVerifyFailure.kind === "blocked"
+                  ? postScanVerifyFailure.message
+                  : t("app.errorBoundary.title")}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (
+                    postScanVerifyFailure.kind === "load" &&
+                    postScanVerifyFailure.attempts >= 1
+                  ) {
+                    window.location.reload();
+                    return;
+                  }
+                  const latest = getStore();
+                  if (
+                    latest.archiveProbeGeneration !== postScanVerifyFailure.expectedGeneration ||
+                    latest.scanRunToken !== postScanVerifyFailure.expectedScanToken ||
+                    isScanActive(latest.scanState)
+                  ) {
+                    setPostScanVerifyFailure(null);
+                    return;
+                  }
+                  startPostScanVerification(
+                    postScanVerifyFailure.expectedGeneration,
+                    postScanVerifyFailure.expectedScanToken,
+                    postScanVerifyFailure.kind === "load" ? postScanVerifyFailure.attempts + 1 : 0,
+                  );
+                }}
+                className="px-2.5 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+              >
+                {postScanVerifyFailure.kind === "load" && postScanVerifyFailure.attempts >= 1
+                  ? t("banners.providerDown.reload")
+                  : t("app.errorBoundary.tryAgain")}
+              </button>
+            </div>
+          )}
+          {archiveVerifyRunActive && (
+            <LazyFeature
+              key="ArchiveVerifyBar"
+              loader={archiveVerifyBarLazy}
+              featureName="ArchiveVerifyBar"
+              suspenseFallback={
+                <div className="flex items-center justify-between gap-3 px-4 py-2 border-t border-border-app bg-panel-subtle glass-material text-[12px]">
+                  <span className="font-medium text-violet-300">{t("toolbar.verify.label")}</span>
+                  <button
+                    type="button"
+                    onClick={cancelArchiveVerificationBridge}
+                    className="shrink-0 rounded-md border border-border-app bg-btn px-2 py-0.5 text-[11px] text-text-primary hover:bg-btn-hover transition-colors"
+                  >
+                    {t("common.cancel")}
+                  </button>
+                </div>
+              }
+              errorFallback={(retry, _err, { attempt, reload }) => (
+                <div className="flex items-center justify-between gap-3 px-4 py-2 border-t border-red-500/20 bg-red-500/10 text-[12px] text-red-400">
+                  <span>
+                    {t("toolbar.verify.label")}: {t("app.errorBoundary.title")}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={attempt > 0 ? reload : retry}
+                      className="px-2.5 py-0.5 text-[11px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
+                    >
+                      {attempt > 0
+                        ? t("banners.providerDown.reload")
+                        : t("app.errorBoundary.tryAgain")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cancelArchiveVerificationBridge}
+                      className="shrink-0 rounded-md border border-border-app bg-btn px-2 py-0.5 text-[11px] text-text-primary hover:bg-btn-hover transition-colors"
+                    >
+                      {t("common.cancel")}
+                    </button>
+                  </div>
+                </div>
+              )}
+              componentProps={EMPTY_COMPONENT_PROPS}
+            />
+          )}
           <ProgressBar />
         </div>
       </div>

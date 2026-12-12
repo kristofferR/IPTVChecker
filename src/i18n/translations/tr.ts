@@ -470,6 +470,7 @@ export default {
       invalidSourceFilter: "Geçersiz kaynak filtresi regex ifadesi: {error}",
     },
     verify: {
+      scopeChanged: "Kanal akışları değişti. Hangi kanalların doğrulanacağını onaylayın.",
       label: "Geri izlemeyi doğrula",
       title: "Geri izlemeyi doğrula: gerçek mi sahte mi",
       button: "Doğrula",
@@ -477,6 +478,8 @@ export default {
       busyVerifying: "Doğrulama sürüyor; ilerleme satırından iptal edin",
       busyScanning: "Taramanın bitmesini bekleyin",
       busyOtherTest: "Başka bir geri izleme testi sürüyor",
+      busyDownloading: "Catch-up indirmesinin bitmesini bekleyin",
+      busyCapturing: "Örnek kaydın bitmesini bekleyin",
       mode: "Mod",
       modeQuick: "Hızlı · gerçek mi sahte mi",
       modeQuickCost: "Kanal başına 1 istek",

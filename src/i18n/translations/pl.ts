@@ -500,6 +500,7 @@ export default {
       invalidSourceFilter: "Nieprawidłowe wyrażenie regex filtra źródła: {error}",
     },
     verify: {
+      scopeChanged: "Strumienie kanałów uległy zmianie. Potwierdź, które kanały zweryfikować.",
       label: "Weryfikuj catch-up",
       title: "Weryfikuj catch-up: prawdziwy czy fałszywy",
       button: "Weryfikuj",
@@ -507,6 +508,8 @@ export default {
       busyVerifying: "Trwa weryfikacja; anuluj ją w wierszu postępu",
       busyScanning: "Poczekaj na zakończenie skanowania",
       busyOtherTest: "Trwa inny test catch-up",
+      busyDownloading: "Poczekaj na zakończenie pobierania catch-up",
+      busyCapturing: "Poczekaj na zakończenie nagrywania próbki",
       mode: "Tryb",
       modeQuick: "Szybki · prawdziwy czy fałszywy",
       modeQuickCost: "1 żądanie / kanał",

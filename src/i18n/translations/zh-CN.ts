@@ -432,6 +432,7 @@ export default {
       invalidSourceFilter: "来源筛选正则表达式无效：{error}",
     },
     verify: {
+      scopeChanged: "频道流已更改。请确认要验证的频道。",
       label: "验证回看",
       title: "验证回看：真实还是虚假",
       button: "验证",
@@ -439,6 +440,8 @@ export default {
       busyVerifying: "验证正在进行；可在进度栏中取消",
       busyScanning: "请等待扫描完成",
       busyOtherTest: "另一项回看测试正在进行",
+      busyDownloading: "请等待回看下载完成",
+      busyCapturing: "请等待样本录制完成",
       mode: "模式",
       modeQuick: "快速 · 辨别真假",
       modeQuickCost: "每个频道 1 次请求",

@@ -5,6 +5,7 @@ import type { ArchivePlayOptions, ArchiveSession } from "../hooks/useStreamPlaye
 import { formatCount, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
 import { archivePickerDefault, archiveTitle, hasArchive, MAX_CATCHUP_DAYS } from "../lib/archive";
+import { archiveRequestIsCurrent, checkArchiveCast } from "../lib/archiveConnection";
 import type { ArchiveProbeOutcome } from "../lib/archiveProbe";
 import {
   isArchiveProbesSuspended,
@@ -13,7 +14,7 @@ import {
 } from "../lib/archiveProbe";
 import { archiveFailure, archiveFailureSentence, archiveVerdict } from "../lib/archiveVerification";
 import { ensureEpgLoaded, epgSourcesFor } from "../lib/epgLoader";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { getEpgProgrammes } from "../lib/tauri";
 import { dayLabel, localeTimeLabel } from "../lib/timeFormat";
@@ -50,6 +51,7 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
   const playIntentActive = useAppStore((state) => state.playIntentActive);
   const castActive = useAppStore((state) => state.castActive);
   const externalPlaybackActive = useAppStore((state) => state.externalPlaybackActive);
+  const externalLaunchPending = useAppStore((state) => state.externalLaunchPendingCount > 0);
   const captureHoldsConnection = useAppStore(
     (state) => state.sampleCaptureActive && isSingleConnectionPlaylist(state.playlist),
   );
@@ -59,7 +61,12 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
     isArchiveProbesSuspended,
   );
   const running = entry?.running ?? false;
-  const playbackBlocksProbe = playIntentActive || castActive || isCasting || captureHoldsConnection;
+  const playbackBlocksProbe =
+    playIntentActive ||
+    castActive ||
+    isCasting ||
+    captureHoldsConnection ||
+    (externalLaunchPending && isSingleConnectionPlaylist(playlist));
   const disabled =
     probesSuspended ||
     archiveGuideTestRunning ||
@@ -69,9 +76,14 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
   const outcomes = entry?.outcomes ?? [];
   const failure = archiveVerdict(result, entry) === "fake" ? archiveFailure(entry) : null;
 
-  const runProbe = () => {
+  const runProbe = async () => {
+    const initial = useAppStore.getState();
+    if (isSingleConnectionPlaylist(initial.playlist)) {
+      if (!(await checkArchiveCast(initial)) || !archiveRequestIsCurrent(initial)) return;
+    }
     const state = useAppStore.getState();
     if (
+      state.archiveVerifyRun ||
       isArchiveProbesSuspended() ||
       isScanActive(state.scanState) ||
       state.archiveGuideTestRunning ||
@@ -79,7 +91,8 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
       state.playIntentActive ||
       state.castActive ||
       isCasting ||
-      (state.sampleCaptureActive && isSingleConnectionPlaylist(state.playlist))
+      ((state.sampleCaptureActive || state.externalLaunchPendingCount > 0) &&
+        isSingleConnectionPlaylist(state.playlist))
     ) {
       return;
     }
@@ -109,7 +122,8 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
           !latest.archiveGuideTestRunning &&
           !latest.playIntentActive &&
           !latest.castActive &&
-          !latest.externalPlaybackActive
+          !latest.externalPlaybackActive &&
+          (!isSingleConnectionPlaylist(latest.playlist) || latest.externalLaunchPendingCount === 0)
         );
       },
     );

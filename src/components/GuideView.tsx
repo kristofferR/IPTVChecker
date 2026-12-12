@@ -17,6 +17,7 @@ import type { ArchivePlayOptions } from "../hooks/useStreamPlayer";
 import { formatCount, getLocale, localeDirection, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
 import { archiveBadgeText, hasArchive, resolveArchivePlayback } from "../lib/archive";
+import { archiveRequestIsCurrent, checkArchiveCast } from "../lib/archiveConnection";
 import { isArchiveDownloadRunning, startArchiveDownload } from "../lib/archiveDownload";
 import {
   type ArchiveProbeOutcome,
@@ -39,9 +40,10 @@ import {
   programmePlaybackAvailability,
   setInlineScrollOffset,
 } from "../lib/guideProgrammes";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { isInputLikeTarget } from "../lib/shortcuts";
+import { captureTableSelection } from "../lib/tableSelection";
 import { dayLabel, startOfDayEpochS, timeLabel } from "../lib/timeFormat";
 import type { ChannelResult, EpgProgramme } from "../lib/types";
 import { useAppStore } from "../store";
@@ -251,7 +253,11 @@ const GuideRow = memo(function GuideRow({
             const view = getDispatcharrView(state.resultChunks, state.dispatcharrOrders);
             const primary = channelPrimary(view, result);
             state.setSelectedChannel(primary);
-            state.setSelectedChannelIndices(expandDispatcharrSelection(view, [primary.index]), 1);
+            state.setSelectedChannelIndices(
+              expandDispatcharrSelection(view, [primary.index]),
+              1,
+              captureTableSelection(view, [primary.index]),
+            );
           }}
           onDoubleClick={() => onPlayLive(result)}
           onKeyDown={(event) => {
@@ -482,14 +488,18 @@ export function GuideView({
   const [testOutcome, setTestOutcome] = useState<ArchiveProbeOutcome | null>(null);
   const [testing, setTesting] = useState(false);
   const testRequestRef = useRef(0);
+  const downloadRequestRef = useRef(0);
   const selectionRef = useRef<GuideSelection | null>(null);
 
-  useEffect(() => {
-    testRequestRef.current += 1;
+  useLayoutEffect(() => {
     selectionRef.current = null;
     setSelection(null);
     setMenu(null);
     setTestOutcome(null);
+    return () => {
+      testRequestRef.current += 1;
+      downloadRequestRef.current += 1;
+    };
   }, [playlist]);
 
   // Esc closes the menu, then returns to the table view.
@@ -636,7 +646,7 @@ export function GuideView({
   }, [menu]);
 
   /** Single-connection providers cannot take a second stream while one is busy. */
-  const providerBusy = () => {
+  const providerBusy = (allowExternal = false) => {
     const state = useAppStore.getState();
     return (
       isScanActive(state.scanState) ||
@@ -646,7 +656,8 @@ export function GuideView({
       (isSingleConnectionPlaylist(state.playlist) &&
         (state.playIntentActive ||
           state.castActive ||
-          state.externalPlaybackActive ||
+          (!allowExternal && state.externalPlaybackActive) ||
+          state.externalLaunchPendingCount > 0 ||
           state.sampleCaptureActive ||
           isArchiveDownloadRunning(state.archiveDownloads)))
     );
@@ -679,22 +690,29 @@ export function GuideView({
 
   const runTest = async (target: GuideSelection | null = selection) => {
     if (!target) return;
+    const initial = useAppStore.getState();
+    if (providerBusy(true)) {
+      initial.setMenuInfo(t("guide.menu.providerBusy"));
+      return;
+    }
+    const requestId = ++testRequestRef.current;
+    if (isSingleConnectionPlaylist(initial.playlist)) {
+      const ready = await checkArchiveCast(initial, () => requestId === testRequestRef.current);
+      if (requestId !== testRequestRef.current || !archiveRequestIsCurrent(initial)) return;
+      if (!ready) return;
+      if (providerBusy(true)) {
+        initial.setMenuInfo(t("guide.menu.providerBusy"));
+        return;
+      }
+    }
     const state = useAppStore.getState();
     if (
       state.externalPlaybackActive &&
       isSingleConnectionPlaylist(state.playlist) &&
       !window.confirm(t("archive.confirmCloseExternalPlayerTest"))
-    ) {
+    )
       return;
-    }
-    if (
-      providerBusy() &&
-      !(state.externalPlaybackActive && isSingleConnectionPlaylist(state.playlist))
-    ) {
-      return;
-    }
     const testedSelectionKey = selectionKey(target);
-    const requestId = ++testRequestRef.current;
     const playlistAtStart = state.playlist;
     const now = Math.floor(Date.now() / 1000);
     if (target.programme.start > now) return;
@@ -1047,9 +1065,20 @@ export function GuideView({
             <button
               type="button"
               disabled={!menuAvailability?.archive}
-              onClick={() => {
+              onClick={async () => {
                 const target = menu.selection;
                 setMenu(null);
+                const initial = useAppStore.getState();
+                const request = ++downloadRequestRef.current;
+                if (isSingleConnectionPlaylist(initial.playlist)) {
+                  const ready = await checkArchiveCast(
+                    initial,
+                    () => request === downloadRequestRef.current,
+                  );
+                  if (request !== downloadRequestRef.current || !archiveRequestIsCurrent(initial))
+                    return;
+                  if (!ready) return;
+                }
                 if (providerBusy()) {
                   useAppStore.getState().setMenuInfo(t("guide.menu.providerBusy"));
                   return;

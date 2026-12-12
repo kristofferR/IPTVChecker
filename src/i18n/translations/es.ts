@@ -491,6 +491,8 @@ export default {
       invalidSourceFilter: "Regex del filtro de origen no válida: {error}",
     },
     verify: {
+      scopeChanged:
+        "Los flujos de los canales han cambiado. Confirma qué canales quieres verificar.",
       label: "Verificar catch-up",
       title: "Verificar catch-up: real o falso",
       button: "Verificar",
@@ -498,6 +500,8 @@ export default {
       busyVerifying: "Verificación en curso; cancélala desde la fila de progreso",
       busyScanning: "Espera a que termine el escaneo",
       busyOtherTest: "Hay otra prueba de catch-up en curso",
+      busyDownloading: "Espera a que termine la descarga de catch-up",
+      busyCapturing: "Espera a que termine la captura de muestra",
       mode: "Modo",
       modeQuick: "Rápido · real o falso",
       modeQuickCost: "1 solicitud / canal",

@@ -1,5 +1,6 @@
 import { useAppStore } from "../store";
 import { cachedDispatcharrIdsForResult } from "./dispatcharr";
+import { pendingFallbackEpgCancels, registerEpgCancelHandler } from "./epgCancelBridge";
 import { logger } from "./logger";
 import { cancelEpgLoad, getEpgProgrammes, loadEpg } from "./tauri";
 import type { ChannelResult, EpgLoadSummary, EpgProgramme } from "./types";
@@ -12,7 +13,7 @@ let epgLoad: {
   summary: EpgLoadSummary | null;
   loadedAt: number | null;
 } | null = null;
-let pendingEpgCancel: Promise<void> = Promise.resolve();
+let pendingEpgCancel: Promise<void> = pendingFallbackEpgCancels();
 const EPG_LOAD_TTL_MS = 6 * 60 * 60 * 1_000;
 
 /**
@@ -26,6 +27,8 @@ export function cancelEpgLoads(): Promise<void> {
   pendingEpgCancel = pendingEpgCancel.then(() => cancelEpgLoad().catch(() => {}));
   return pendingEpgCancel;
 }
+
+registerEpgCancelHandler(cancelEpgLoads);
 
 // Every guide row asks for the load key on mount; deriving it means walking
 // tens of thousands of channels, so it is cached on playlist, added rows, and

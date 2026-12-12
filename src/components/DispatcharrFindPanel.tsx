@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { Check, ChevronRight, Radar, Search, TextSearch, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatCount, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
 import { withFinally } from "../lib/asyncCleanup";
@@ -10,13 +10,14 @@ import {
   dispatcharrStatusLabel,
   dispatcharrTarget,
   getDispatcharrView,
+  hasDispatcharrConnectionLimit,
   isUntestedStatus,
   parseDispatcharrIds,
   unlinkedStreams,
 } from "../lib/dispatcharr";
 import { linkStreams } from "../lib/dispatcharrEdits";
 import { errorToString } from "../lib/errors";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { cancelQuickCheck, dispatcharrFindStreams, dispatcharrProbeStreams } from "../lib/tauri";
 import type {
@@ -120,18 +121,21 @@ export function DispatcharrFindPanel() {
   const resultChunks = useAppStore((s) => s.resultChunks);
   const orders = useAppStore((s) => s.dispatcharrOrders);
   const scanning = useAppStore((s) => isScanActive(s.scanState));
+  const [search, setSearch] = useState<SearchState>({ kind: "loading" });
+  const playlistLimited = useAppStore((s) => isSingleConnectionPlaylist(s.playlist));
   // Playback uses a provider connection the probes cannot see.
-  const playing = useAppStore(
+  const playbackActive = useAppStore(
     (s) =>
-      isSingleConnectionPlaylist(s.playlist) &&
-      (s.playIntentActive || s.castActive || s.externalPlaybackActive),
+      s.playIntentActive ||
+      s.castActive ||
+      s.externalPlaybackActive ||
+      s.externalLaunchPendingCount > 0,
   );
   const view = useMemo(() => getDispatcharrView(resultChunks, orders), [resultChunks, orders]);
   const channel = find ? view?.byChannelId.get(find.channelId) : undefined;
   const stuck = useMemo(() => view?.channels.filter((entry) => entry.noWorking) ?? [], [view]);
 
   const [query, setQuery] = useState("");
-  const [search, setSearch] = useState<SearchState>({ kind: "loading" });
   const [account, setAccount] = useState("all");
   const [probed, setProbed] = useState<Map<number, ChannelResult>>(new Map());
   const [probing, setProbing] = useState(false);
@@ -139,13 +143,17 @@ export function DispatcharrFindPanel() {
   const [position, setPosition] = useState<"primary" | "end">("primary");
   const [linking, setLinking] = useState(false);
   const requestRef = useRef<string | null>(null);
+  const probeStartedRef = useRef(false);
+  const probeLimitedRef = useRef(false);
   // Searches for another channel, or an earlier query, must not land late.
   const searchRef = useRef(0);
   const channelId = channel?.channelId ?? null;
 
   const stopProbe = () => {
-    if (requestRef.current) void cancelQuickCheck(requestRef.current);
+    if (requestRef.current && probeStartedRef.current) void cancelQuickCheck(requestRef.current);
     requestRef.current = null;
+    probeStartedRef.current = false;
+    probeLimitedRef.current = false;
     setProbing(false);
   };
 
@@ -178,12 +186,12 @@ export function DispatcharrFindPanel() {
     // The channel's name only seeds the search box.
   }, [channelId]);
 
-  useEffect(() => stopProbe, []);
+  useLayoutEffect(() => stopProbe, []);
 
   // Playback starting mid-probe takes the connection back.
   useEffect(() => {
-    if (playing) stopProbe();
-  }, [playing]);
+    if (playbackActive && probeLimitedRef.current) stopProbe();
+  }, [playbackActive]);
 
   useEffect(() => {
     const unlisten = listen<CandidateProbeEvent>("dispatcharr://probe-result", (event) => {
@@ -277,6 +285,10 @@ export function DispatcharrFindPanel() {
   const unprobed = shown.filter(
     (entry) => !entry.result || entry.result.error_reason === "Account busy",
   );
+  const playing =
+    playbackActive &&
+    (playlistLimited ||
+      unprobed.some((entry) => hasDispatcharrConnectionLimit(entry.channel.extinf_line)));
   const pickable = (entry: Candidate) => entry.result?.status === "alive";
   const pickedCandidates = candidates.filter(
     (entry) => picked.includes(entry.streamId) && pickable(entry),
@@ -301,24 +313,81 @@ export function DispatcharrFindPanel() {
   };
 
   const probe = async () => {
-    const target = dispatcharrTarget(getStore().playlist);
-    if (scanning || playing || unprobed.length === 0 || !target) return;
+    const liveState = getStore();
+    const target = dispatcharrTarget(liveState.playlist);
+    const connectionLimited =
+      isSingleConnectionPlaylist(liveState.playlist) ||
+      unprobed.some((entry) => hasDispatcharrConnectionLimit(entry.channel.extinf_line));
+    const livePlaying =
+      connectionLimited &&
+      (liveState.playIntentActive ||
+        liveState.castActive ||
+        liveState.externalPlaybackActive ||
+        liveState.externalLaunchPendingCount > 0);
+    if (
+      requestRef.current ||
+      isScanActive(liveState.scanState) ||
+      livePlaying ||
+      unprobed.length === 0 ||
+      !target
+    ) {
+      return;
+    }
+    const searchToken = searchRef.current;
     const requestId = `find-${channel.channelId}-${Date.now()}`;
     requestRef.current = requestId;
+    probeLimitedRef.current = connectionLimited;
     setProbing(true);
-    try {
-      await dispatcharrProbeStreams(
-        requestId,
-        target,
-        unprobed.map((entry) => entry.channel),
-      );
-    } catch {
+    await withFinally(
+      async () => {
+        if (connectionLimited) {
+          const status = await liveState.checkNativeCastActiveForConnection?.();
+          const current = getStore();
+          if (
+            requestRef.current !== requestId ||
+            searchRef.current !== searchToken ||
+            current.playlistSourceGeneration !== liveState.playlistSourceGeneration ||
+            current.scanRunToken !== liveState.scanRunToken ||
+            current.dispatcharrFind !== liveState.dispatcharrFind ||
+            current.dispatcharrOrders !== liveState.dispatcharrOrders ||
+            status?.kind === "aborted_stale"
+          )
+            return;
+          if (!status || status.kind === "unknown") {
+            current.setMenuInfo(t("cast.sessionError"));
+            return;
+          }
+          if (status.kind === "active") {
+            current.setMenuInfo(t("dispatcharr.find.stopPlaybackFirst"));
+            return;
+          }
+          if (
+            isScanActive(current.scanState) ||
+            current.playIntentActive ||
+            current.castActive ||
+            current.externalPlaybackActive ||
+            current.externalLaunchPendingCount > 0
+          )
+            return;
+        }
+        probeStartedRef.current = true;
+        await dispatcharrProbeStreams(
+          requestId,
+          target,
+          unprobed.map((entry) => entry.channel),
+        );
+      },
+      () => {
+        if (requestRef.current === requestId) {
+          requestRef.current = null;
+          probeStartedRef.current = false;
+          probeLimitedRef.current = false;
+          setProbing(false);
+        }
+      },
+    ).catch(() => {
       // Cancelled, or the panel moved on; results so far stay.
-    }
-    if (requestRef.current === requestId) {
-      requestRef.current = null;
-      setProbing(false);
-    }
+    });
   };
 
   const link = async (target: DispatcharrChannelView) => {

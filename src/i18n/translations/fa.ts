@@ -457,6 +457,7 @@ export default {
       invalidSourceFilter: "regex فیلتر منبع نامعتبر است: {error}",
     },
     verify: {
+      scopeChanged: "جریان‌های کانال تغییر کرده‌اند. تأیید کنید کدام کانال‌ها بررسی شوند.",
       label: "تأیید آرشیو",
       title: "تأیید آرشیو: واقعی یا جعلی",
       button: "تأیید",
@@ -464,6 +465,8 @@ export default {
       busyVerifying: "تأیید در حال اجراست؛ از ردیف پیشرفت لغوش کنید",
       busyScanning: "صبر کنید اسکن تمام شود",
       busyOtherTest: "آزمایش آرشیو دیگری در حال اجراست",
+      busyDownloading: "صبر کنید تا دانلود بازپخش تمام شود",
+      busyCapturing: "صبر کنید تا ضبط نمونه تمام شود",
       mode: "حالت",
       modeQuick: "سریع · واقعی یا جعلی",
       modeQuickCost: "1 درخواست / کانال",

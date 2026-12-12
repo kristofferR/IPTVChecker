@@ -1,15 +1,19 @@
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { dispatcharrTableLazy } from "../components/channelTableLoader";
 import { formatCount, t } from "../i18n";
 import { applyXtreamArchiveUpdates, applyXtreamArchiveUpdatesToPreview } from "../lib/archive";
-import { cancelArchiveProbes, suspendArchiveProbes } from "../lib/archiveProbe";
-import { apiKeyFingerprint, normalizeDispatcharrServer } from "../lib/dispatcharr";
-import { computeRestoredAddedRows } from "../lib/dispatcharrEdits";
-import { cancelEpgLoads } from "../lib/epgLoader";
+import { suspendArchiveProbes } from "../lib/archiveProbe";
+import {
+  apiKeyFingerprint,
+  hasDispatcharrSource,
+  loadDispatcharrModule,
+  normalizeDispatcharrServer,
+} from "../lib/dispatcharrMeta";
+import { cancelEpgLoadsBridge as cancelEpgLoads } from "../lib/epgCancelBridge";
 import { errorToString, formatPlaylistOpenError, formatSourceReloadError } from "../lib/errors";
 import { logger } from "../lib/logger";
-import { playbackTelemetry } from "../lib/playbackTelemetry";
 import {
   parseDispatcharrRecent,
   parseXtreamRecent,
@@ -28,6 +32,7 @@ import {
   resolvePreservedGroupFilter,
   validateSourceFilterPattern,
 } from "../lib/sourceFilter";
+import { expandTableSelection, type TableSelectionRow } from "../lib/tableSelection";
 import {
   addRecentPlaylist,
   clearRecentPlaylists,
@@ -44,6 +49,7 @@ import {
 } from "../lib/tauri";
 import type {
   Channel,
+  ChannelResult,
   CurrentSourceDescriptor,
   DispatcharrOpenRequest,
   PlaylistPreview,
@@ -56,10 +62,18 @@ import type {
   XtreamOpenRequest,
 } from "../lib/types";
 import { selectResultByIndex, useAppStore } from "../store";
+import { playlistSourcePatch } from "../store/slices/playlistSlice";
 import type { SyncFromPlaylistOptions } from "./useScan";
+import { getResultChunks, type ResultChunks } from "./useScan.helpers";
 
 // Non-reactive store access for writes inside callbacks/effects.
 const getStore = () => useAppStore.getState();
+
+async function cancelRunningArchiveProbes(): Promise<void> {
+  if (getStore().runningArchiveProbeCount === 0) return;
+  const { cancelArchiveProbes } = await import("../lib/archiveProbe");
+  await cancelArchiveProbes();
+}
 
 type SourceLoadMode = "freshOpen" | "reapplySourceFilter";
 
@@ -165,9 +179,29 @@ export async function runHideVodUpdate({
   const resumeProbes = suspendArchiveProbes();
   let nextPreview: PlaylistPreview | null = null;
   let visibleIndices: Set<number> | null = null;
+  let rebuiltRows: ResultChunks | null = null;
   let synced = false;
   try {
     await cancelProbes();
+    if (!isStillCurrent()) {
+      return false;
+    }
+
+    const cachedForRestore = getStore().cachedSourcePreview;
+    const dispatcharrHelpers =
+      cachedForRestore &&
+      (hasDispatcharrSource(cachedForRestore) || getStore().dispatcharrAddedRows.length > 0)
+        ? await Promise.all([import("../lib/dispatcharrEdits"), import("../lib/dispatcharr")])
+            .then(([edits, mod]) => ({
+              restoreAddedRows: edits.computeRestoredAddedRows,
+              getView: mod.getDispatcharrView,
+              getIds: mod.cachedDispatcharrIdsForResult,
+            }))
+            .catch((error) => {
+              logger.warn("[Playlist] Failed to load Dispatcharr edit helper:", error);
+              return null;
+            })
+        : null;
     if (!isStillCurrent()) {
       return false;
     }
@@ -183,47 +217,88 @@ export async function runHideVodUpdate({
         visibleIndices = new Set(nextPreview.channels.map((channel) => channel.index));
         return nextPreview.channels;
       },
-      extraRows: (base) => computeRestoredAddedRows(base, getStore().dispatcharrAddedRows),
+      extraRows: dispatcharrHelpers
+        ? (base) => {
+            const extra = dispatcharrHelpers.restoreAddedRows(
+              base,
+              getStore().dispatcharrAddedRows,
+            );
+            rebuiltRows = [...getResultChunks(base), extra];
+            for (const row of extra) visibleIndices!.add(row.index);
+            return extra;
+          }
+        : undefined,
       buildCommitPatch: (s) => {
         const preview = nextPreview!;
         const visible = visibleIndices!;
-        const previousIdentity = s.playlist?.source_identity ?? s.playlist?.file_path;
-        const nextIdentity = preview.source_identity ?? preview.file_path;
-        if (previousIdentity !== nextIdentity) {
-          playbackTelemetry.clear();
-        }
-        const latestNextSelected = s.selectedChannelIndices.filter((index) => visible.has(index));
+        const selection = s.selectedTableSelection;
+        const view = rebuiltRows && dispatcharrHelpers?.getView(rebuiltRows, s.dispatcharrOrders);
+        const previousView =
+          !view && selection?.rows.some((row) => row.kind === "channel")
+            ? dispatcharrHelpers?.getView(s.resultChunks, s.dispatcharrOrders)
+            : null;
+        // Restored Find Streams rows can receive new indices. Resolve their
+        // identity before pruning, so an old index cannot select a different row.
+        const refreshedResult = (result: ChannelResult | null) => {
+          if (!result) return null;
+          const ids = dispatcharrHelpers?.getIds(result);
+          if (ids && view) {
+            const channel = view.byChannelId.get(ids.channelId);
+            return (
+              (ids.empty
+                ? channel?.primary
+                : channel?.streams.find((entry) => entry.ref.streamId === ids.streamId)?.result) ??
+              null
+            );
+          }
+          return visible.has(result.index) ? result : null;
+        };
+        const refreshedIndex = (index: number) =>
+          refreshedResult(selectResultByIndex(s, index) ?? null)?.index;
+        const previousIndices =
+          previousView && selection
+            ? expandTableSelection(previousView, selection.rows)
+            : s.selectedChannelIndices;
+        const latestNextSelected = previousIndices.flatMap((index) => refreshedIndex(index) ?? []);
+        const selectedTableSelection = selection
+          ? {
+              ...selection,
+              rows: previousView
+                ? latestNextSelected.map((index): TableSelectionRow => ({ kind: "stream", index }))
+                : selection.rows.flatMap<TableSelectionRow>((row) => {
+                    if (row.kind === "channel")
+                      return view?.byChannelId.has(row.channelId) ? [row] : [];
+                    const index = refreshedIndex(row.index);
+                    return index === undefined ? [] : [{ ...row, index }];
+                  }),
+            }
+          : null;
         const latestNextRowCount =
-          latestNextSelected.length === s.selectedChannelIndices.length
+          selectedTableSelection?.rows.length ??
+          (latestNextSelected.length === s.selectedChannelIndices.length
             ? s.selectedRowCount
-            : Math.min(s.selectedRowCount, latestNextSelected.length);
-        const latestSelectedIndex = s.selectedChannel?.index ?? null;
-        const latestPendingIndex = s.pendingPlaybackChannel?.index ?? null;
+            : Math.min(s.selectedRowCount, latestNextSelected.length));
         return {
           archiveProbes: {},
           activeArchiveProbes: {},
           runningArchiveProbeCount: 0,
           archiveProbeGeneration: s.archiveProbeGeneration + 1,
           epgLoadSummary: null,
-          playlist: preview,
+          ...playlistSourcePatch(s, preview),
           groupFilter: resolvePreservedGroupFilter(s.groupFilter, preview.groups),
           // The table recounts its rows once some drop out; until then the count
           // only has to stay within what is left.
           selectedChannelIndices: latestNextSelected,
+          selectedTableSelection,
           selectedRowCount: latestNextRowCount,
-          ...(latestSelectedIndex == null || !visible.has(latestSelectedIndex)
-            ? { selectedChannel: null }
-            : {}),
-          ...(latestPendingIndex == null || !visible.has(latestPendingIndex)
-            ? { pendingPlaybackChannel: null }
-            : {}),
+          selectedChannel: refreshedResult(s.selectedChannel),
+          pendingPlaybackChannel: refreshedResult(s.pendingPlaybackChannel),
         };
       },
     });
   } finally {
     resumeProbes();
   }
-
   if (!synced || !isStillCurrent() || !visibleIndices) {
     return false;
   }
@@ -387,11 +462,34 @@ export function usePlaylistSources({
       const initStartedAt = performance.now();
       let initialized = false;
       try {
-        await cancelArchiveProbes();
+        await cancelRunningArchiveProbes();
         if (!shouldApply()) {
           return null;
         }
         await cancelEpgLoads();
+        if (!shouldApply()) {
+          return null;
+        }
+
+        const dispatcharr = hasDispatcharrSource(cachedPreview);
+        const [restoreAddedRows] = await Promise.all([
+          mode === "reapplySourceFilter" &&
+          (dispatcharr || getStore().dispatcharrAddedRows.length > 0)
+            ? import("../lib/dispatcharrEdits")
+                .then((m) => m.computeRestoredAddedRows)
+                .catch((error) => {
+                  logger.warn("[Playlist] Failed to load Dispatcharr edit helper:", error);
+                  return null;
+                })
+            : Promise.resolve(null),
+          dispatcharr
+            ? loadDispatcharrModule().catch((error) => {
+                logger.warn("[Playlist] Failed to preload Dispatcharr module:", error);
+                return null;
+              })
+            : Promise.resolve(null),
+          dispatcharr && dispatcharrTableLazy.preload(),
+        ]);
         if (!shouldApply()) {
           return null;
         }
@@ -411,23 +509,17 @@ export function usePlaylistSources({
             );
             return committedPreview.channels;
           },
-          extraRows:
-            mode === "reapplySourceFilter"
-              ? (base) => computeRestoredAddedRows(base, getStore().dispatcharrAddedRows)
-              : undefined,
+          extraRows: restoreAddedRows
+            ? (base) => restoreAddedRows(base, getStore().dispatcharrAddedRows)
+            : undefined,
           buildCommitPatch: (state) => {
             const preview = committedPreview!;
             committedSourceGenerationRef.current += 1;
             // Cancel any outgoing EPG load that started while `initFromPlaylist`
             // was awaiting scan reset; incoming loads serialize behind this.
             void cancelEpgLoads();
-            const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
-            const nextIdentity = preview.source_identity ?? preview.file_path;
-            if (previousIdentity !== nextIdentity) {
-              playbackTelemetry.clear();
-            }
             return {
-              playlist: preview,
+              ...playlistSourcePatch(state, preview, mode === "freshOpen"),
               cachedSourcePreview: cachedPreview,
               currentSourceDescriptor: descriptor,
               lastAppliedSourceFilter: appliedSourceFilter,
@@ -456,6 +548,7 @@ export function usePlaylistSources({
               selectedChannel: null,
               selectedChannelIndices: [],
               selectedRowCount: 0,
+              selectedTableSelection: null,
               archiveProbes: {},
               activeArchiveProbes: {},
               runningArchiveProbeCount: 0,
@@ -682,7 +775,7 @@ export function usePlaylistSources({
 
         if (mode === "freshOpen") {
           invalidatePendingArchivePlayback();
-          await cancelArchiveProbes();
+          await cancelRunningArchiveProbes();
           if (!isCurrentLoad()) {
             return supersededResult();
           }
@@ -691,6 +784,7 @@ export function usePlaylistSources({
             selectedChannel: null,
             selectedChannelIndices: [],
             selectedRowCount: 0,
+            selectedTableSelection: null,
             archiveProbes: {},
             activeArchiveProbes: {},
             runningArchiveProbeCount: 0,
@@ -743,7 +837,7 @@ export function usePlaylistSources({
       hideVodContent,
       isCurrentHideVod: () => hideVodToggleGenerationRef.current === toggleGeneration,
       isCurrentSourceLoad: () => committedSourceGenerationRef.current === committedGeneration,
-      cancelProbes: cancelArchiveProbes,
+      cancelProbes: cancelRunningArchiveProbes,
       syncFromPlaylist,
     });
   }, [hideVodContent, invalidatePendingArchivePlayback, settingsHydrated, syncFromPlaylist]);

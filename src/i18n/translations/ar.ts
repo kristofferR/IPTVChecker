@@ -508,6 +508,7 @@ export default {
       invalidSourceFilter: "تعبير regex غير صالح في عامل تصفية المصدر: {error}",
     },
     verify: {
+      scopeChanged: "تغيّرت تدفقات القنوات. أكّد القنوات التي تريد التحقق منها.",
       label: "التحقق من الإعادة",
       title: "التحقق من الإعادة: حقيقية أم وهمية",
       button: "تحقق",
@@ -515,6 +516,8 @@ export default {
       busyVerifying: "التحقق قيد التشغيل؛ ألغه من صف التقدم",
       busyScanning: "انتظر انتهاء الفحص",
       busyOtherTest: "يجري اختبار إعادة آخر",
+      busyDownloading: "انتظر حتى ينتهي تنزيل الإعادة",
+      busyCapturing: "انتظر حتى ينتهي تسجيل العينة",
       mode: "الوضع",
       modeQuick: "سريع · حقيقية أم وهمية",
       modeQuickCost: "طلب واحد / قناة",

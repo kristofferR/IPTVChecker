@@ -12,7 +12,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatCount, getLocale, isolate, LOCALES, type MessageKey, t } from "../i18n";
 import { withFinally } from "../lib/asyncCleanup";
-import { fixPreferencesFrom } from "../lib/dispatcharr";
+import { fixPreferencesFrom } from "../lib/dispatcharrMeta";
 import { formatBytes } from "../lib/format";
 import {
   clampSampleClipDuration,

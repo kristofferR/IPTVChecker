@@ -11,13 +11,17 @@ import {
   archiveVerdict,
   measuredDepthDays,
 } from "../lib/archiveVerification";
-import { cancelArchiveVerification, verifyAllArchives } from "../lib/archiveVerifyRun";
+import {
+  archiveVerifyBlockedReason,
+  cancelArchiveVerification,
+  verifyAllArchives,
+} from "../lib/archiveVerifyRun";
 import { computeCatchupScore, withCatchupScore } from "../lib/catchupScore";
 import { summarizeEpgCoverage } from "../lib/epgCoverage";
 import { formatNumber } from "../lib/format";
 import { summarizeLanguageDistribution } from "../lib/languageDistribution";
 import { logger } from "../lib/logger";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import {
   computePlaylistReportMetrics,
   quickselectMedianInPlace,
@@ -39,6 +43,7 @@ interface PlaylistReportPanelProps {
   widthPx?: number;
   onResizeStart?: (event: React.MouseEvent<HTMLDivElement>) => void;
   onClose: () => void;
+  onVerifyAllCompleted?: (generation: number, scanToken: number) => void;
 }
 
 const REPORT_SCAN_THROTTLE_MS = 500;
@@ -113,6 +118,22 @@ function formatEpoch(epoch: number | null | undefined): string {
 function accountToneClass(account: XtreamAccountInfo | null): string {
   if (!account || account.state === "ok") return "text-text-primary";
   return isUnusableAccount(account.state) ? "text-red-400" : "text-amber-400";
+}
+
+async function handleVerifyAll(onCompleted: PlaylistReportPanelProps["onVerifyAllCompleted"]) {
+  const initial = useAppStore.getState();
+  const outcome = await verifyAllArchives();
+  const current = useAppStore.getState();
+  if (
+    outcome === "ran" &&
+    current.playlistSourceGeneration === initial.playlistSourceGeneration &&
+    current.archiveProbeGeneration === initial.archiveProbeGeneration &&
+    current.scanRunToken === initial.scanRunToken
+  ) {
+    onCompleted?.(initial.archiveProbeGeneration, initial.scanRunToken);
+  }
+  const message = archiveVerifyBlockedReason(outcome);
+  if (message) useAppStore.getState().setMenuInfo(message);
 }
 
 export const PlaylistReportPanel = memo(function PlaylistReportPanel(
@@ -650,7 +671,7 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel(
               ) : (
                 <button
                   type="button"
-                  onClick={() => void verifyAllArchives()}
+                  onClick={() => void handleVerifyAll(props.onVerifyAllCompleted)}
                   disabled={
                     playbackBlocksVerification ||
                     isScanActive(scanState) ||

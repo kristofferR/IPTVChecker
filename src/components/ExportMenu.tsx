@@ -11,7 +11,29 @@ import { isScanActive, type ScanState } from "../lib/scanState";
 import { readStoredVisibleColumnOrder } from "../lib/tableColumns";
 import { exportCsv, exportM3u, exportRenamed, exportScanLogJson, exportSplit } from "../lib/tauri";
 import type { ChannelResult } from "../lib/types";
+import { useAppStore } from "../store";
+import type { MenuExportRequest } from "../store/types";
 import { SFChevronDown, SFSquareArrowUp } from "./SFSymbols";
+
+export function shouldExecuteMenuExportRequest(
+  request: MenuExportRequest | null | undefined,
+  lastHandledId: number | null,
+  currentSourceIdentity: string | null | undefined,
+  exporting: boolean,
+  disabled: boolean,
+): boolean {
+  if (!request || lastHandledId === request.id) return false;
+  if (exporting || disabled) return false;
+  if (request.sourceGeneration !== useAppStore.getState().playlistSourceGeneration) return false;
+  if (
+    request.sourceIdentity !== undefined &&
+    currentSourceIdentity !== undefined &&
+    request.sourceIdentity !== currentSourceIdentity
+  ) {
+    return false;
+  }
+  return true;
+}
 
 interface ExportMenuProps {
   scopeCounts: Record<ExportScope, number>;
@@ -20,12 +42,13 @@ interface ExportMenuProps {
   resolveScopeResults: (scope: ExportScope) => ChannelResult[];
   playlistName: string;
   playlistPath: string;
+  sourceIdentity?: string | null;
   disabled: boolean;
+  /** Optional explanation shown if a native File→Export command arrives while disabled. */
+  disabledReason?: string | null;
   showButtonText?: boolean;
-  menuRequest?: {
-    id: number;
-    action: "csv" | "split" | "renamed" | "m3u" | "scanlog";
-  } | null;
+  menuRequest?: MenuExportRequest | null;
+  onConsumeMenuRequest?: (id: number) => void;
   scanState: ScanState;
   isMac?: boolean;
   /** Catch-up verdicts; enables the verdict-based playlist exports once any exist. */
@@ -46,8 +69,11 @@ export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
     resolveScopeResults,
     playlistName,
     playlistPath,
+    sourceIdentity,
     disabled,
+    disabledReason,
     menuRequest,
+    onConsumeMenuRequest,
     scanState,
     isMac,
     archiveProbes,
@@ -71,8 +97,8 @@ export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
   const [feedback, setFeedback] = useState<ExportFeedback | null>(null);
   const [scope, setScope] = useState<ExportScope>("all");
   const ref = useRef<HTMLDivElement>(null);
-  // A request older than this menu is never replayed.
-  const lastMenuRequestId = useRef(menuRequest?.id ?? null);
+  // Start unset so a request queued while lazy ExportMenu was loading runs on mount.
+  const lastMenuRequestId = useRef<number | null>(null);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -363,9 +389,21 @@ export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
 
   useEffect(() => {
     if (!menuRequest || lastMenuRequestId.current === menuRequest.id) return;
-    // Taken even when it cannot run, so it never fires later on its own.
+    // Consume the request immediately so remounts never replay it.
+    const shouldRun = shouldExecuteMenuExportRequest(
+      menuRequest,
+      lastMenuRequestId.current,
+      sourceIdentity,
+      exporting,
+      false,
+    );
     lastMenuRequestId.current = menuRequest.id;
-    if (exporting) return;
+    onConsumeMenuRequest?.(menuRequest.id);
+    if (!shouldRun) return;
+    if (disabled && disabledReason) {
+      showFeedback({ kind: "error", message: disabledReason });
+      return;
+    }
 
     if (menuRequest.action === "csv") {
       void handleExportCsv(defaultScope);
@@ -381,8 +419,13 @@ export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
     }
   }, [
     menuRequest,
+    sourceIdentity,
+    onConsumeMenuRequest,
     defaultScope,
+    disabled,
+    disabledReason,
     exporting,
+    showFeedback,
     handleExportCsv,
     handleExportSplit,
     handleExportRenamed,
