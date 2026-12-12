@@ -257,6 +257,45 @@ describe("lightboxFlip", () => {
     }
   });
 
+  test("theater close preserves the transform and origin of an interrupted spatial open", () => {
+    const { element, style, animations } = createFakeElement(() => ({
+      left: 220,
+      top: 100,
+      width: 1000,
+      height: 562.5,
+    }));
+    const opening = runLightboxFlip({
+      element,
+      direction: "open",
+      sidebarRect: { left: 16, top: 80, width: 280, height: 157.5 },
+      previousAnimation: null,
+    });
+    expect(animations[0].keyframes.every((frame) => frame.opacity === undefined)).toBe(true);
+    const originalGetComputedStyle = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (() => ({
+      opacity: "1",
+      transform: animations[0].cancelled ? "none" : "matrix(0.64, 0, 0, 0.64, -100, -10)",
+      transformOrigin: "0px 0px",
+    })) as unknown as typeof getComputedStyle;
+    try {
+      runLightboxFlip({
+        element,
+        direction: "close",
+        sidebarRect: null,
+        previousAnimation: opening,
+        skipSpatial: true,
+      });
+      expect(animations[0].cancelled).toBe(true);
+      expect(style.transformOrigin).toBe("0px 0px");
+      expect(animations[1].keyframes[0]).toEqual({
+        opacity: 1,
+        transform: "matrix(0.64, 0, 0, 0.64, -100, -10)",
+      });
+    } finally {
+      globalThis.getComputedStyle = originalGetComputedStyle;
+    }
+  });
+
   test("preserves an interrupted theater fade's opacity when reopening spatially", () => {
     const sidebarRect: RectLike = { left: 16, top: 80, width: 280, height: 157.5 };
     const lightboxRect: RectLike = { left: 220, top: 100, width: 1000, height: 562.5 };

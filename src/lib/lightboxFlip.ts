@@ -89,17 +89,12 @@ export function prefersReducedMotion(): boolean {
   }
 }
 
-/** Snapshot a fade before cancel() restores the element's underlying style. */
-function animatedFade(element: HTMLElement, animation: Animation | null) {
-  const effect = animation?.effect;
-  if (!effect || !("getKeyframes" in effect)) return null;
-  if (!(effect as KeyframeEffect).getKeyframes().some((frame) => frame.opacity != null)) {
-    return null;
-  }
-  if (typeof getComputedStyle !== "function") return null;
-  const { opacity, transform } = getComputedStyle(element);
+/** Snapshot rendered styles before cancel() restores the underlying style. */
+function animatedState(element: HTMLElement, animation: Animation | null) {
+  if (!animation || typeof getComputedStyle !== "function") return null;
+  const { opacity, transform, transformOrigin } = getComputedStyle(element);
   const value = Number.parseFloat(opacity);
-  return Number.isFinite(value) ? { opacity: value, transform } : null;
+  return Number.isFinite(value) ? { opacity: value, transform, transformOrigin } : null;
 }
 
 export interface RunLightboxFlipOptions {
@@ -131,7 +126,7 @@ export function runLightboxFlip(options: RunLightboxFlipOptions): Animation | nu
   } = options;
 
   const midFlightRect = previousAnimation ? element.getBoundingClientRect() : null;
-  const fade = animatedFade(element, previousAnimation);
+  const current = animatedState(element, previousAnimation);
   previousAnimation?.cancel();
 
   if (typeof element.animate !== "function") {
@@ -171,27 +166,27 @@ export function runLightboxFlip(options: RunLightboxFlipOptions): Animation | nu
     const endTransform =
       direction === "open" ? IDENTITY_TRANSFORM : formatFlipTransform(sidebarFlip);
     element.style.transformOrigin = "top left";
-    keyframes = fade
+    keyframes = current
       ? [
-          { transform: startTransform, opacity: fade.opacity },
+          { transform: startTransform, opacity: current.opacity },
           { transform: endTransform, opacity: 1 },
         ]
       : [{ transform: startTransform }, { transform: endTransform }];
   } else {
-    element.style.transformOrigin = "center center";
+    element.style.transformOrigin = (!reducedMotion && current?.transformOrigin) || "center center";
     const hiddenTransform = reducedMotion ? "none" : "scale(0.95)";
-    const startTransform = reducedMotion ? "none" : fade?.transform;
+    const startTransform = reducedMotion ? "none" : current?.transform;
     keyframes =
       direction === "open"
         ? [
             {
-              opacity: fade?.opacity ?? 0,
+              opacity: current?.opacity ?? 0,
               transform: startTransform ?? hiddenTransform,
             },
             { opacity: 1, transform: "none" },
           ]
         : [
-            { opacity: fade?.opacity ?? 1, transform: startTransform ?? "none" },
+            { opacity: current?.opacity ?? 1, transform: startTransform ?? "none" },
             { opacity: 0, transform: hiddenTransform },
           ];
   }
