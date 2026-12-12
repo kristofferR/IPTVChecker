@@ -5,8 +5,8 @@ import { ArrowDown, Download, Search, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatCount, type MessageKey, t } from "../i18n";
 import {
+  APP_LOG_BATCH_EVENT,
   APP_LOG_CLEAR_EVENT,
-  APP_LOG_ENTRY_EVENT,
   APP_LOG_HISTORY_EVENT,
   APP_LOG_HISTORY_REQUEST_EVENT,
   type AppLogHistoryRequest,
@@ -87,8 +87,15 @@ export function LogWindowContent() {
     let unlisten: Array<() => void> = [];
 
     const queueEntries = (incoming: AppLogEntry[]) => {
-      if (cancelled) return;
-      bufferRef.current.push(...incoming.filter((entry) => entry.id > clearedThroughIdRef.current));
+      if (cancelled || incoming.length === 0) return;
+      const clearedThroughId = clearedThroughIdRef.current;
+      const buffer = bufferRef.current;
+      for (const entry of incoming) {
+        if (entry.id > clearedThroughId) {
+          buffer.push(entry);
+        }
+      }
+      if (buffer.length === 0) return;
       if (timerRef.current === null) {
         timerRef.current = setTimeout(() => {
           timerRef.current = null;
@@ -104,7 +111,7 @@ export function LogWindowContent() {
       const listeners: Array<() => void> = [];
       try {
         listeners.push(
-          await listen<AppLogEntry>(APP_LOG_ENTRY_EVENT, (event) => queueEntries([event.payload])),
+          await listen<AppLogEntry[]>(APP_LOG_BATCH_EVENT, (event) => queueEntries(event.payload)),
         );
         listeners.push(
           await listen<AppLogHistoryResponse>(APP_LOG_HISTORY_EVENT, (event) => {
@@ -345,7 +352,11 @@ export function LogWindowContent() {
   const clearEntries = useCallback(() => {
     const latestVisibleId = entries[entries.length - 1]?.id ?? -1;
     const latestBufferedId = bufferRef.current[bufferRef.current.length - 1]?.id ?? -1;
-    clearedThroughIdRef.current = Math.max(latestVisibleId, latestBufferedId);
+    clearedThroughIdRef.current = Math.max(
+      clearedThroughIdRef.current,
+      latestVisibleId,
+      latestBufferedId,
+    );
     activeHistoryRequestIdRef.current = null;
     bufferRef.current = [];
     setEntries([]);

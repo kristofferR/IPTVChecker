@@ -1,10 +1,11 @@
 import {
-  attachConsole,
   debug as tauriDebug,
   error as tauriError,
   info as tauriInfo,
   warn as tauriWarn,
 } from "@tauri-apps/plugin-log";
+import { subscribeLogBatches } from "./logBridge";
+import { writeLogBatchToConsole } from "./logEntries";
 
 export type LogLevel = "debug" | "info" | "warn" | "error" | "silent";
 
@@ -45,7 +46,7 @@ function hasTauriWindow(): boolean {
 
 // Mirror plugin logs into the frontend console when running inside Tauri.
 if (hasTauriWindow()) {
-  void attachConsole().catch(() => {});
+  void subscribeLogBatches((records) => writeLogBatchToConsole(records)).catch(() => {});
 }
 
 function formatArg(arg: unknown): string {
