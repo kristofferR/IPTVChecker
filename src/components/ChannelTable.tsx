@@ -57,6 +57,7 @@ import {
   parseStoredColumnOrder,
   parseStoredColumnWidths,
 } from "../lib/tableColumns";
+import { captureTableSelection, tableSelectionKeys } from "../lib/tableSelection";
 import type { ChannelResult } from "../lib/types";
 import { useAppStore } from "../store";
 import { ChannelRow, type DispatcharrRowMeta, type StreamAction } from "./ChannelRow";
@@ -234,9 +235,12 @@ export const ChannelTable = memo(function ChannelTable({
   const isPlaying = useAppStore((s) => s.playIntentActive);
   const singleConnection = useAppStore((s) => isSingleConnectionPlaylist(s.playlist));
   const externalPlaybackActive = useAppStore((s) => s.externalPlaybackActive);
+  const externalLaunchPending = useAppStore((s) => s.externalLaunchPendingCount > 0);
   const sampleCaptureActive = useAppStore((s) => s.sampleCaptureActive);
   const separatePlaceholder = useAppStore((s) => s.settings.separate_placeholder_status);
   const onSelectionChange = useAppStore((s) => s.setSelectedChannelIndices);
+  const savedSelection = useAppStore((s) => s.selectedTableSelection);
+  const sourceGeneration = useAppStore((s) => s.playlistSourceGeneration);
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   const dispatcharrRowStates = useAppStore((s) => s.dispatcharrRowStates);
   const dispatcharrView = useMemo(
@@ -255,7 +259,24 @@ export const ChannelTable = memo(function ChannelTable({
     },
     [dispatcharrView, features],
   );
-  const [expandedChannels, setExpandedChannels] = useState<ReadonlySet<number>>(() => new Set());
+  const [restoredSelection] = useState(() => {
+    const state = useAppStore.getState();
+    const saved = state.selectedTableSelection;
+    return saved?.sourceGeneration === state.playlistSourceGeneration ? saved.rows : null;
+  });
+  const selectionSourceRef = useRef(sourceGeneration);
+  const selectionViewRef = useRef(dispatcharrView);
+  const selectionExpansionPendingRef = useRef(false);
+  const [expandedChannels, setExpandedChannels] = useState<ReadonlySet<number>>(
+    () =>
+      new Set(
+        (restoredSelection ?? []).flatMap((row) => {
+          const channel =
+            row.kind === "stream" ? dispatcharrView?.byStreamIndex.get(row.index) : null;
+          return channel ? [channel.channelId] : [];
+        }),
+      ),
+  );
   const rawSearch = useAppStore((s) => s.search);
   const search = useDeferredValue(rawSearch);
   const parentRef = useRef<HTMLDivElement>(null);
@@ -272,7 +293,9 @@ export const ChannelTable = memo(function ChannelTable({
     setFocusedRow(next);
   }, []);
   const [selectionAnchor, setSelectionAnchor] = useState<number | null>(null);
-  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(() => new Set());
+  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(() => {
+    return new Set(tableSelectionKeys(dispatcharrView, restoredSelection ?? []));
+  });
   const [contextMenuState, setContextMenuState] = useState<{
     x: number;
     y: number;
@@ -623,12 +646,64 @@ export const ChannelTable = memo(function ChannelTable({
     return meta?.kind === "stream" && meta.position === 0 ? -(result.index + 1) : result.index;
   }, []);
 
+  const publishedSelectionRef = useRef<{ indices: number[]; keys: number[] } | null>(null);
   const emitSelection = useCallback(
     (next: Set<number>) => {
-      onSelectionChange?.(selectionIndices(dispatcharrViewRef.current, next, features), next.size);
+      const indices = selectionIndices(dispatcharrViewRef.current, next, features);
+      const keys = Array.from(next);
+      const previous = publishedSelectionRef.current;
+      if (
+        previous?.keys.length === keys.length &&
+        previous.keys.every((key, i) => key === keys[i]) &&
+        previous.indices.length === indices.length &&
+        previous.indices.every((index, i) => index === indices[i])
+      )
+        return;
+      publishedSelectionRef.current = { indices, keys };
+      const logical = captureTableSelection(dispatcharrViewRef.current, next);
+      onSelectionChange?.(indices, next.size, logical);
     },
     [features, onSelectionChange],
   );
+
+  useEffect(() => {
+    // Resolve saved identities before visibility checks reinterpret row keys
+    // after a primary change. A stream remains a stream, even when promoted.
+    const viewChanged = selectionViewRef.current !== dispatcharrView;
+    selectionViewRef.current = dispatcharrView;
+    if (selectionSourceRef.current !== sourceGeneration) {
+      selectionSourceRef.current = sourceGeneration;
+      setExpandedChannels(new Set());
+      setSelectionAnchor(null);
+    }
+    const logical =
+      savedSelection?.sourceGeneration === sourceGeneration ? savedSelection.rows : null;
+    if (!logical) {
+      publishedSelectionRef.current = null;
+      if (selectedIndicesRef.current.size > 0) {
+        selectedIndicesRef.current = new Set();
+        setSelectedIndices(selectedIndicesRef.current);
+      }
+      return;
+    }
+    if (viewChanged && dispatcharrView) {
+      const containingChannels = logical.flatMap((row) => {
+        const channel = row.kind === "stream" ? dispatcharrView.byStreamIndex.get(row.index) : null;
+        return channel && !expandedChannels.has(channel.channelId) ? [channel.channelId] : [];
+      });
+      if (containingChannels.length > 0) {
+        setExpandedChannels((previous) => new Set([...previous, ...containingChannels]));
+        selectionExpansionPendingRef.current = true;
+      }
+    }
+    const next = new Set(tableSelectionKeys(dispatcharrView, logical));
+    const previous = selectedIndicesRef.current;
+    if (next.size !== previous.size || Array.from(next).some((key) => !previous.has(key))) {
+      selectedIndicesRef.current = next;
+      setSelectedIndices(next);
+    }
+    emitSelection(next);
+  }, [dispatcharrView, emitSelection, savedSelection, sourceGeneration, expandedChannels]);
 
   const toggleChannelExpanded = useCallback((channelId: number) => {
     setExpandedChannels((previous) => {
@@ -785,6 +860,12 @@ export const ChannelTable = memo(function ChannelTable({
   );
 
   useEffect(() => {
+    // A presentation change may just have exposed individually selected rows.
+    // Wait for that expansion's rows before pruning against visibility.
+    if (selectionExpansionPendingRef.current) {
+      selectionExpansionPendingRef.current = false;
+      return;
+    }
     let visible: Set<number> | undefined;
     const isVisible = (key: number) => {
       if (filteredResults.isChunkBacked && !rowMetaRef.current) {
@@ -1435,6 +1516,7 @@ export const ChannelTable = memo(function ChannelTable({
           initialState.sampleCaptureActive ||
           initialState.externalLaunchPendingCount > 0))
     ) {
+      initialState.setMenuInfo(t("guide.menu.providerBusy"));
       return;
     }
     if (
@@ -2143,18 +2225,26 @@ export const ChannelTable = memo(function ChannelTable({
                     isScanActive(scanState) ||
                     archiveGuideTestRunning ||
                     archiveProbeRunning ||
-                    (singleConnection && (isPlaying || isCasting || sampleCaptureActive))
+                    (singleConnection &&
+                      (isPlaying || isCasting || sampleCaptureActive || externalLaunchPending))
                   }
                   title={
-                    externalPlaybackActive && singleConnection
-                      ? t("table.contextMenu.testCatchupExternalPlayerTitle")
-                      : undefined
+                    externalLaunchPending && singleConnection
+                      ? t("archive.card.stopPlaybackFirst")
+                      : externalPlaybackActive && singleConnection
+                        ? t("table.contextMenu.testCatchupExternalPlayerTitle")
+                        : undefined
                   }
                   className="w-full text-start px-3 py-2 text-[13px] hover:bg-btn-hover disabled:opacity-50 disabled:pointer-events-none"
                   type="button"
                 >
                   {t("table.contextMenu.testCatchup", { count: archiveCount })}
                 </button>
+                {externalLaunchPending && singleConnection && (
+                  <p className="px-3 pb-2 text-[11px] text-text-tertiary">
+                    {t("archive.card.stopPlaybackFirst")}
+                  </p>
+                )}
                 {hasArchive(contextMenuState.archive) && (
                   <button
                     onClick={handleBrowseCatchup}

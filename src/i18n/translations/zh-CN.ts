@@ -431,6 +431,7 @@ export default {
       invalidSourceFilter: "来源筛选正则表达式无效：{error}",
     },
     verify: {
+      scopeChanged: "频道流已更改。请确认要验证的频道。",
       label: "验证回看",
       title: "验证回看：真实还是虚假",
       button: "验证",

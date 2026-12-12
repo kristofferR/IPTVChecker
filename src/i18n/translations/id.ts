@@ -454,6 +454,7 @@ export default {
       invalidSourceFilter: "Regex filter sumber tidak valid: {error}",
     },
     verify: {
+      scopeChanged: "Stream saluran telah berubah. Konfirmasikan saluran yang ingin diverifikasi.",
       label: "Verifikasi tonton ulang",
       title: "Verifikasi tonton ulang: asli atau palsu",
       button: "Verifikasi",

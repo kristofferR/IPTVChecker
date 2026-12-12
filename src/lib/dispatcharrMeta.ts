@@ -371,6 +371,15 @@ export async function resolveDispatcharrLinkedForScan<
   try {
     mod = await load();
   } catch (error) {
+    const state = options.getState();
+    const identity = state.playlist
+      ? (state.playlist.source_identity ?? state.playlist.file_path)
+      : null;
+    if (
+      state.playlistSourceGeneration !== options.initialSourceGeneration ||
+      identity !== options.initialSourceIdentity
+    )
+      return { kind: "stale" };
     return { kind: "load_failed", error };
   }
 

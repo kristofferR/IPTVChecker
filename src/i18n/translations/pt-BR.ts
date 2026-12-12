@@ -487,6 +487,7 @@ export default {
       invalidSourceFilter: "Regex do filtro de origem inválida: {error}",
     },
     verify: {
+      scopeChanged: "Os fluxos dos canais mudaram. Confirme quais canais verificar.",
       label: "Verificar catch-up",
       title: "Verificar catch-up: real ou falso",
       button: "Verificar",

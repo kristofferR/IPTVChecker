@@ -56,6 +56,7 @@ import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { measureUiPerf } from "../lib/perf";
 import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { validateSourceFilterPattern } from "../lib/sourceFilter";
+import { expandTableSelection } from "../lib/tableSelection";
 import type { ChannelResult } from "../lib/types";
 import { useAppStore } from "../store";
 import { LazyFeature } from "./FeatureErrorBoundary";
@@ -118,7 +119,7 @@ interface VerifyRequest {
 
 async function runVerifyArchives(
   request: VerifyRequest,
-): Promise<{ kind: "blocked" | "load"; message: string } | null> {
+): Promise<{ kind: "blocked" | "load"; message: string } | { kind: "stale" } | null> {
   try {
     const { archiveVerifyBlockedReason, verifyArchives } = await import("../lib/archiveVerifyRun");
     const outcome = await verifyArchives(
@@ -128,6 +129,7 @@ async function runVerifyArchives(
       request.expectedScanToken,
       request.dispatcharrOrders,
     );
+    if (outcome === "stale") return { kind: "stale" };
     const message = archiveVerifyBlockedReason(outcome);
     return message ? { kind: "blocked", message } : null;
   } catch (error) {
@@ -229,7 +231,8 @@ const ToolbarFull = memo(function ToolbarFull({
   );
   const consumeMenuExportRequest = useAppStore((s) => s.consumeMenuExportRequest);
   const groups = useAppStore((s) => s.playlist?.groups ?? EMPTY_GROUPS);
-  const selectedIndices = useAppStore((s) => s.selectedChannelIndices);
+  const savedSelectedIndices = useAppStore((s) => s.selectedChannelIndices);
+  const selectedTableSelection = useAppStore((s) => s.selectedTableSelection);
   const exportDefaultScope = useAppStore((s) => defaultExportScope(s.selectedRowCount));
   const separatePlaceholder = useAppStore((s) => s.settings.separate_placeholder_status);
   const showHeaderButtonText = useAppStore((s) => s.settings.show_header_button_text);
@@ -242,6 +245,9 @@ const ToolbarFull = memo(function ToolbarFull({
   const verifyPopoverRef = useRef<HTMLDivElement | null>(null);
   const [verifyPosition, setVerifyPosition] = useState<{ top: number; left: number } | null>(null);
   const [verifyMenuVisible, setVerifyMenuVisible] = useState(false);
+  const [verifyScopeChanged, setVerifyScopeChanged] = useState(false);
+  const verifyStartingRef = useRef(false);
+  const [verifyStarting, setVerifyStarting] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [verifyMode, setVerifyMode] = useState<ArchiveVerifyMode>(readArchiveVerifyMode);
   const [verifyScope, setVerifyScope] = useState<ExportScope>("all");
@@ -256,6 +262,7 @@ const ToolbarFull = memo(function ToolbarFull({
   } | null>(null);
 
   useEffect(() => {
+    setVerifyScopeChanged(false);
     setVerifyLoadFailure((prev) =>
       prev &&
       prev.request.expectedGeneration === archiveProbeGeneration &&
@@ -277,6 +284,20 @@ const ToolbarFull = memo(function ToolbarFull({
     () =>
       dispatcharrMod ? dispatcharrMod.getDispatcharrView(resultChunks, dispatcharrOrders) : null,
     [dispatcharrMod, resultChunks, dispatcharrOrders],
+  );
+  const selectedIndices = useMemo(
+    () =>
+      selectedTableSelection?.sourceGeneration === playlistSourceGeneration &&
+      (!hasDispatcharr || dispatcharrView)
+        ? expandTableSelection(dispatcharrView, selectedTableSelection.rows)
+        : savedSelectedIndices,
+    [
+      selectedTableSelection,
+      playlistSourceGeneration,
+      hasDispatcharr,
+      dispatcharrView,
+      savedSelectedIndices,
+    ],
   );
   // Dispatcharr sources filter channels (by their primary stream).
   const visibleDispatcharrPrimaries = useMemo(
@@ -482,8 +503,13 @@ const ToolbarFull = memo(function ToolbarFull({
     return targets;
   };
   const launchVerification = (request: VerifyRequest, attempts = 0) => {
+    if (verifyStartingRef.current) return;
+    verifyStartingRef.current = true;
+    setVerifyStarting(true);
     setVerifyLoadFailure(null);
     void runVerifyArchives(request).then((failure) => {
+      verifyStartingRef.current = false;
+      setVerifyStarting(false);
       if (!failure) return;
       const latest = useAppStore.getState();
       if (
@@ -492,12 +518,21 @@ const ToolbarFull = memo(function ToolbarFull({
       ) {
         return;
       }
+      if (failure.kind === "stale") {
+        if (latest.dispatcharrOrders !== request.dispatcharrOrders) {
+          setVerifyScope(request.scope);
+          setVerifyScopeChanged(true);
+          setVerifyMenuVisible(true);
+        }
+        return;
+      }
       setVerifyLoadFailure({ ...failure, request, attempts });
     });
   };
   const startVerification = () => {
     if (verifyDisabledReason !== null) return;
     if (verifyScope === "filtered" && dispatcharrPending) return;
+    setVerifyScopeChanged(false);
     setVerifyMenuVisible(false);
     const targets = resolveVerifyTargets(verifyScope);
     if (!targets) return;
@@ -776,23 +811,24 @@ const ToolbarFull = memo(function ToolbarFull({
       : t("common.loading")
     : null;
   const scanLabel =
-    selectedIndices.length > 0
-      ? t("toolbar.scan.scanSelected", { count: selectedIndices.length })
+    savedSelectedIndices.length > 0
+      ? t("toolbar.scan.scanSelected", { count: savedSelectedIndices.length })
       : t("toolbar.scan.scan");
   const scanDisabledReason = !hasPlaylist
     ? t("toolbar.scan.openPlaylistFirst")
     : archiveVerifyRun || archiveGuideTestRunning || archiveProbeRunning
       ? t("toolbar.scan.waitForVerification")
       : scanBlockedReason;
-  const verifyDisabledReason = archiveVerifyRun
-    ? t("toolbar.verify.busyVerifying")
-    : inScanSession
-      ? t("toolbar.verify.busyScanning")
-      : archiveGuideTestRunning || archiveProbeRunning
-        ? t("toolbar.verify.busyOtherTest")
-        : externalLaunchPendingCount > 0 && singleConnectionPlaylist
-          ? t("report.catchup.stopPlaybackFirst")
-          : null;
+  const verifyDisabledReason =
+    archiveVerifyRun || verifyStarting
+      ? t("toolbar.verify.busyVerifying")
+      : inScanSession
+        ? t("toolbar.verify.busyScanning")
+        : archiveGuideTestRunning || archiveProbeRunning
+          ? t("toolbar.verify.busyOtherTest")
+          : externalLaunchPendingCount > 0 && singleConnectionPlaylist
+            ? t("report.catchup.stopPlaybackFirst")
+            : null;
   const canSavePlaylist =
     hasPlaylist && currentSourceDescriptor !== null && currentSourceDescriptor.kind !== "stalker";
   const statusLabel = (value: string, label: string) =>
@@ -1128,6 +1164,11 @@ const ToolbarFull = memo(function ToolbarFull({
                     role="dialog"
                     aria-label={t("toolbar.verify.label")}
                   >
+                    {verifyScopeChanged && (
+                      <p role="status" className="px-3 py-2 text-[12px] text-amber-400">
+                        {t("toolbar.verify.scopeChanged")}
+                      </p>
+                    )}
                     <p className="px-3 pt-1.5 pb-1 text-[10px] uppercase tracking-[0.08em] text-text-tertiary">
                       {t("toolbar.verify.mode")}
                     </p>
@@ -1269,6 +1310,7 @@ const ToolbarFull = memo(function ToolbarFull({
                       // Streams were linked or unlinked since; the saved rows
                       // may be stale, so confirm the scope again.
                       setVerifyScope(verifyLoadFailure.request.scope);
+                      setVerifyScopeChanged(true);
                       setVerifyLoadFailure(null);
                       setVerifyMenuVisible(true);
                       return;

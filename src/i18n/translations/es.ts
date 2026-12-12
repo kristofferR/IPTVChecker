@@ -490,6 +490,8 @@ export default {
       invalidSourceFilter: "Regex del filtro de origen no válida: {error}",
     },
     verify: {
+      scopeChanged:
+        "Los flujos de los canales han cambiado. Confirma qué canales quieres verificar.",
       label: "Verificar catch-up",
       title: "Verificar catch-up: real o falso",
       button: "Verificar",

@@ -5,8 +5,15 @@ export const createSelectionSlice: StateCreator<AppStore, [], [], SelectionSlice
   selectedChannel: null,
   selectedChannelIndices: [],
   selectedRowCount: 0,
+  selectedTableSelection: null,
 
   setSelectedChannel: (selectedChannel) => set({ selectedChannel }),
-  setSelectedChannelIndices: (selectedChannelIndices, selectedRowCount) =>
-    set({ selectedChannelIndices, selectedRowCount }),
+  setSelectedChannelIndices: (selectedChannelIndices, selectedRowCount, rows) =>
+    set((state) => ({
+      selectedChannelIndices,
+      selectedRowCount,
+      selectedTableSelection: rows
+        ? { sourceGeneration: state.playlistSourceGeneration, rows }
+        : null,
+    })),
 });

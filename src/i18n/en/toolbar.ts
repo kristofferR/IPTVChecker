@@ -32,6 +32,7 @@ export default {
     modeFull: "Full · measure depth",
     modeFullCost: "2-5 requests / channel",
     scope: "Scope",
+    scopeChanged: "Channel streams changed. Confirm which channels to verify.",
     scopeAll: "All advertised",
     scopeFiltered: "Filtered",
     scopeSelected: "Selected",

@@ -43,6 +43,7 @@ import {
 import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { isInputLikeTarget } from "../lib/shortcuts";
+import { captureTableSelection } from "../lib/tableSelection";
 import { dayLabel, startOfDayEpochS, timeLabel } from "../lib/timeFormat";
 import type { ChannelResult, EpgProgramme } from "../lib/types";
 import { useAppStore } from "../store";
@@ -252,7 +253,11 @@ const GuideRow = memo(function GuideRow({
             const view = getDispatcharrView(state.resultChunks, state.dispatcharrOrders);
             const primary = channelPrimary(view, result);
             state.setSelectedChannel(primary);
-            state.setSelectedChannelIndices(expandDispatcharrSelection(view, [primary.index]), 1);
+            state.setSelectedChannelIndices(
+              expandDispatcharrSelection(view, [primary.index]),
+              1,
+              captureTableSelection(view, [primary.index]),
+            );
           }}
           onDoubleClick={() => onPlayLive(result)}
           onKeyDown={(event) => {
@@ -684,12 +689,16 @@ export function GuideView({
   const runTest = async (target: GuideSelection | null = selection) => {
     if (!target) return;
     const initial = useAppStore.getState();
-    if (providerBusy(true)) return;
+    if (providerBusy(true)) {
+      initial.setMenuInfo(t("guide.menu.providerBusy"));
+      return;
+    }
     const requestId = ++testRequestRef.current;
     if (isSingleConnectionPlaylist(initial.playlist)) {
-      const ready = await checkArchiveCast(initial);
+      const ready = await checkArchiveCast(initial, () => requestId === testRequestRef.current);
       if (requestId !== testRequestRef.current || !archiveRequestIsCurrent(initial)) return;
-      if (!ready || providerBusy(true)) {
+      if (!ready) return;
+      if (providerBusy(true)) {
         initial.setMenuInfo(t("guide.menu.providerBusy"));
         return;
       }
@@ -1061,10 +1070,7 @@ export function GuideView({
                 if (isSingleConnectionPlaylist(initial.playlist)) {
                   const ready = await checkArchiveCast(initial);
                   if (!archiveRequestIsCurrent(initial)) return;
-                  if (!ready) {
-                    initial.setMenuInfo(t("guide.menu.providerBusy"));
-                    return;
-                  }
+                  if (!ready) return;
                 }
                 if (providerBusy()) {
                   useAppStore.getState().setMenuInfo(t("guide.menu.providerBusy"));

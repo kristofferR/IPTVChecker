@@ -469,6 +469,7 @@ export default {
       invalidSourceFilter: "Geçersiz kaynak filtresi regex ifadesi: {error}",
     },
     verify: {
+      scopeChanged: "Kanal akışları değişti. Hangi kanalların doğrulanacağını onaylayın.",
       label: "Geri izlemeyi doğrula",
       title: "Geri izlemeyi doğrula: gerçek mi sahte mi",
       button: "Doğrula",

@@ -449,6 +449,7 @@ export default {
       invalidSourceFilter: "Regex bộ lọc nguồn không hợp lệ: {error}",
     },
     verify: {
+      scopeChanged: "Luồng kênh đã thay đổi. Hãy xác nhận các kênh cần kiểm tra.",
       label: "Xác minh xem lại",
       title: "Xác minh xem lại: thật hay giả",
       button: "Xác minh",

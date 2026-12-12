@@ -12,6 +12,7 @@ import type { OrderChange } from "../lib/dispatcharrEdits";
 import type { ConnectionCastCheckOutcome } from "../lib/lazyPlaybackQueue";
 import type { Platform } from "../lib/platform";
 import type { ScanState } from "../lib/scanState";
+import type { TableSelectionRow } from "../lib/tableSelection";
 import type {
   AppSettings,
   ChannelResult,
@@ -203,9 +204,17 @@ export interface SelectionSlice {
   /** Table rows the selection was made of. A Dispatcharr channel row stands
    *  for all of its streams, so this can be lower than the index count. */
   selectedRowCount: number;
+  selectedTableSelection: {
+    sourceGeneration: number;
+    rows: TableSelectionRow[];
+  } | null;
 
   setSelectedChannel: (channel: ChannelResult | null) => void;
-  setSelectedChannelIndices: (indices: number[], rowCount: number) => void;
+  setSelectedChannelIndices: (
+    indices: number[],
+    rowCount: number,
+    rows?: TableSelectionRow[],
+  ) => void;
 }
 
 // ---------------------------------------------------------------------------

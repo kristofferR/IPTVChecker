@@ -5,6 +5,7 @@ import { CastSessionBanner } from "../src/components/AppBanners";
 import { DispatcharrFindPanel } from "../src/components/DispatcharrFindPanel";
 import { ExportMenu, shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
 import { LazyFeature } from "../src/components/FeatureErrorBoundary";
+import { SampleClipRow } from "../src/components/SampleClipRow";
 import ToolbarFull, { preloadExportMenu } from "../src/components/ToolbarFull";
 import {
   type UseChromecastDeps,
@@ -17,6 +18,7 @@ import { usePlaybackAutoStop } from "../src/hooks/usePlaybackAutoStop";
 import type { UseStreamPlayerReturn } from "../src/hooks/useStreamPlayer";
 import { useStrictModeSafeDrain } from "../src/hooks/useStrictModeSafeDrain";
 import { t } from "../src/i18n";
+import { checkArchiveCast } from "../src/lib/archiveConnection";
 import {
   cancelArchiveVerificationBridge,
   registerArchiveVerifyCancelHandler,
@@ -3157,7 +3159,7 @@ test("Verify All checks a surviving native cast before runtime mount and recheck
           errorMessage: null,
         });
         const outcome = await verify;
-        expect(outcome).toBe("blocked");
+        expect(outcome).toEqual({ kind: "blocked", reason: "playback" });
         expect(archiveVerifyBlockedReason(outcome)).toBe(t("report.catchup.stopPlaybackFirst"));
       });
       expect(activated).toBe(true);
@@ -3167,7 +3169,7 @@ test("Verify All checks a surviving native cast before runtime mount and recheck
       const retry = verifyAllArchives("quick");
       previous.beginExternalLaunch();
       next.resolve(null);
-      expect(await retry).toBe("blocked");
+      expect(await retry).toEqual({ kind: "blocked", reason: "playback" });
       previous.endExternalLaunch();
       getCastStatus.mockImplementation(async () => {
         throw new Error("Unavailable");
@@ -3218,4 +3220,141 @@ test("filtered verification rejects targets unlinked while the verifier loaded, 
   } finally {
     useAppStore.setState(previous);
   }
+});
+
+test("overlapping native cast checks never admit an older stopped snapshot", async () => {
+  const active: CastSession = {
+    deviceId: "test",
+    deviceName: "Test",
+    channelName: "Synthetic",
+    state: "playing",
+    errorMessage: null,
+  };
+  for (const olderSettlesFirst of [false, true]) {
+    const controller = new NativeCastReadinessController();
+    controller.markStopped();
+    const older = makeDeferred<CastSession | null>();
+    const newer = makeDeferred<CastSession | null>();
+    const check = (promise: Promise<CastSession | null>) =>
+      controller.checkActiveForConnection({
+        getCastStatus: () => promise,
+        isStillCurrent: () => true,
+        forceFreshProbe: true,
+      });
+    const first = check(older.promise);
+    const second = check(newer.promise);
+    if (olderSettlesFirst) {
+      older.resolve(null);
+      expect((await first).kind).toBe("unknown");
+      newer.resolve(active);
+    } else {
+      newer.resolve(active);
+      expect(await second).toEqual({ kind: "active" });
+      older.resolve(null);
+      expect(await first).toEqual({ kind: "active" });
+    }
+    expect(await second).toEqual({ kind: "active" });
+    expect(controller.state).toBe("active");
+  }
+});
+
+test("archive cast feedback distinguishes unknown status and discards stale requests", async () => {
+  const previous = useAppStore.getState();
+  try {
+    useAppStore.setState({
+      castActive: false,
+      menuInfo: null,
+      checkNativeCastActiveForConnection: async () => ({
+        kind: "unknown",
+        error: new Error("Unavailable"),
+      }),
+    });
+    expect(await checkArchiveCast(useAppStore.getState())).toBe(false);
+    expect(useAppStore.getState().menuInfo).toBe(t("cast.sessionError"));
+    const pending = makeDeferred<ConnectionCastCheckOutcome>();
+    useAppStore.setState({
+      menuInfo: null,
+      checkNativeCastActiveForConnection: () => pending.promise,
+    });
+    const result = checkArchiveCast(useAppStore.getState());
+    useAppStore.setState({ playlistSourceGeneration: previous.playlistSourceGeneration + 1 });
+    pending.resolve({ kind: "active" });
+    expect(await result).toBe(false);
+    expect(useAppStore.getState().menuInfo).toBeNull();
+  } finally {
+    useAppStore.setState(previous);
+  }
+});
+
+test("verification retains the original blocker after provider occupancy changes", async () => {
+  const previous = useAppStore.getState();
+  try {
+    useAppStore.setState({
+      playlist: { single_provider: true } as PlaylistPreview,
+      scanState: "idle",
+      archiveVerifyRun: null,
+      archiveGuideTestRunning: false,
+      runningArchiveProbeCount: 0,
+      sampleCaptureActive: true,
+    });
+    const outcome = await verifyArchives([], "quick");
+    useAppStore.setState({ sampleCaptureActive: false });
+    expect(outcome).toEqual({ kind: "blocked", reason: "capture" });
+    expect(archiveVerifyBlockedReason(outcome)).toBe(t("toolbar.verify.busyCapturing"));
+  } finally {
+    useAppStore.setState(previous);
+  }
+});
+
+test("a rejected Dispatcharr import from a replaced source stays silent", async () => {
+  const previous = useAppStore.getState();
+  const pending = makeDeferred<Pick<DispatcharrModule, "dispatcharrLinkedIndices">>();
+  try {
+    const result = resolveDispatcharrLinkedForScan({
+      initialSourceGeneration: previous.playlistSourceGeneration,
+      initialSourceIdentity: previous.playlist
+        ? (previous.playlist.source_identity ?? previous.playlist.file_path)
+        : null,
+      getState: () => useAppStore.getState(),
+      isScanActive,
+      loadModule: () => pending.promise,
+    });
+    useAppStore.setState({ playlistSourceGeneration: previous.playlistSourceGeneration + 1 });
+    pending.reject(new Error("chunk unavailable"));
+    expect(await result).toEqual({ kind: "stale" });
+  } finally {
+    useAppStore.setState(previous);
+  }
+});
+
+test("a scan interruption stays visible after the sample row is reset to pending", async () => {
+  await withMinimalDom(async (container) => {
+    const root = createRoot(container);
+    const capture = makeDeferred<void>();
+    const requestFrame = globalThis.requestAnimationFrame;
+    const cancelFrame = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+    const render = (scanActive: boolean) =>
+      root.render(
+        React.createElement(SampleClipRow, {
+          result: { ...makeChannel(0), status: scanActive ? "pending" : "alive" },
+          scanActive,
+          durationSecs: 5,
+          onCapture: () => capture.promise,
+        }),
+      );
+    try {
+      await act(async () => render(false));
+      await act(async () => clickButton(container, t("player.sample.capture", { duration: "5" })));
+      await act(async () => render(true));
+      await act(async () => capture.reject(new Error(t("toolbar.verify.busyScanning"))));
+      expect(container.textContent).toContain(t("toolbar.verify.busyScanning"));
+      expect(container.textContent).not.toContain(t("player.sample.none"));
+    } finally {
+      await act(async () => root.unmount());
+      globalThis.requestAnimationFrame = requestFrame;
+      globalThis.cancelAnimationFrame = cancelFrame;
+    }
+  });
 });

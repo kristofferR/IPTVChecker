@@ -110,8 +110,8 @@ export function archiveVerifyBlocker(state = useAppStore.getState()): ArchiveVer
 
 export function archiveVerifyBlockedReason(outcome: ArchiveVerifyOutcome): string | null {
   if (outcome === "castError") return t("cast.sessionError");
-  if (outcome !== "blocked") return null;
-  switch (archiveVerifyBlocker()) {
+  if (typeof outcome === "string") return null;
+  switch (outcome.reason) {
     case "verifying":
       return t("toolbar.verify.busyVerifying");
     case "updating":
@@ -125,7 +125,6 @@ export function archiveVerifyBlockedReason(outcome: ArchiveVerifyOutcome): strin
     case "capture":
       return t("toolbar.verify.busyCapturing");
     case "playback":
-    case null: // A surviving native cast may precede the runtime's first status update.
       return t("report.catchup.stopPlaybackFirst");
   }
 }
@@ -135,7 +134,12 @@ export function archiveVerifyBlockedReason(outcome: ArchiveVerifyOutcome): strin
  * its playlist or scan was replaced, the provider was busy, cast status was
  * unavailable, or the user kept an external player open.
  */
-export type ArchiveVerifyOutcome = "ran" | "stale" | "blocked" | "castError" | "declined";
+export type ArchiveVerifyOutcome =
+  | "ran"
+  | "stale"
+  | "castError"
+  | "declined"
+  | { kind: "blocked"; reason: NonNullable<ReturnType<typeof archiveVerifyBlocker>> };
 
 /**
  * Verify the catch-up channels among `candidates` sequentially (provider
@@ -159,14 +163,16 @@ export async function verifyArchives(
   }
   if (expectedOrders && initialState.dispatcharrOrders !== expectedOrders) return "stale";
   const singleConnection = isSingleConnectionPlaylist(playlist);
-  if (archiveVerifyBlocker(initialState) !== null) {
-    return "blocked";
+  const blocker = archiveVerifyBlocker(initialState);
+  if (blocker !== null) {
+    return { kind: "blocked", reason: blocker };
   }
   if (singleConnection) {
     const status = await initialState.checkNativeCastActiveForConnection?.();
     if (!archiveRequestIsCurrent(initialState) || status?.kind === "aborted_stale") return "stale";
     if (!status || status.kind === "unknown") return "castError";
-    if (status.kind === "active" || archiveVerifyBlocker() !== null) return "blocked";
+    const blocker = status.kind === "active" ? "playback" : archiveVerifyBlocker();
+    if (blocker !== null) return { kind: "blocked", reason: blocker };
   }
   if (
     useAppStore.getState().externalPlaybackActive &&

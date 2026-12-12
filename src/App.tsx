@@ -110,6 +110,7 @@ import { withSampleClip } from "./lib/sampleClip";
 import { isScanActive } from "./lib/scanState";
 import { isInputLikeTarget, isPrimaryModifierPressed } from "./lib/shortcuts";
 import { normalizeSourceFilter, validateSourceFilterPattern } from "./lib/sourceFilter";
+import { captureTableSelection } from "./lib/tableSelection";
 
 async function loadWebviewWindow() {
   const { WebviewWindow } = await import("@tauri-apps/api/webviewWindow");
@@ -119,9 +120,16 @@ async function loadWebviewWindow() {
 async function runVerifyAllArchives(
   expectedGeneration: number,
   expectedScanToken: number,
-): Promise<{ ok: true } | { ok: false; error: unknown }> {
+): Promise<{ ok: true } | { ok: false; kind: "load" | "blocked"; error: unknown }> {
+  let verifier: typeof import("./lib/archiveVerifyRun");
   try {
-    const { verifyAllArchives } = await import("./lib/archiveVerifyRun");
+    verifier = await import("./lib/archiveVerifyRun");
+  } catch (error) {
+    logger.warn("[App] Failed to load archive verification module:", error);
+    return { ok: false, kind: "load", error };
+  }
+  try {
+    const { archiveVerifyBlockedReason, verifyAllArchives } = verifier;
     const state = getStore();
     if (
       state.archiveProbeGeneration !== expectedGeneration ||
@@ -131,11 +139,12 @@ async function runVerifyAllArchives(
       return { ok: true };
     }
     const outcome = await verifyAllArchives(undefined, expectedGeneration, expectedScanToken);
-    if (outcome === "castError") return { ok: false, error: t("cast.sessionError") };
+    const message = archiveVerifyBlockedReason(outcome);
+    if (message) return { ok: false, kind: "blocked", error: message };
     return { ok: true };
   } catch (error) {
-    logger.warn("[App] Failed to load archive verification module:", error);
-    return { ok: false, error };
+    logger.warn("[App] Archive verification failed:", error);
+    return { ok: false, kind: "blocked", error };
   }
 }
 
@@ -543,6 +552,7 @@ export default function App() {
   const guideArchiveTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
   const verifyCatchupScanStartedRef = useRef(false);
   const [postScanVerifyFailure, setPostScanVerifyFailure] = useState<{
+    kind: "load" | "blocked";
     expectedGeneration: number;
     expectedScanToken: number;
     attempts: number;
@@ -573,6 +583,7 @@ export default function App() {
             !isScanActive(latest.scanState)
           ) {
             setPostScanVerifyFailure({
+              kind: outcome.kind,
               expectedGeneration,
               expectedScanToken,
               attempts,
@@ -1568,16 +1579,20 @@ export default function App() {
         const dispatcharr = hasDispatcharrSource(currentState.playlist, currentState.resultChunks)
           ? getLoadedDispatcharrModule()
           : null;
-        const expanded = dispatcharr
-          ? dispatcharr.expandDispatcharrSelection(
-              dispatcharr.getDispatcharrView(
-                currentState.resultChunks,
-                currentState.dispatcharrOrders,
-              ),
-              [result.index],
+        const view = dispatcharr
+          ? dispatcharr.getDispatcharrView(
+              currentState.resultChunks,
+              currentState.dispatcharrOrders,
             )
+          : null;
+        const expanded = dispatcharr
+          ? dispatcharr.expandDispatcharrSelection(view, [result.index])
           : [result.index];
-        currentState.setSelectedChannelIndices(expanded, 1);
+        currentState.setSelectedChannelIndices(
+          expanded,
+          1,
+          captureTableSelection(view, [result.index]),
+        );
       }
       getStore().setSidebarHidden(false);
       pendingArchivePlaybackRef.current = null;
@@ -1679,6 +1694,7 @@ export default function App() {
           ? dispatcharr.expandDispatcharrSelection(view, [primary.index])
           : [primary.index],
         1,
+        captureTableSelection(view, [primary.index]),
       );
       getStore().setSidebarHidden(false);
       const state = getStore();
@@ -1789,11 +1805,11 @@ export default function App() {
         if (
           status.kind === "aborted_stale" ||
           getPlaybackActionToken() !== capturedActionToken ||
-          latest.playlistSourceGeneration !== initial.playlistSourceGeneration ||
-          latest.scanRunToken !== initial.scanRunToken ||
-          isScanActive(latest.scanState)
+          latest.playlistSourceGeneration !== initial.playlistSourceGeneration
         )
           return;
+        if (isScanActive(latest.scanState)) throw new Error(t("toolbar.verify.busyScanning"));
+        if (latest.scanRunToken !== initial.scanRunToken) return;
         if (status.kind === "active") throw new Error(t("app.sample.stopCasting"));
         if (status.kind === "unknown") throw status.error;
       }
@@ -2018,7 +2034,7 @@ export default function App() {
     uiPerfEnabled() && (playlist?.channels.length ?? 0) <= TABLE_PROFILER_ROW_LIMIT;
   const channelTableElement = (
     <LazyFeature
-      key="ChannelTable"
+      key={hasDispatcharrSource(playlist) ? "DispatcharrTable" : "ChannelTable"}
       loader={hasDispatcharrSource(playlist) ? dispatcharrTableLazy : channelTableLazy}
       featureName="ChannelTable"
       suspenseFallback={<div className="flex-1 min-h-0" />}
@@ -2235,12 +2251,18 @@ export default function App() {
               title={postScanVerifyFailure.message}
             >
               <span>
-                {t("toolbar.verify.label")}: {t("app.errorBoundary.title")}
+                {t("toolbar.verify.label")}:{" "}
+                {postScanVerifyFailure.kind === "blocked"
+                  ? postScanVerifyFailure.message
+                  : t("app.errorBoundary.title")}
               </span>
               <button
                 type="button"
                 onClick={() => {
-                  if (postScanVerifyFailure.attempts >= 1) {
+                  if (
+                    postScanVerifyFailure.kind === "load" &&
+                    postScanVerifyFailure.attempts >= 1
+                  ) {
                     window.location.reload();
                     return;
                   }
@@ -2256,12 +2278,12 @@ export default function App() {
                   startPostScanVerification(
                     postScanVerifyFailure.expectedGeneration,
                     postScanVerifyFailure.expectedScanToken,
-                    postScanVerifyFailure.attempts + 1,
+                    postScanVerifyFailure.kind === "load" ? postScanVerifyFailure.attempts + 1 : 0,
                   );
                 }}
                 className="px-2.5 py-0.5 text-[12px] font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-md transition-colors"
               >
-                {postScanVerifyFailure.attempts >= 1
+                {postScanVerifyFailure.kind === "load" && postScanVerifyFailure.attempts >= 1
                   ? t("banners.providerDown.reload")
                   : t("app.errorBoundary.tryAgain")}
               </button>

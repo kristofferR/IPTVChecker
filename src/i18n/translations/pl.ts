@@ -499,6 +499,7 @@ export default {
       invalidSourceFilter: "Nieprawidłowe wyrażenie regex filtra źródła: {error}",
     },
     verify: {
+      scopeChanged: "Strumienie kanałów uległy zmianie. Potwierdź, które kanały zweryfikować.",
       label: "Weryfikuj catch-up",
       title: "Weryfikuj catch-up: prawdziwy czy fałszywy",
       button: "Weryfikuj",

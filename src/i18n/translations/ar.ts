@@ -507,6 +507,7 @@ export default {
       invalidSourceFilter: "تعبير regex غير صالح في عامل تصفية المصدر: {error}",
     },
     verify: {
+      scopeChanged: "تغيّرت تدفقات القنوات. أكّد القنوات التي تريد التحقق منها.",
       label: "التحقق من الإعادة",
       title: "التحقق من الإعادة: حقيقية أم وهمية",
       button: "تحقق",

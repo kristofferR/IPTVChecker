@@ -285,6 +285,7 @@ export type ConnectionCastCheckOutcome =
 export class NativeCastReadinessController {
   private readiness: NativeCastReadiness = "unknown";
   private version = 0;
+  private probeSequence = 0;
   private inFlightProbe: Promise<NativeCastProbeResult> | null = null;
 
   get state(): NativeCastReadiness {
@@ -323,10 +324,13 @@ export class NativeCastReadinessController {
       }
     }
     const probeVersion = this.version;
+    const probeSequence = ++this.probeSequence;
+    // A fresh check must not admit a connection using the previous stopped snapshot.
+    if (this.readiness === "stopped") this.readiness = "unknown";
     const promise = getCastStatus()
       .then<NativeCastProbeResult>((session) => {
         const observed: "active" | "stopped" = isCastSessionActive(session) ? "active" : "stopped";
-        if (this.version === probeVersion) {
+        if (this.version === probeVersion && this.probeSequence === probeSequence) {
           this.readiness = observed;
           return { status: observed };
         }
@@ -335,7 +339,7 @@ export class NativeCastReadinessController {
           : { status: this.readiness };
       })
       .catch<NativeCastProbeResult>((error) => {
-        if (this.version === probeVersion) {
+        if (this.version === probeVersion && this.probeSequence === probeSequence) {
           // Keep `"unknown"` on probe failure so a subsequent action retries.
           this.readiness = "unknown";
           return { status: "unknown", error };

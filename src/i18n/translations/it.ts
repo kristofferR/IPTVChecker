@@ -484,6 +484,7 @@ export default {
       invalidSourceFilter: "Regex del filtro sorgente non valida: {error}",
     },
     verify: {
+      scopeChanged: "I flussi dei canali sono cambiati. Conferma quali canali verificare.",
       label: "Verifica replay",
       title: "Verifica replay: reale o falso",
       button: "Verifica",

@@ -456,6 +456,7 @@ export default {
       invalidSourceFilter: "regex فیلتر منبع نامعتبر است: {error}",
     },
     verify: {
+      scopeChanged: "جریان‌های کانال تغییر کرده‌اند. تأیید کنید کدام کانال‌ها بررسی شوند.",
       label: "تأیید آرشیو",
       title: "تأیید آرشیو: واقعی یا جعلی",
       button: "تأیید",

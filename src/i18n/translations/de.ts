@@ -465,6 +465,8 @@ export default {
       invalidSourceFilter: "Ungültiger Regex im Quellfilter: {error}",
     },
     verify: {
+      scopeChanged:
+        "Die Kanalstreams haben sich geändert. Bestätige, welche Kanäle geprüft werden sollen.",
       label: "Catch-up prüfen",
       title: "Catch-up prüfen: echt oder fake",
       button: "Prüfen",
