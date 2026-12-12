@@ -1,7 +1,9 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, KeyInit, Mac};
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderValue, LOCATION, RANGE, SET_COOKIE, USER_AGENT};
+use sha2::Sha256;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use tauri::Manager;
@@ -94,6 +96,82 @@ pub fn decode_proxy_url(encoded: &str) -> Option<String> {
 /// process can reach the proxy port, so only requests carrying it may target
 /// a private or local host, such as an IPTV server on the user's LAN.
 static STREAM_KEY: LazyLock<String> = LazyLock::new(crate::engine::cast_proxy::generate_token);
+
+// Private manifests may authorize classified private hosts, but cannot mint
+// the proxy-origin grants reserved for URLs explicitly selected by the app.
+static PRIVATE_MANIFEST_KEY: LazyLock<String> =
+    LazyLock::new(crate::engine::cast_proxy::generate_token);
+
+/// A proxied provider explicitly selected by the app may resolve only at the
+/// proxy. Its manifests receive access to that origin on that exact route,
+/// never the app key that can authorize unrelated private hosts.
+struct ProxyOriginGrant {
+    origin: url::Origin,
+    proxy: String,
+    local_private: bool,
+}
+
+impl ProxyOriginGrant {
+    fn for_request(
+        url: &str,
+        key: Option<&str>,
+        rules: &SystemProxyRules,
+    ) -> Result<Option<Self>, SafeFetchError> {
+        let Some(key) = key else { return Ok(None) };
+        let parsed = validate_url_scheme_and_literal(url, true)?;
+        let Some(proxy) = rules.proxy_for(&parsed)? else {
+            return Ok(None);
+        };
+        let mut grant = Self {
+            origin: parsed.origin(),
+            proxy: proxy.to_string(),
+            local_private: false,
+        };
+        let valid = key == STREAM_KEY.as_str()
+            || key.strip_prefix("proxy-").is_some_and(|encoded| {
+                let Some((permission, tag)) = encoded.split_once('-') else {
+                    return false;
+                };
+                grant.local_private = match permission {
+                    "0" => false,
+                    "1" => true,
+                    _ => return false,
+                };
+                URL_SAFE_NO_PAD
+                    .decode(tag)
+                    .is_ok_and(|tag| grant.mac().verify_slice(&tag).is_ok())
+            });
+        Ok(valid.then_some(grant))
+    }
+
+    fn mac(&self) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(STREAM_KEY.as_bytes())
+            .expect("HMAC accepts any key length");
+        let origin = self.origin.ascii_serialization();
+        mac.update(b"stream-proxy-origin-v2");
+        mac.update(&[u8::from(self.local_private)]);
+        mac.update(&(origin.len() as u64).to_be_bytes());
+        mac.update(origin.as_bytes());
+        mac.update(self.proxy.as_bytes());
+        mac
+    }
+
+    fn key(&self) -> String {
+        format!(
+            "proxy-{}-{}",
+            u8::from(self.local_private),
+            URL_SAFE_NO_PAD.encode(self.mac().finalize().into_bytes())
+        )
+    }
+
+    fn resolves_destination(&self) -> bool {
+        !uses_local_socks_dns(&self.proxy)
+    }
+
+    fn permits(&self, url: &Url, proxy: Option<&str>) -> bool {
+        url.origin() == self.origin && proxy == Some(self.proxy.as_str())
+    }
+}
 
 /// The streaming proxy's port and key, for building `/stream` URLs.
 #[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
@@ -207,9 +285,24 @@ fn manifest_request_served_media(requested_url: &str, content_type: &str, final_
 /// Rewrite URIs in an HLS manifest so they go through the stream proxy.
 /// `key` passes private-host access on to the manifest's URIs; give it only
 /// for a manifest that came from a private host itself.
+#[cfg(test)]
 fn rewrite_m3u8_manifest(body: &str, base_url: &str, key: Option<&str>) -> String {
+    rewrite_m3u8_manifest_scoped(body, base_url, key, None)
+}
+
+fn rewrite_m3u8_manifest_scoped(
+    body: &str,
+    base_url: &str,
+    key: Option<&str>,
+    key_origin: Option<&url::Origin>,
+) -> String {
     let prefix = key.map(|key| format!("{key}/")).unwrap_or_default();
     crate::engine::proxy_common::rewrite_hls_manifest(body, base_url, &|resolved| {
+        let prefix = if key_origin.is_none_or(|origin| resolved.origin() == *origin) {
+            prefix.as_str()
+        } else {
+            ""
+        };
         Some(format!(
             "streamproxy://localhost/{prefix}{}",
             encode_proxy_url(resolved.as_str())
@@ -339,21 +432,113 @@ struct UnresolvedHostError(String);
 #[derive(Clone, Default)]
 pub(crate) struct PublicOnlyDnsResolver;
 
-impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+struct SystemDnsResolver;
+
+impl reqwest::dns::Resolve for SystemDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
         Box::pin(async move {
-            if host.eq_ignore_ascii_case("localhost") {
-                return Err(Box::new(BlockedPrivateAddressError)
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+            let addrs = tokio::net::lookup_host((name.as_str(), 0))
                 .await
                 .map_err(|err| {
                     Box::new(UnresolvedHostError(err.to_string()))
                         as Box<dyn std::error::Error + Send + Sync>
-                })?
-                .collect();
+                })?;
+            Ok(Box::new(addrs.collect::<Vec<_>>().into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+struct GuardedDnsResolver(Arc<dyn reqwest::dns::Resolve>);
+
+fn uses_local_socks_dns(proxy: &str) -> bool {
+    proxy.starts_with("socks4://") || proxy.starts_with("socks5://")
+}
+
+/// Pin the destination, not the SOCKS endpoint. Keep the pin in the client
+/// cache key so concurrent requests cannot change another request's DNS answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SocksDestination {
+    host: String,
+    address: std::net::SocketAddr,
+}
+
+impl reqwest::dns::Resolve for SocksDestination {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        if name.as_str() == self.host {
+            let address = self.address;
+            Box::pin(async move { Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs) })
+        } else {
+            reqwest::dns::Resolve::resolve(&SystemDnsResolver, name)
+        }
+    }
+}
+
+async fn socks_destination(
+    url: &Url,
+    private: Option<bool>,
+) -> Result<SocksDestination, SafeFetchError> {
+    let host = url.host_str().ok_or(SafeFetchError::Blocked)?;
+    let addresses: Vec<_> =
+        tokio::net::lookup_host((host.trim_start_matches('[').trim_end_matches(']'), 0))
+            .await
+            .map_err(|_| SafeFetchError::Unresolved)?
+            .collect();
+    select_socks_destination(host, addresses, private)
+}
+
+fn select_socks_destination(
+    host: &str,
+    addresses: Vec<std::net::SocketAddr>,
+    private: Option<bool>,
+) -> Result<SocksDestination, SafeFetchError> {
+    if addresses.is_empty() {
+        return Err(SafeFetchError::Unresolved);
+    }
+    // A private grant must never be delivered by a public destination after a
+    // DNS rebind. Conversely, public grants cannot gain private access.
+    if private == Some(false) && addresses.iter().any(|addr| is_blocked_ip(addr.ip())) {
+        return Err(SafeFetchError::Blocked);
+    }
+    let address = addresses
+        .into_iter()
+        .find(|addr| private.is_none_or(|private| is_blocked_ip(addr.ip()) == private))
+        .ok_or(SafeFetchError::Blocked)?;
+    Ok(SocksDestination {
+        host: host.to_string(),
+        address,
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProxyClientRoute {
+    proxy: String,
+    destination: Option<SocksDestination>,
+}
+
+impl ProxyClientRoute {
+    fn new(proxy: &str, destination: Option<&SocksDestination>) -> Self {
+        Self {
+            proxy: proxy.to_string(),
+            destination: destination.cloned(),
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        GuardedDnsResolver(Arc::new(SystemDnsResolver)).resolve(name)
+    }
+}
+
+impl reqwest::dns::Resolve for GuardedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let resolver = Arc::clone(&self.0);
+        Box::pin(async move {
+            if name.as_str().eq_ignore_ascii_case("localhost") {
+                return Err(Box::new(BlockedPrivateAddressError)
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<_> = resolver.resolve(name).await?.collect();
             if addrs.is_empty() {
                 return Err(
                     Box::new(UnresolvedHostError("no addresses returned".to_string()))
@@ -364,8 +549,7 @@ impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
                 return Err(Box::new(BlockedPrivateAddressError)
                     as Box<dyn std::error::Error + Send + Sync>);
             }
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
@@ -588,6 +772,15 @@ pub(crate) fn validate_explicit_proxy_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    // Check the supplied authority before URL normalization can repair a
+    // malformed scheme separator such as `http:///proxy.example`.
+    let (_, after_scheme) = trimmed.split_once(':')?;
+    let rest = after_scheme.strip_prefix("//")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    // Normalize IDNs and Unicode credentials before validating the wire URI.
     let mut parsed = Url::parse(trimmed).ok()?;
     let scheme = parsed.scheme();
     if !matches!(
@@ -658,8 +851,10 @@ fn parse_configured_proxy(raw: Option<&str>) -> Option<ConfiguredProxy> {
     }
     let normalized = if trimmed.contains("://") {
         validate_explicit_proxy_url(trimmed)
-    } else {
+    } else if !trimmed.contains(['/', '?', '#', '\\']) && !trimmed.chars().any(char::is_control) {
         validate_explicit_proxy_url(&format!("http://{trimmed}"))
+    } else {
+        None
     };
     Some(match normalized {
         Some(url) => ConfiguredProxy::Valid(url),
@@ -944,17 +1139,17 @@ impl SystemProxyRules {
 pub struct CachedProxyClients {
     jar: Arc<Jar>,
     direct: reqwest::Client,
-    explicit_proxies: Vec<(String, reqwest::Client)>,
+    explicit_proxies: Vec<(ProxyClientRoute, reqwest::Client)>,
 }
 
 /// Cached cookie-less streaming clients for non-reconnecting `/stream`
 /// requests: direct clients keyed by `(accept_invalid_certs, allow_private)`
 /// plus a bounded explicit-proxy cache keyed by
-/// `(accept_invalid_certs, allow_private, proxy_url)`.
+/// `(accept_invalid_certs, allow_private, proxy route and destination pin)`.
 #[derive(Default)]
 pub struct StreamingClientCache {
     direct: std::collections::HashMap<(bool, bool), reqwest::Client>,
-    explicit_proxies: Vec<((bool, bool, String), reqwest::Client)>,
+    explicit_proxies: Vec<((bool, bool, ProxyClientRoute), reqwest::Client)>,
 }
 
 struct SessionProxyClients {
@@ -962,7 +1157,7 @@ struct SessionProxyClients {
     allow_private: bool,
     jar: Arc<Jar>,
     direct: reqwest::Client,
-    explicit_proxies: Vec<(String, reqwest::Client)>,
+    explicit_proxies: Vec<(ProxyClientRoute, reqwest::Client)>,
 }
 
 impl SessionProxyClients {
@@ -985,30 +1180,53 @@ impl SessionProxyClients {
         })
     }
 
-    fn client_for(&mut self, proxy_url: Option<&str>) -> Result<reqwest::Client, SafeFetchError> {
-        let Some(proxy_url) = proxy_url else {
-            return Ok(self.direct.clone());
-        };
-        if let Some((_, client)) = self
-            .explicit_proxies
-            .iter()
-            .find(|(cached, _)| cached == proxy_url)
-        {
-            return Ok(client.clone());
+    fn set_private_access(&mut self, allow_private: bool) -> Result<(), SafeFetchError> {
+        if self.allow_private == allow_private {
+            return Ok(());
         }
-        let client = build_proxy_client(
+        self.direct = build_proxy_client(
             self.accept_invalid_certs,
-            self.allow_private,
-            Some(proxy_url),
+            allow_private,
+            None,
             Some(Arc::clone(&self.jar)),
             PROXY_CONNECT_TIMEOUT,
             PROXY_STARTUP_READ_TIMEOUT,
         )?;
+        self.explicit_proxies.clear();
+        self.allow_private = allow_private;
+        Ok(())
+    }
+
+    fn client_for(
+        &mut self,
+        proxy_url: Option<&str>,
+        destination: Option<&SocksDestination>,
+    ) -> Result<reqwest::Client, SafeFetchError> {
+        let Some(proxy_url) = proxy_url else {
+            return Ok(self.direct.clone());
+        };
+        let route = ProxyClientRoute::new(proxy_url, destination);
+        if let Some((_, client)) = self
+            .explicit_proxies
+            .iter()
+            .find(|(cached, _)| *cached == route)
+        {
+            return Ok(client.clone());
+        }
+        let (wire_proxy, resolver) = destination_route(Some(proxy_url), destination)?;
+        let client = build_proxy_client_with_dns(
+            self.accept_invalid_certs,
+            self.allow_private,
+            wire_proxy.as_deref(),
+            Some(Arc::clone(&self.jar)),
+            PROXY_CONNECT_TIMEOUT,
+            PROXY_STARTUP_READ_TIMEOUT,
+            resolver,
+        )?;
         if self.explicit_proxies.len() >= MAX_CACHED_EXPLICIT_PROXY_CLIENTS {
             self.explicit_proxies.remove(0);
         }
-        self.explicit_proxies
-            .push((proxy_url.to_string(), client.clone()));
+        self.explicit_proxies.push((route, client.clone()));
         Ok(client)
     }
 }
@@ -1031,7 +1249,7 @@ async fn allows_private_hosts(url: &str, trusted: bool) -> bool {
 }
 
 /// Require positive evidence that the final origin serving a manifest is
-/// private before attaching `STREAM_KEY` to rewritten links. URL equality with
+/// private before attaching a private-manifest key to rewritten links. URL equality with
 /// the initial URL is never sufficient (a hostname can rebind from private to
 /// public between initial classification and the actual fetch).
 async fn manifest_origin_is_private(
@@ -1040,12 +1258,9 @@ async fn manifest_origin_is_private(
     final_remote_addr: Option<std::net::SocketAddr>,
     final_was_proxied: bool,
 ) -> bool {
-    if !allow_private {
-        return false;
-    }
-    if !final_was_proxied
-        && let Some(peer) = final_remote_addr
-        && !is_blocked_ip(peer.ip())
+    if !allow_private
+        || final_was_proxied
+        || final_remote_addr.is_none_or(|peer| !is_blocked_ip(peer.ip()))
     {
         return false;
     }
@@ -1126,15 +1341,53 @@ pub(crate) async fn fetch_with_hop_validation_routed<F>(
 where
     F: FnMut(&str, Option<&str>) -> Result<reqwest::RequestBuilder, SafeFetchError>,
 {
+    fetch_with_hop_validation_scoped(
+        url,
+        allow_private,
+        proxy_rules,
+        None,
+        carry_redirect_cookies,
+        |target, proxy, _| build_request(target, proxy),
+    )
+    .await
+}
+
+async fn fetch_with_hop_validation_scoped<F>(
+    url: &str,
+    allow_private: bool,
+    proxy_rules: &SystemProxyRules,
+    proxy_grant: Option<&ProxyOriginGrant>,
+    carry_redirect_cookies: bool,
+    mut build_request: F,
+) -> Result<reqwest::Response, SafeFetchError>
+where
+    F: FnMut(
+        &str,
+        Option<&str>,
+        Option<&SocksDestination>,
+    ) -> Result<reqwest::RequestBuilder, SafeFetchError>,
+{
     let mut current = url.to_string();
     let cookie_jar = carry_redirect_cookies.then(Jar::default);
     for _ in 0..=MAX_REDIRECT_HOPS {
-        let parsed = validate_url_scheme_and_literal(&current, allow_private)?;
+        let parsed = validate_url_scheme_and_literal(&current, true)?;
         let hop_proxy_url = proxy_rules.proxy_for(&parsed)?;
-        if !allow_private && hop_proxy_url.is_some() {
+        let hop_grant = proxy_grant.filter(|grant| grant.permits(&parsed, hop_proxy_url));
+        let scoped_private =
+            hop_grant.is_some_and(|grant| grant.resolves_destination() || grant.local_private);
+        validate_url_scheme_and_literal(&current, allow_private || scoped_private)?;
+        let destination = if hop_proxy_url.is_some_and(uses_local_socks_dns) {
+            let private = hop_grant
+                .map(|grant| grant.local_private)
+                .or((!allow_private).then_some(false));
+            Some(socks_destination(&parsed, private).await?)
+        } else {
+            None
+        };
+        if destination.is_none() && !allow_private && !scoped_private && hop_proxy_url.is_some() {
             check_upstream_url(&current, false).await?;
         }
-        let mut req = build_request(&current, hop_proxy_url)?;
+        let mut req = build_request(&current, hop_proxy_url, destination.as_ref())?;
         if let Some(jar) = &cookie_jar
             && let Some(cookie_hdr) = jar.cookies(&parsed)
         {
@@ -1162,6 +1415,68 @@ where
     Err(SafeFetchError::TooManyRedirects)
 }
 
+async fn classify_proxy_request(
+    url: &str,
+    key: Option<&str>,
+    rules: &SystemProxyRules,
+    raw_remux: bool,
+) -> Result<(bool, Option<ProxyOriginGrant>), SafeFetchError> {
+    let mut grant = if raw_remux {
+        // FFmpeg receives the raw URL and owns its routing. A grant may only
+        // exempt DNS when our validated per-hop fetch loop enforces its scope.
+        None
+    } else {
+        ProxyOriginGrant::for_request(url, key, rules)?
+    };
+    let trusted = key == Some(STREAM_KEY.as_str()) || key == Some(PRIVATE_MANIFEST_KEY.as_str());
+    let allow_private = if let Some(grant) = grant.as_mut() {
+        if !grant.resolves_destination() && key == Some(STREAM_KEY.as_str()) {
+            // Only the app can mint private permission. Descendant tokens keep
+            // their signed ceiling; each fetch pins an address of that class.
+            grant.local_private = classify_initial_upstream_url(url, true).await?;
+        }
+        false
+    } else if trusted || raw_remux {
+        classify_initial_upstream_url(url, trusted).await?
+    } else {
+        validate_url_scheme_and_literal(url, false)?;
+        false
+    };
+    Ok((allow_private, grant))
+}
+
+async fn refresh_session_access(
+    url: &str,
+    key: Option<&str>,
+    previous_rules: &mut SystemProxyRules,
+    rules: &SystemProxyRules,
+    access: &mut (bool, Option<ProxyOriginGrant>),
+) -> Result<(), SafeFetchError> {
+    let parsed = validate_url_scheme_and_literal(url, true)?;
+    if previous_rules.proxy_for(&parsed)? != rules.proxy_for(&parsed)? {
+        // Only an app-selected URL can renew authorization after its route
+        // changes. Stable routes retain their original permission ceiling.
+        *access = classify_proxy_request(
+            url,
+            key.filter(|key| *key == STREAM_KEY.as_str()),
+            rules,
+            false,
+        )
+        .await?;
+    }
+    *previous_rules = rules.clone();
+    Ok(())
+}
+
+fn admission_failure(error: &SafeFetchError) -> (u16, &'static str) {
+    match error {
+        SafeFetchError::Blocked => (403, "Target URL not allowed"),
+        SafeFetchError::Unresolved => (502, "Upstream host not found"),
+        SafeFetchError::InvalidProxy => (502, "Upstream proxy unavailable"),
+        _ => (502, "Upstream request failed"),
+    }
+}
+
 /// Handle an incoming proxy request: decode the URL, fetch upstream, return response.
 pub async fn handle_proxy_request(
     app: &tauri::AppHandle,
@@ -1171,9 +1486,9 @@ pub async fn handle_proxy_request(
     let path = path.strip_prefix('/').unwrap_or(path);
     // `/<key>/<url>` comes from the app or a private host's manifest;
     // `/<url>` from a public manifest, so it gets no private access.
-    let (trusted, encoded) = match path.split_once('/') {
-        Some((key, encoded)) => (key == STREAM_KEY.as_str(), encoded),
-        None => (false, path),
+    let (key, encoded) = match path.split_once('/') {
+        Some((key, encoded)) => (Some(key), encoded),
+        None => (None, path),
     };
 
     let original_url = match decode_proxy_url(encoded) {
@@ -1195,50 +1510,31 @@ pub async fn handle_proxy_request(
     };
 
     let range = request.headers().get(RANGE).cloned();
-    let allow_private = if trusted {
-        match classify_initial_upstream_url(&original_url, true).await {
-            Ok(allow) => allow,
-            Err(SafeFetchError::Blocked) => {
-                log::warn!("Stream proxy: blocked request to private/local target");
-                return error_response(403, "Target URL not allowed");
-            }
-            Err(SafeFetchError::Unresolved) => {
-                log::warn!(
-                    "Stream proxy: upstream host did not resolve for {}",
-                    redact_url(&original_url)
-                );
-                return error_response(502, "Upstream host not found");
-            }
-            Err(
-                SafeFetchError::TooManyRedirects
-                | SafeFetchError::InvalidProxy
-                | SafeFetchError::Request(_),
-            ) => {
-                return error_response(502, "Upstream request failed");
-            }
-        }
-    } else {
-        if validate_url_scheme_and_literal(&original_url, false).is_err() {
-            log::warn!("Stream proxy: blocked request to private/local target");
-            return error_response(403, "Target URL not allowed");
-        }
-        false
-    };
-
     let proxy_rules = SystemProxyRules::from_system();
+    let (allow_private, proxy_grant) =
+        match classify_proxy_request(&original_url, key, &proxy_rules, false).await {
+            Ok(access) => access,
+            Err(error) => {
+                let (status, message) = admission_failure(&error);
+                return error_response(status, message);
+            }
+        };
+
     let user_agent_header = HeaderValue::from_str(&user_agent)
         .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
-    let upstream_response = match fetch_with_hop_validation_routed(
+    let upstream_response = match fetch_with_hop_validation_scoped(
         &original_url,
         allow_private,
         &proxy_rules,
+        proxy_grant.as_ref(),
         false,
-        |target, proxy_url| {
+        |target, proxy_url, destination| {
             let client = get_or_create_proxy_client(
                 state.inner(),
                 accept_invalid_certs,
                 allow_private,
                 proxy_url,
+                destination,
             )?;
             let mut req_builder = client
                 .get(target)
@@ -1368,10 +1664,22 @@ pub async fn handle_proxy_request(
             final_was_proxied,
         )
         .await;
-        rewrite_m3u8_manifest(
+        let scoped_grant = proxy_grant.as_ref().filter(|grant| {
+            Url::parse(&final_url)
+                .ok()
+                .is_some_and(|url| grant.permits(&url, proxy_rules.proxy_for(&url).ok().flatten()))
+        });
+        let scoped_key = scoped_grant.map(ProxyOriginGrant::key);
+        let key = if private_manifest {
+            Some(PRIVATE_MANIFEST_KEY.as_str())
+        } else {
+            scoped_key.as_deref()
+        };
+        rewrite_m3u8_manifest_scoped(
             &manifest,
             &final_url,
-            private_manifest.then_some(STREAM_KEY.as_str()),
+            key,
+            scoped_grant.map(|grant| &grant.origin),
         )
         .into_bytes()
     } else {
@@ -1429,6 +1737,26 @@ fn build_proxy_client(
     connect_timeout: std::time::Duration,
     read_timeout: std::time::Duration,
 ) -> Result<reqwest::Client, SafeFetchError> {
+    build_proxy_client_with_dns(
+        accept_invalid_certs,
+        allow_private,
+        explicit_proxy_url,
+        cookie_jar,
+        connect_timeout,
+        read_timeout,
+        Arc::new(SystemDnsResolver),
+    )
+}
+
+fn build_proxy_client_with_dns(
+    accept_invalid_certs: bool,
+    allow_private: bool,
+    explicit_proxy_url: Option<&str>,
+    cookie_jar: Option<Arc<Jar>>,
+    connect_timeout: std::time::Duration,
+    read_timeout: std::time::Duration,
+    resolver: Arc<dyn reqwest::dns::Resolve>,
+) -> Result<reqwest::Client, SafeFetchError> {
     let mut builder = reqwest::Client::builder()
         .danger_accept_invalid_certs(accept_invalid_certs)
         // Redirects are followed manually in fetch_with_hop_validation_routed so
@@ -1447,11 +1775,75 @@ fn build_proxy_client(
     }
     if let Some(proxy_url) = explicit_proxy_url {
         let proxy = build_validated_reqwest_proxy(proxy_url)?;
-        builder = builder.proxy(proxy);
+        builder = builder.proxy(proxy).dns_resolver(resolver);
     } else if !allow_private {
-        builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
+        builder = builder.dns_resolver(Arc::new(GuardedDnsResolver(resolver)));
     }
     builder.build().map_err(SafeFetchError::Request)
+}
+
+struct SocksEndpointResolver {
+    alias: &'static str,
+    endpoint: reqwest::dns::Name,
+    destination: Arc<dyn reqwest::dns::Resolve>,
+}
+
+impl reqwest::dns::Resolve for SocksEndpointResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        if name.as_str() == self.alias {
+            reqwest::dns::Resolve::resolve(
+                &SystemDnsResolver,
+                self.endpoint
+                    .as_str()
+                    .parse()
+                    .expect("validated SOCKS endpoint name"),
+            )
+        } else {
+            self.destination.resolve(name)
+        }
+    }
+}
+
+fn destination_route(
+    proxy: Option<&str>,
+    destination: Option<&SocksDestination>,
+) -> Result<(Option<String>, Arc<dyn reqwest::dns::Resolve>), SafeFetchError> {
+    let resolver: Arc<dyn reqwest::dns::Resolve> = match destination {
+        Some(destination) => Arc::new(destination.clone()),
+        None => Arc::new(SystemDnsResolver),
+    };
+    let Some(proxy) = proxy else {
+        return Ok((None, resolver));
+    };
+    let canonical = validate_explicit_proxy_url(proxy).ok_or(SafeFetchError::InvalidProxy)?;
+    let mut url = Url::parse(&canonical).map_err(|_| SafeFetchError::InvalidProxy)?;
+    if let Some(destination) = destination
+        && uses_local_socks_dns(&canonical)
+        && matches!(url.host(), Some(Host::Domain(host)) if host == destination.host)
+    {
+        // Reqwest shares DNS between SOCKS endpoint and destination. Give only
+        // the endpoint an internal alias so it retains normal address fallback.
+        let alias = if destination.host == "stream-proxy-endpoint.invalid" {
+            "stream-proxy-endpoint-2.invalid"
+        } else {
+            "stream-proxy-endpoint.invalid"
+        };
+        let endpoint = destination
+            .host
+            .parse()
+            .map_err(|_| SafeFetchError::InvalidProxy)?;
+        url.set_host(Some(alias))
+            .map_err(|_| SafeFetchError::InvalidProxy)?;
+        return Ok((
+            Some(url.into()),
+            Arc::new(SocksEndpointResolver {
+                alias,
+                endpoint,
+                destination: resolver,
+            }),
+        ));
+    }
+    Ok((Some(canonical), resolver))
 }
 
 fn get_or_create_proxy_client(
@@ -1459,6 +1851,7 @@ fn get_or_create_proxy_client(
     accept_invalid_certs: bool,
     allow_private: bool,
     explicit_proxy_url: Option<&str>,
+    destination: Option<&SocksDestination>,
 ) -> Result<reqwest::Client, SafeFetchError> {
     let key = (accept_invalid_certs, allow_private);
     let mut guard = state
@@ -1496,27 +1889,28 @@ fn get_or_create_proxy_client(
     let Some(proxy_url) = explicit_proxy_url else {
         return Ok(entry.direct.clone());
     };
+    let route = ProxyClientRoute::new(proxy_url, destination);
     if let Some((_, client)) = entry
         .explicit_proxies
         .iter()
-        .find(|(cached, _)| cached == proxy_url)
+        .find(|(cached, _)| *cached == route)
     {
         return Ok(client.clone());
     }
-    let client = build_proxy_client(
+    let (wire_proxy, resolver) = destination_route(Some(proxy_url), destination)?;
+    let client = build_proxy_client_with_dns(
         accept_invalid_certs,
         allow_private,
-        Some(proxy_url),
+        wire_proxy.as_deref(),
         Some(Arc::clone(&entry.jar)),
         PROXY_CONNECT_TIMEOUT,
         PROXY_BUFFERED_READ_TIMEOUT,
+        resolver,
     )?;
     if entry.explicit_proxies.len() >= MAX_CACHED_EXPLICIT_PROXY_CLIENTS {
         entry.explicit_proxies.remove(0);
     }
-    entry
-        .explicit_proxies
-        .push((proxy_url.to_string(), client.clone()));
+    entry.explicit_proxies.push((route, client.clone()));
     Ok(client)
 }
 
@@ -1528,18 +1922,20 @@ fn get_or_create_streaming_client(
     accept_invalid_certs: bool,
     allow_private: bool,
     explicit_proxy_url: Option<&str>,
+    destination: Option<&SocksDestination>,
 ) -> Result<reqwest::Client, SafeFetchError> {
     let direct_key = (accept_invalid_certs, allow_private);
+    let route = explicit_proxy_url.map(|proxy| ProxyClientRoute::new(proxy, destination));
     if let Ok(guard) = state.streaming_client.read() {
-        match explicit_proxy_url {
+        match &route {
             None => {
                 if let Some(client) = guard.direct.get(&direct_key) {
                     return Ok(client.clone());
                 }
             }
-            Some(proxy_url) => {
+            Some(route) => {
                 if let Some((_, client)) = guard.explicit_proxies.iter().find(|((a, p, u), _)| {
-                    *a == accept_invalid_certs && *p == allow_private && u == proxy_url
+                    *a == accept_invalid_certs && *p == allow_private && u == route
                 }) {
                     return Ok(client.clone());
                 }
@@ -1547,30 +1943,31 @@ fn get_or_create_streaming_client(
         }
     }
 
-    let client = build_proxy_client(
+    let (wire_proxy, resolver) = destination_route(explicit_proxy_url, destination)?;
+    let client = build_proxy_client_with_dns(
         accept_invalid_certs,
         allow_private,
-        explicit_proxy_url,
+        wire_proxy.as_deref(),
         None,
         PROXY_CONNECT_TIMEOUT,
         PROXY_STARTUP_READ_TIMEOUT,
+        resolver,
     )?;
     if let Ok(mut guard) = state.streaming_client.write() {
-        match explicit_proxy_url {
+        match route {
             None => {
                 guard.direct.insert(direct_key, client.clone());
             }
-            Some(proxy_url) => {
+            Some(route) => {
                 if !guard.explicit_proxies.iter().any(|((a, p, u), _)| {
-                    *a == accept_invalid_certs && *p == allow_private && u == proxy_url
+                    *a == accept_invalid_certs && *p == allow_private && *u == route
                 }) {
                     if guard.explicit_proxies.len() >= MAX_CACHED_EXPLICIT_PROXY_CLIENTS {
                         guard.explicit_proxies.remove(0);
                     }
-                    guard.explicit_proxies.push((
-                        (accept_invalid_certs, allow_private, proxy_url.to_string()),
-                        client.clone(),
-                    ));
+                    guard
+                        .explicit_proxies
+                        .push(((accept_invalid_certs, allow_private, route), client.clone()));
                 }
             }
         }
@@ -2376,33 +2773,30 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                     .map(|id| PlaybackTransport::new(Arc::clone(&host), id));
                 let url = request.url;
                 let reconnect = request.reconnect;
-                let allow_private = if request.trusted || request.remux {
-                    match classify_initial_upstream_url(&url, request.trusted).await {
-                        Ok(allow) => allow,
-                        Err(SafeFetchError::Unresolved) => {
-                            log::warn!(
-                                "[StreamProxy] Upstream host did not resolve for {}",
-                                redact_url(&url)
-                            );
-                            let response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 23\r\n\r\nUpstream host not found";
-                            let _ = socket.write_all(response.as_bytes()).await;
-                            return;
-                        }
-                        Err(_) => {
-                            log::warn!("[StreamProxy] Blocked request to private/local target");
-                            let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 22\r\n\r\nTarget URL not allowed";
-                            let _ = socket.write_all(response.as_bytes()).await;
-                            return;
-                        }
-                    }
-                } else {
-                    if validate_url_scheme_and_literal(&url, false).is_err() {
-                        log::warn!("[StreamProxy] Blocked request to private/local target");
-                        let response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 22\r\n\r\nTarget URL not allowed";
+                let proxy_rules = SystemProxyRules::from_system();
+                let (allow_private, proxy_grant) = match classify_proxy_request(
+                    &url,
+                    request.trusted.then_some(STREAM_KEY.as_str()),
+                    &proxy_rules,
+                    request.remux,
+                )
+                .await
+                {
+                    Ok(access) => access,
+                    Err(error) => {
+                        let (status, body) = admission_failure(&error);
+                        let reason = if status == 403 {
+                            "Forbidden"
+                        } else {
+                            "Bad Gateway"
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
                         let _ = socket.write_all(response.as_bytes()).await;
                         return;
                     }
-                    false
                 };
 
                 if log::log_enabled!(log::Level::Info) {
@@ -2522,22 +2916,23 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                     None
                 };
 
-                let proxy_rules = SystemProxyRules::from_system();
                 let carry_redirect_cookies = !reconnect;
-                let response = match fetch_with_hop_validation_routed(
+                let response = match fetch_with_hop_validation_scoped(
                     &url,
                     allow_private,
                     &proxy_rules,
+                    proxy_grant.as_ref(),
                     carry_redirect_cookies,
-                    |target, proxy_url| {
+                    |target, proxy_url, destination| {
                         let client = if let Some(session) = session_clients.as_mut() {
-                            session.client_for(proxy_url)?
+                            session.client_for(proxy_url, destination)?
                         } else {
                             get_or_create_streaming_client(
                                 state,
                                 accept_invalid_certs,
                                 allow_private,
                                 proxy_url,
+                                destination,
                             )?
                         };
                         Ok(client.get(target).header(USER_AGENT, user_agent.clone()))
@@ -2653,6 +3048,8 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                 let mut pacer = TransportStreamPacer::new();
                 pacer.telemetry = telemetry.clone();
                 let mut reconnects = 0u32;
+                let mut session_access = (allow_private, proxy_grant);
+                let mut session_proxy_rules = proxy_rules;
                 let mut consecutive_empty_attempts = 0u32;
 
                 loop {
@@ -2712,21 +3109,38 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                             telemetry.flush();
                         }
                         let reconnect_proxy_rules = SystemProxyRules::from_system();
-                        match fetch_with_hop_validation_routed(
-                            &url,
-                            allow_private,
-                            &reconnect_proxy_rules,
-                            false,
-                            |target, proxy_url| {
-                                let client = session_clients
-                                    .as_mut()
-                                    .expect("reconnect session clients must exist")
-                                    .client_for(proxy_url)?;
-                                Ok(client.get(target).header(USER_AGENT, user_agent.clone()))
-                            },
-                        )
-                        .await
-                        {
+                        let next_response = async {
+                            refresh_session_access(
+                                &url,
+                                request.trusted.then_some(STREAM_KEY.as_str()),
+                                &mut session_proxy_rules,
+                                &reconnect_proxy_rules,
+                                &mut session_access,
+                            )
+                            .await?;
+                            let (allow_private, grant) = &session_access;
+                            session_clients
+                                .as_mut()
+                                .expect("reconnect session clients must exist")
+                                .set_private_access(*allow_private)?;
+                            fetch_with_hop_validation_scoped(
+                                &url,
+                                *allow_private,
+                                &reconnect_proxy_rules,
+                                grant.as_ref(),
+                                false,
+                                |target, proxy_url, destination| {
+                                    let client = session_clients
+                                        .as_mut()
+                                        .expect("reconnect session clients must exist")
+                                        .client_for(proxy_url, destination)?;
+                                    Ok(client.get(target).header(USER_AGENT, user_agent.clone()))
+                                },
+                            )
+                            .await
+                        }
+                        .await;
+                        match next_response {
                             Ok(next_response) if next_response.status().is_success() => {
                                 if let Some(telemetry) = &telemetry {
                                     telemetry.record("proxy_connected");
@@ -3929,9 +4343,12 @@ segment.ts
             while let Ok((mut socket, _)) = listener.accept().await {
                 let seen = Arc::clone(&seen_s);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let head =
+                        crate::engine::proxy_common::read_http_request_head(&mut socket, 8192)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let req = String::from_utf8_lossy(&head);
                     let path = req
                         .lines()
                         .next()
@@ -3964,7 +4381,7 @@ segment.ts
         });
 
         let state = AppState::new();
-        let client = get_or_create_streaming_client(&state, false, true, None)
+        let client = get_or_create_streaming_client(&state, false, true, None, None)
             .expect("streaming client should build");
         let rules = SystemProxyRules::default();
 
@@ -4007,38 +4424,582 @@ segment.ts
     }
 
     #[tokio::test]
-    async fn public_only_dns_resolver_blocks_localhost_at_connect_time() {
-        let client = build_proxy_client(
+    async fn public_only_dns_resolver_blocks_private_answer_at_connect_time() {
+        struct FixedResolver {
+            address: std::net::SocketAddr,
+            called: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl reqwest::dns::Resolve for FixedResolver {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                assert_eq!(name.as_str(), "provider.example");
+                self.called.store(true, std::sync::atomic::Ordering::SeqCst);
+                let address = self.address;
+                Box::pin(async move { Ok(Box::new([address].into_iter()) as reqwest::dns::Addrs) })
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client = build_proxy_client_with_dns(
             false,
             false,
             None,
             None,
             Duration::from_secs(1),
             Duration::from_secs(1),
+            Arc::new(FixedResolver {
+                address,
+                called: Arc::clone(&called),
+            }),
         )
-        .expect("guarded direct client should build");
-        let rules = SystemProxyRules::default();
+        .unwrap();
         let err = fetch_with_hop_validation_routed(
-            "http://localhost:9/live.ts",
+            &format!("http://provider.example:{}/live.ts", address.port()),
             false,
-            &rules,
+            &SystemProxyRules::default(),
             true,
             |target, _| Ok(client.get(target)),
         )
         .await
-        .expect_err("localhost must be blocked");
+        .expect_err("private DNS answer must be blocked before connecting");
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(err, SafeFetchError::Blocked));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+    }
 
-        // Direct resolver check against `localhost` also returns BlockedPrivateAddressError.
-        use reqwest::dns::Resolve;
-        let resolver = PublicOnlyDnsResolver;
-        let name: reqwest::dns::Name = "localhost".parse().unwrap();
-        let resolve_err = resolver
-            .resolve(name)
+    #[tokio::test]
+    async fn proxy_admission_keeps_manifest_and_raw_remux_on_dns_policy() {
+        let rules = SystemProxyRules::from_parts(Some("proxy.example:3128"), None, None, None);
+        let missing = "http://provider.invalid/live.m3u8";
+        let (private, grant) = classify_proxy_request(missing, Some(&STREAM_KEY), &rules, false)
+            .await
+            .unwrap();
+        assert!(!private);
+        assert!(grant.is_some());
+        // Neither a link from a private manifest nor raw FFmpeg may use the
+        // app-selected proxy DNS exemption, because their routes differ.
+        for (key, raw_remux) in [
+            (PRIVATE_MANIFEST_KEY.as_str(), false),
+            (STREAM_KEY.as_str(), true),
+        ] {
+            let result = classify_proxy_request(missing, Some(key), &rules, raw_remux).await;
+            assert!(matches!(result, Err(SafeFetchError::Unresolved)));
+        }
+        let (private, grant) = classify_proxy_request(
+            "http://127.0.0.1/segment.ts",
+            Some(&PRIVATE_MANIFEST_KEY),
+            &rules,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(private);
+        assert!(grant.is_none());
+        let manifest = rewrite_m3u8_manifest(
+            "#EXTM3U\nhttp://provider.invalid/live.m3u8\n",
+            "http://127.0.0.1/live.m3u8",
+            Some(&PRIVATE_MANIFEST_KEY),
+        );
+        assert!(!manifest.contains(STREAM_KEY.as_str()));
+        assert!(manifest.contains(PRIVATE_MANIFEST_KEY.as_str()));
+        for raw_remux in [false, true] {
+            let error =
+                classify_proxy_request("file:///etc/hosts", Some(&STREAM_KEY), &rules, raw_remux)
+                    .await
+                    .err()
+                    .unwrap();
+            assert_eq!(admission_failure(&error).0, 403);
+        }
+        for scheme in ["socks4", "socks5"] {
+            let local_dns = SystemProxyRules::from_parts(
+                Some(&format!("{scheme}://proxy.example:1080")),
+                None,
+                None,
+                None,
+            );
+            assert!(matches!(
+                classify_proxy_request(missing, Some(&STREAM_KEY), &local_dns, false).await,
+                Err(SafeFetchError::Unresolved)
+            ));
+            let (private, grant) = classify_proxy_request(
+                "http://127.0.0.1/live.ts",
+                Some(&STREAM_KEY),
+                &local_dns,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(!private, "private permission remains scoped to the origin");
+            assert!(grant.unwrap().local_private);
+        }
+        for scheme in ["socks4a", "socks5h"] {
+            let remote_dns = SystemProxyRules::from_parts(
+                Some(&format!("{scheme}://proxy.example:1080")),
+                None,
+                None,
+                None,
+            );
+            assert!(
+                classify_proxy_request(missing, Some(&STREAM_KEY), &remote_dns, false)
+                    .await
+                    .unwrap()
+                    .1
+                    .is_some()
+            );
+        }
+        let changed =
+            SystemProxyRules::from_parts(Some("http://other-proxy.example:3128"), None, None, None);
+        let (_, initial) = classify_proxy_request(missing, Some(&STREAM_KEY), &rules, false)
+            .await
+            .unwrap();
+        let old_key = initial.unwrap().key();
+        let (_, renewed) = classify_proxy_request(missing, Some(&STREAM_KEY), &changed, false)
+            .await
+            .unwrap();
+        assert!(renewed.is_some());
+        assert!(
+            classify_proxy_request(missing, Some(&old_key), &changed, false)
+                .await
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let (private, grant) = classify_proxy_request(
+            "http://127.0.0.1/live.ts",
+            Some(&STREAM_KEY),
+            &SystemProxyRules::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(private);
+        assert!(grant.is_none());
+        let invalid =
+            SystemProxyRules::from_parts(Some("http:///proxy.example:3128"), None, None, None);
+        let error = classify_proxy_request(missing, Some(&STREAM_KEY), &invalid, false)
             .await
             .err()
-            .expect("localhost should be rejected by PublicOnlyDnsResolver");
-        assert!(resolve_err.to_string().contains(BLOCKED_DNS_ERROR_MARKER));
+            .unwrap();
+        assert!(matches!(error, SafeFetchError::InvalidProxy));
+        assert_eq!(admission_failure(&error).0, 502);
+    }
+
+    #[tokio::test]
+    async fn socks_manifest_tokens_cannot_upgrade_their_signed_permission() {
+        let provider = "http://provider.invalid/live.m3u8";
+        let rules =
+            SystemProxyRules::from_parts(Some("socks5://proxy.invalid:1080"), None, None, None);
+        let mut grant = ProxyOriginGrant::for_request(provider, Some(&STREAM_KEY), &rules)
+            .unwrap()
+            .unwrap();
+        for private in [false, true] {
+            grant.local_private = private;
+            let key = grant.key();
+            let (broad_private, descendant) =
+                classify_proxy_request(provider, Some(&key), &rules, false)
+                    .await
+                    .unwrap();
+            assert!(!broad_private);
+            assert_eq!(descendant.unwrap().local_private, private);
+            let tampered = key.replacen(
+                &format!("proxy-{}-", u8::from(private)),
+                &format!("proxy-{}-", u8::from(!private)),
+                1,
+            );
+            assert!(
+                ProxyOriginGrant::for_request(provider, Some(&tampered), &rules)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let private = "127.0.0.2:0".parse().unwrap();
+        let public = "8.8.8.8:0".parse().unwrap();
+        for (permission, rebound) in [(false, private), (true, public)] {
+            assert!(matches!(
+                select_socks_destination("provider.invalid", vec![rebound], Some(permission)),
+                Err(SafeFetchError::Blocked)
+            ));
+        }
+        // Mixed DNS answers cannot make a public connection carry a private
+        // grant: select a positively private address, never the first answer.
+        assert_eq!(
+            select_socks_destination("provider.invalid", vec![public, private], Some(true))
+                .unwrap()
+                .address,
+            private
+        );
+        assert!(matches!(
+            select_socks_destination("provider.invalid", vec![public, private], Some(false)),
+            Err(SafeFetchError::Blocked)
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_socks_connections_use_the_validated_destination_pin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for scheme in ["socks4", "socks5"] {
+            for (hostname, private) in [
+                ("provider.invalid", false),
+                ("provider.invalid", true),
+                ("localhost", true),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                // The endpoint is private even when the destination is public.
+                let proxy = format!(
+                    "{scheme}://localhost:{}",
+                    listener.local_addr().unwrap().port()
+                );
+                let address: std::net::SocketAddr = if private {
+                    "127.0.0.2:0".parse().unwrap()
+                } else {
+                    "8.8.8.8:0".parse().unwrap()
+                };
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut head = [0; 8];
+                    let target = if scheme == "socks4" {
+                        socket.read_exact(&mut head).await.unwrap();
+                        assert_eq!(&head[..2], &[4, 1]);
+                        assert_eq!(&head[2..4], &8080u16.to_be_bytes());
+                        while socket.read_u8().await.unwrap() != 0 {}
+                        socket.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                        [head[4], head[5], head[6], head[7]]
+                    } else {
+                        socket.read_exact(&mut head[..2]).await.unwrap();
+                        assert_eq!(head[0], 5);
+                        let mut methods = vec![0; head[1] as usize];
+                        socket.read_exact(&mut methods).await.unwrap();
+                        socket.write_all(&[5, 0]).await.unwrap();
+                        socket.read_exact(&mut head).await.unwrap();
+                        assert_eq!(&head[..4], &[5, 1, 0, 1]);
+                        assert_eq!(socket.read_u16().await.unwrap(), 8080);
+                        socket
+                            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                            .await
+                            .unwrap();
+                        [head[4], head[5], head[6], head[7]]
+                    };
+                    assert_eq!(std::net::IpAddr::from(target), address.ip());
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        assert!(request.len() < 8192);
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    assert!(
+                        String::from_utf8(request)
+                            .unwrap()
+                            .contains(&format!("host: {hostname}:8080\r\n"))
+                    );
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .unwrap();
+                });
+                let pin = select_socks_destination(hostname, vec![address], Some(private)).unwrap();
+                let state = AppState::new();
+                for _ in 0..2 {
+                    let _ =
+                        get_or_create_proxy_client(&state, false, false, Some(&proxy), Some(&pin))
+                            .unwrap();
+                }
+                assert_eq!(
+                    state
+                        .proxy_client
+                        .lock()
+                        .unwrap()
+                        .get(&(false, false))
+                        .unwrap()
+                        .explicit_proxies
+                        .len(),
+                    1
+                );
+                let client =
+                    get_or_create_proxy_client(&state, false, false, Some(&proxy), Some(&pin))
+                        .unwrap();
+                let response = client
+                    .get(format!("http://{hostname}:8080/live.m3u8"))
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.text().await.unwrap(), "ok");
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_retains_its_ceiling_until_the_effective_route_changes() {
+        // Model an initially public hostname that now resolves privately.
+        let url = "http://localhost/live.ts";
+        let mut rules = SystemProxyRules::default();
+        let mut access = (false, None);
+        let bypassed =
+            SystemProxyRules::from_parts(Some("proxy.invalid:3128"), None, None, Some("localhost"));
+        refresh_session_access(url, Some(&STREAM_KEY), &mut rules, &bypassed, &mut access)
+            .await
+            .unwrap();
+        assert!(!access.0);
+        assert!(access.1.is_none());
+
+        let proxied = SystemProxyRules::from_parts(Some("proxy.invalid:3128"), None, None, None);
+        refresh_session_access(url, Some(&STREAM_KEY), &mut rules, &proxied, &mut access)
+            .await
+            .unwrap();
+        assert!(!access.0);
+        let token = access.1.as_ref().unwrap().key();
+        refresh_session_access(
+            url,
+            Some(&STREAM_KEY),
+            &mut rules,
+            &SystemProxyRules::default(),
+            &mut access,
+        )
+        .await
+        .unwrap();
+        assert!(access.0, "app authorization can renew on a changed route");
+        assert!(access.1.is_none());
+
+        rules = proxied.clone();
+        access = (
+            false,
+            ProxyOriginGrant::for_request(url, Some(&token), &proxied).unwrap(),
+        );
+        assert!(matches!(
+            refresh_session_access(
+                url,
+                Some(&token),
+                &mut rules,
+                &SystemProxyRules::default(),
+                &mut access
+            )
+            .await,
+            Err(SafeFetchError::Blocked)
+        ));
+
+        let socks =
+            SystemProxyRules::from_parts(Some("socks5://proxy.invalid:1080"), None, None, None);
+        rules = socks.clone();
+        access = (
+            false,
+            ProxyOriginGrant::for_request(url, Some(&STREAM_KEY), &socks).unwrap(),
+        );
+        refresh_session_access(url, Some(&STREAM_KEY), &mut rules, &socks, &mut access)
+            .await
+            .unwrap();
+        assert!(!access.1.as_ref().unwrap().local_private);
+    }
+
+    #[test]
+    fn proxy_origin_grants_cannot_authorize_other_origins_or_routes() {
+        let provider = "http://provider.invalid/live.m3u8";
+        let rules = SystemProxyRules::from_parts(Some("proxy.example:3128"), None, None, None);
+        let grant = ProxyOriginGrant::for_request(provider, Some(&STREAM_KEY), &rules)
+            .unwrap()
+            .unwrap();
+        let key = grant.key();
+        assert_ne!(key, *STREAM_KEY);
+        assert!(
+            ProxyOriginGrant::for_request(
+                "http://provider.invalid:80/segment.ts",
+                Some(&key),
+                &rules
+            )
+            .unwrap()
+            .is_some()
+        );
+        for other in [
+            "http://other.invalid/live.ts",
+            "http://127.0.0.1/live.ts",
+            "http://provider.invalid:81/live.ts",
+            "https://provider.invalid/live.ts",
+        ] {
+            assert!(
+                ProxyOriginGrant::for_request(other, Some(&key), &rules)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let changed = SystemProxyRules::from_parts(Some("proxy.example:3129"), None, None, None);
+        assert!(
+            ProxyOriginGrant::for_request(provider, Some(&key), &changed)
+                .unwrap()
+                .is_none()
+        );
+        let direct = SystemProxyRules::from_parts(
+            Some("proxy.example:3128"),
+            None,
+            None,
+            Some("provider.invalid"),
+        );
+        assert!(
+            ProxyOriginGrant::for_request(provider, Some(&key), &direct)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ProxyOriginGrant::for_request(provider, Some("proxy-AAAA"), &rules)
+                .unwrap()
+                .is_none()
+        );
+        let manifest = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\nsegment.ts\nhttp://127.0.0.1/private.ts\nhttp://cdn.example/public.ts\n";
+        let rewritten =
+            rewrite_m3u8_manifest_scoped(manifest, provider, Some(&key), Some(&grant.origin));
+        assert_eq!(rewritten.matches(&format!("/{key}/")).count(), 2);
+        assert!(!rewritten.contains(STREAM_KEY.as_str()));
+        for target in [
+            "http://127.0.0.1/private.ts",
+            "http://cdn.example/public.ts",
+        ] {
+            assert!(rewritten.contains(&format!(
+                "streamproxy://localhost/{}",
+                encode_proxy_url(target)
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn app_selected_proxy_only_provider_works_without_granting_redirects_private_access() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for path in ["live.m3u8", "segment.ts", "redirect"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = crate::engine::proxy_common::read_http_request_head(&mut socket, 8192)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    String::from_utf8_lossy(&head)
+                        .contains(&format!("http://provider.invalid/{path}"))
+                );
+                let reply = if path == "redirect" {
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let body = if path == "live.m3u8" {
+                        "#EXTM3U\nsegment.ts\n"
+                    } else {
+                        "segment"
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let rules = SystemProxyRules::from_parts(Some(&proxy), None, None, None);
+        let provider = "http://provider.invalid/live.m3u8";
+        let grant = ProxyOriginGrant::for_request(provider, Some(&STREAM_KEY), &rules)
+            .unwrap()
+            .unwrap();
+        let client = build_proxy_client(
+            false,
+            false,
+            Some(&proxy),
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let response = fetch_with_hop_validation_scoped(
+            provider,
+            false,
+            &rules,
+            Some(&grant),
+            false,
+            |url, _, _| Ok(client.get(url)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !manifest_origin_is_private(
+                true,
+                response.url().as_str(),
+                response.remote_addr(),
+                true
+            )
+            .await
+        );
+        let body = response.text().await.unwrap();
+        let key = grant.key();
+        let rewritten =
+            rewrite_m3u8_manifest_scoped(&body, provider, Some(&key), Some(&grant.origin));
+        let path = rewritten
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("streamproxy://localhost/")
+            .unwrap();
+        let (segment_key, encoded) = path.split_once('/').unwrap();
+        let segment_url = decode_proxy_url(encoded).unwrap();
+        let segment_grant = ProxyOriginGrant::for_request(&segment_url, Some(segment_key), &rules)
+            .unwrap()
+            .unwrap();
+        let segment = fetch_with_hop_validation_scoped(
+            &segment_url,
+            false,
+            &rules,
+            Some(&segment_grant),
+            false,
+            |url, _, _| Ok(client.get(url)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(segment.text().await.unwrap(), "segment");
+        let err = fetch_with_hop_validation_scoped(
+            "http://provider.invalid/redirect",
+            false,
+            &rules,
+            Some(&grant),
+            false,
+            |url, _, _| Ok(client.get(url)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SafeFetchError::Blocked));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn configured_proxy_rejects_malformed_schemes_but_accepts_bare_authorities() {
+        for invalid in [
+            "http:/proxy.example:3128",
+            "http:proxy.example:3128",
+            "http:\\proxy.example:3128",
+            "proxy.example:3128/path",
+        ] {
+            assert!(
+                matches!(
+                    parse_configured_proxy(Some(invalid)),
+                    Some(ConfiguredProxy::Invalid(_))
+                ),
+                "{invalid}"
+            );
+        }
+        for valid in [
+            "proxy.example:3128",
+            "[::1]:3128",
+            "user:pass@proxy.example:3128",
+            "http://proxy.example:3128",
+            "socks5h://proxy.example:1080",
+        ] {
+            assert!(
+                matches!(
+                    parse_configured_proxy(Some(valid)),
+                    Some(ConfiguredProxy::Valid(_))
+                ),
+                "{valid}"
+            );
+        }
     }
 
     #[test]
@@ -4311,7 +5272,7 @@ segment.ts
             } else {
                 direct_hops.fetch_add(1, Ordering::Relaxed);
             }
-            let client = get_or_create_streaming_client(&state, false, false, proxy_url)?;
+            let client = get_or_create_streaming_client(&state, false, false, proxy_url, None)?;
             Ok(client.get(target))
         };
 
@@ -4463,6 +5424,12 @@ segment.ts
             "socks://127.0.0.1:1080",
             "socks5://bad^host:1080",
             "socks5:///no-host",
+            "http:///proxy.example:3128",
+            "https:////proxy.example:3128",
+            "http:/proxy.example:3128/path://other.example",
+            "http:proxy.example:3128/path://other.example",
+            "http://proxy.example:3128/\\other",
+            "http://pro\txy.example:3128",
             "http://",
             "",
             "   ",
@@ -4513,6 +5480,21 @@ segment.ts
                     "SystemProxyRules must reject invalid HTTPS proxy URL {raw:?}"
                 );
             }
+        }
+
+        assert_eq!(
+            validate_explicit_proxy_url("http://bücher.example:3128"),
+            Some("http://xn--bcher-kva.example:3128/".to_string()),
+        );
+        assert_eq!(
+            validate_explicit_proxy_url("http://user:päss@proxy.example:3128"),
+            Some("http://user:p%C3%A4ss@proxy.example:3128/".to_string()),
+        );
+        for bare in ["bücher.example:3128", "user:päss@proxy.example:3128"] {
+            assert!(matches!(
+                parse_configured_proxy(Some(bare)),
+                Some(ConfiguredProxy::Valid(_))
+            ));
         }
 
         // Valid proxy URLs (including SOCKS without explicit port) canonicalize cleanly.
@@ -4576,9 +5558,9 @@ segment.ts
             )
             .await
         );
-        // Proxied private origin keeps private trust via allows_private_hosts.
+        // The proxy peer and local DNS cannot prove the proxied origin.
         assert!(
-            manifest_origin_is_private(
+            !manifest_origin_is_private(
                 true,
                 "http://192.168.1.50/live.m3u8",
                 Some(proxy_peer),

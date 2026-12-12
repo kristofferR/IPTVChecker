@@ -4,9 +4,50 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::stream_proxy::SystemProxyRules;
 
-/// Cached HTTP client reused across connectivity probes while the active
-/// system proxy configuration is unchanged.
-static CONNECTIVITY_CLIENT: OnceLock<Mutex<Option<(SystemProxyRules, reqwest::Client)>>> =
+/// Reqwest interprets native Windows proxy strings itself. Keep the raw inputs
+/// alongside normalized rules so equivalent normalized routes do not hide a
+/// change to the route reqwest actually installs.
+#[derive(Clone, PartialEq, Eq)]
+struct ConnectivityProxyKey {
+    rules: SystemProxyRules,
+    #[cfg(any(target_os = "windows", test))]
+    windows: Option<WindowsProxySettings>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, PartialEq, Eq)]
+struct WindowsProxySettings {
+    enabled: u32,
+    server: Option<String>,
+    bypass: Option<String>,
+}
+
+impl ConnectivityProxyKey {
+    fn from_system() -> Self {
+        Self {
+            rules: SystemProxyRules::from_system(),
+            #[cfg(target_os = "windows")]
+            windows: {
+                use winreg::RegKey;
+                use winreg::enums::HKEY_CURRENT_USER;
+
+                RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+                    .ok()
+                    .map(|settings| WindowsProxySettings {
+                        enabled: settings.get_value("ProxyEnable").unwrap_or(0),
+                        server: settings.get_value("ProxyServer").ok(),
+                        bypass: settings.get_value("ProxyOverride").ok(),
+                    })
+            },
+            #[cfg(all(test, not(target_os = "windows")))]
+            windows: None,
+        }
+    }
+}
+
+/// Cached HTTP client reused while all inputs to its proxy matcher are unchanged.
+static CONNECTIVITY_CLIENT: OnceLock<Mutex<Option<(ConnectivityProxyKey, reqwest::Client)>>> =
     OnceLock::new();
 
 fn build_connectivity_client() -> reqwest::Client {
@@ -20,20 +61,20 @@ fn build_connectivity_client() -> reqwest::Client {
 }
 
 fn connectivity_client_from_cache(
-    cache: &Mutex<Option<(SystemProxyRules, reqwest::Client)>>,
-    rules: SystemProxyRules,
+    cache: &Mutex<Option<(ConnectivityProxyKey, reqwest::Client)>>,
+    key: ConnectivityProxyKey,
     build: impl FnOnce() -> reqwest::Client,
 ) -> reqwest::Client {
     if let Ok(guard) = cache.lock()
-        && let Some((cached_rules, client)) = guard.as_ref()
-        && *cached_rules == rules
+        && let Some((cached_key, client)) = guard.as_ref()
+        && *cached_key == key
     {
         return client.clone();
     }
 
     let client = build();
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((rules, client.clone()));
+        *guard = Some((key, client.clone()));
     }
     client
 }
@@ -42,7 +83,7 @@ fn connectivity_client() -> reqwest::Client {
     let cache = CONNECTIVITY_CLIENT.get_or_init(|| Mutex::new(None));
     connectivity_client_from_cache(
         cache,
-        SystemProxyRules::from_system(),
+        ConnectivityProxyKey::from_system(),
         build_connectivity_client,
     )
 }
@@ -223,9 +264,14 @@ mod tests {
     fn connectivity_client_reuses_until_system_proxy_rules_change() {
         let cache = Mutex::new(None);
         let mut builds = 0usize;
-        let with_proxy =
-            SystemProxyRules::from_parts(None, Some("http://127.0.0.1:8080"), None, None);
-        let direct = SystemProxyRules::default();
+        let with_proxy = ConnectivityProxyKey {
+            rules: SystemProxyRules::from_parts(None, Some("http://127.0.0.1:8080"), None, None),
+            windows: None,
+        };
+        let direct = ConnectivityProxyKey {
+            rules: SystemProxyRules::default(),
+            windows: None,
+        };
 
         let _ = connectivity_client_from_cache(&cache, with_proxy.clone(), || {
             builds += 1;
@@ -251,5 +297,45 @@ mod tests {
             build_connectivity_client()
         });
         assert_eq!(builds, 2, "unchanged direct settings should reuse client");
+    }
+
+    #[test]
+    fn connectivity_client_rebuilds_for_raw_windows_proxy_changes() {
+        let cache = Mutex::new(None);
+        let rules = SystemProxyRules::from_parts(
+            Some("127.0.0.1:8080"),
+            Some("127.0.0.1:8080"),
+            None,
+            None,
+        );
+        // Both Windows forms normalize to `rules`, but reqwest's native
+        // matcher does not interpret the per-scheme string like the bare one.
+        let per_scheme = ConnectivityProxyKey {
+            rules: rules.clone(),
+            windows: Some(WindowsProxySettings {
+                enabled: 1,
+                server: Some("http=127.0.0.1:8080;https=127.0.0.1:8080".to_string()),
+                bypass: None,
+            }),
+        };
+        let bare = ConnectivityProxyKey {
+            rules,
+            windows: Some(WindowsProxySettings {
+                enabled: 1,
+                server: Some("127.0.0.1:8080".to_string()),
+                bypass: None,
+            }),
+        };
+        let mut builds = 0;
+        for key in [per_scheme.clone(), per_scheme, bare.clone(), bare] {
+            let _ = connectivity_client_from_cache(&cache, key, || {
+                builds += 1;
+                build_connectivity_client()
+            });
+        }
+        assert_eq!(
+            builds, 2,
+            "raw Windows proxy changes must invalidate the client"
+        );
     }
 }

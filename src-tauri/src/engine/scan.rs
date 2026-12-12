@@ -877,6 +877,9 @@ async fn probe_in_parallel(
         };
         (probe_result, probe_failure) = next;
     }
+    if let Some(Ok(diag)) = combined_media.as_ref() {
+        recover_probe_from_combined(&mut probe_result, &mut probe_failure, diag);
+    }
     shared.probe_error_reason = probe_failure;
 
     let probe_found_tracks = probe_result.as_ref().is_some_and(|snapshot| {
@@ -1041,6 +1044,29 @@ async fn probe_in_parallel(
         }
     }
     format_bitrate_kbps
+}
+
+// A longer combined capture can win a single-slot provider connection while
+// ffprobe times out. Keep its real metadata instead of the failed probe result.
+fn recover_probe_from_combined(
+    probe: &mut Option<ffmpeg::ProbeSnapshot>,
+    failure: &mut Option<String>,
+    combined: &ffmpeg::CombinedDiagnostics,
+) {
+    if probe.as_ref().is_some_and(|snapshot| {
+        snapshot.track_presence.has_audio || snapshot.track_presence.has_video
+    }) || !(combined.track_presence.has_audio || combined.track_presence.has_video)
+    {
+        return;
+    }
+    *probe = Some(ffmpeg::ProbeSnapshot {
+        track_presence: combined.track_presence,
+        video_info: combined.video_info.clone(),
+        audio_info: combined.audio_info.clone(),
+        format_bitrate_kbps: combined.format_bitrate_kbps,
+        ffprobe_output: combined.diagnostics_output.clone(),
+    });
+    *failure = None;
 }
 
 /// Keep mixed-provider clip capture within its normal budget while holding the
@@ -4329,6 +4355,87 @@ impl PendingScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_metadata_recovers_failed_probes_but_keeps_successful_snapshots() {
+        let combined = ffmpeg::CombinedDiagnostics {
+            track_presence: ffmpeg::StreamTrackPresence {
+                has_audio: true,
+                has_video: true,
+            },
+            video_info: Some(ffmpeg::VideoInfo {
+                codec: "H264".into(),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(25),
+                resolution: "1080p".into(),
+                bitrate_kbps: None,
+                hdr_format: None,
+            }),
+            audio_info: Some(ffmpeg::AudioInfo {
+                codec: "AAC".into(),
+                bitrate_kbps: Some(128),
+                channel_layout: Some("stereo".into()),
+            }),
+            format_bitrate_kbps: Some(2000),
+            screenshot_path: None,
+            screenshot_error_reason: None,
+            sample_clip: None,
+            profiled_bitrate_kbps: None,
+            bitrate_aborted_early: false,
+            frozen_video: false,
+            diagnostics_output: "combined tracks".into(),
+            input_error_reason: None,
+        };
+        for initial in [
+            None,
+            Some(ffmpeg::ProbeSnapshot {
+                track_presence: ffmpeg::StreamTrackPresence::default(),
+                video_info: None,
+                audio_info: None,
+                format_bitrate_kbps: None,
+                ffprobe_output: "no tracks".into(),
+            }),
+        ] {
+            let mut probe = initial;
+            let mut failure = Some("ffprobe timeout".into());
+            recover_probe_from_combined(&mut probe, &mut failure, &combined);
+            let snapshot = probe.unwrap();
+            assert!(failure.is_none());
+            assert_eq!(snapshot.video_info.unwrap().width, Some(1920));
+            assert_eq!(snapshot.audio_info.unwrap().codec, "AAC");
+            assert_eq!(snapshot.format_bitrate_kbps, Some(2000));
+            assert_eq!(snapshot.ffprobe_output, "combined tracks");
+        }
+        let mut probe = Some(ffmpeg::ProbeSnapshot {
+            track_presence: ffmpeg::StreamTrackPresence {
+                has_audio: true,
+                has_video: false,
+            },
+            video_info: None,
+            audio_info: Some(ffmpeg::AudioInfo {
+                codec: "EAC3".into(),
+                bitrate_kbps: Some(384),
+                channel_layout: Some("5.1".into()),
+            }),
+            format_bitrate_kbps: Some(384),
+            ffprobe_output: "richer ffprobe snapshot".into(),
+        });
+        let mut failure = None;
+        recover_probe_from_combined(&mut probe, &mut failure, &combined);
+        let snapshot = probe.unwrap();
+        assert!(!snapshot.track_presence.has_video);
+        assert_eq!(snapshot.audio_info.unwrap().codec, "EAC3");
+        assert_eq!(snapshot.ffprobe_output, "richer ffprobe snapshot");
+
+        let mut no_tracks = combined;
+        no_tracks.track_presence = ffmpeg::StreamTrackPresence::default();
+        let mut probe = None;
+        let mut failure = Some("ffprobe timeout".into());
+        recover_probe_from_combined(&mut probe, &mut failure, &no_tracks);
+        assert!(probe.is_none());
+        assert_eq!(failure.as_deref(), Some("ffprobe timeout"));
+    }
 
     fn dispatch_row(index: usize, account: Option<(i64, usize)>) -> Channel {
         Channel {

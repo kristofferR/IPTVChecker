@@ -734,7 +734,6 @@ static OUTPUT_RESERVATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// on drop unless [`Self::keep`] is called after validation succeeds.
 struct ReservedOutputPath {
     path: PathBuf,
-    reserved: bool,
     keep: bool,
 }
 
@@ -744,13 +743,9 @@ impl ReservedOutputPath {
     }
 
     fn has_written_output(&self) -> bool {
-        if self.reserved {
-            std::fs::metadata(&self.path)
-                .map(|meta| meta.len() > 0)
-                .unwrap_or(false)
-        } else {
-            self.path.exists()
-        }
+        std::fs::metadata(&self.path)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
     }
 
     fn keep(&mut self) {
@@ -760,7 +755,7 @@ impl ReservedOutputPath {
 
 impl Drop for ReservedOutputPath {
     fn drop(&mut self) {
-        if self.reserved && !self.keep {
+        if !self.keep {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -778,45 +773,27 @@ fn try_reserve_output_path(candidate: &Path) -> Result<bool, std::io::Error> {
     }
 }
 
-fn reserve_unique_output_path(output_dir: &Path, stem: &str, ext: &str) -> ReservedOutputPath {
+fn reserve_unique_output_path(
+    output_dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> std::io::Result<ReservedOutputPath> {
     let base = output_base(stem);
     let initial = output_dir.join(format!("{base}.{ext}"));
-    match try_reserve_output_path(&initial) {
-        Ok(true) => {
-            return ReservedOutputPath {
-                path: initial,
-                reserved: true,
-                keep: false,
-            };
-        }
-        Ok(false) => {}
-        Err(_) => {
-            return ReservedOutputPath {
-                path: initial,
-                reserved: false,
-                keep: true,
-            };
-        }
+    if try_reserve_output_path(&initial)? {
+        return Ok(ReservedOutputPath {
+            path: initial,
+            keep: false,
+        });
     }
 
     for n in 2..=9_999usize {
         let candidate = output_dir.join(format!("{}.{ext}", suffixed_output_base(&base, n)));
-        match try_reserve_output_path(&candidate) {
-            Ok(true) => {
-                return ReservedOutputPath {
-                    path: candidate,
-                    reserved: true,
-                    keep: false,
-                };
-            }
-            Ok(false) => continue,
-            Err(_) => {
-                return ReservedOutputPath {
-                    path: candidate,
-                    reserved: false,
-                    keep: true,
-                };
-            }
+        if try_reserve_output_path(&candidate)? {
+            return Ok(ReservedOutputPath {
+                path: candidate,
+                keep: false,
+            });
         }
     }
 
@@ -828,30 +805,18 @@ fn reserve_unique_output_path(output_dir: &Path, stem: &str, ext: &str) -> Reser
     for _ in 0..64 {
         let seq = OUTPUT_RESERVATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let candidate = output_dir.join(format!("{base}-{ts}-{pid}-{seq}.{ext}"));
-        match try_reserve_output_path(&candidate) {
-            Ok(true) => {
-                return ReservedOutputPath {
-                    path: candidate,
-                    reserved: true,
-                    keep: false,
-                };
-            }
-            Ok(false) => continue,
-            Err(_) => {
-                return ReservedOutputPath {
-                    path: candidate,
-                    reserved: false,
-                    keep: true,
-                };
-            }
+        if try_reserve_output_path(&candidate)? {
+            return Ok(ReservedOutputPath {
+                path: candidate,
+                keep: false,
+            });
         }
     }
 
-    ReservedOutputPath {
-        path: output_dir.join(format!("{base}-{ts}-{pid}.{ext}")),
-        reserved: false,
-        keep: true,
-    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "No unused capture output path is available",
+    ))
 }
 
 #[cfg(test)]
@@ -1611,7 +1576,9 @@ async fn capture_screenshot_with_format_using_binary(
     cancel: &CancellationToken,
 ) -> Result<String, AppError> {
     let mut reserved_output =
-        reserve_unique_output_path(Path::new(output_dir), file_name, format.extension());
+        reserve_unique_output_path(Path::new(output_dir), file_name, format.extension()).map_err(
+            |error| AppError::Other(format!("Failed to reserve screenshot output: {error}")),
+        )?;
     let output_str = reserved_output.path().to_string_lossy().to_string();
     let timeout_duration = std::time::Duration::from_secs(15);
 
@@ -1640,7 +1607,6 @@ async fn capture_screenshot_with_format_using_binary(
 
     if reserved_output.has_written_output() {
         if let Err(error) = validate_captured_screenshot(reserved_output.path(), format) {
-            let _ = std::fs::remove_file(reserved_output.path());
             log::warn!(
                 "Screenshot capture produced invalid output for {} - {}",
                 file_name,
@@ -1830,11 +1796,11 @@ fn validate_sample_clip(path: &Path, format: SampleClipFormat) -> Result<(), Str
 /// which webviews can preview inline. Keeps the `.ts` when the remux fails.
 async fn finalize_sample_clip(
     resolved_bin: String,
-    ts_path: &Path,
+    mut ts_reserved: ReservedOutputPath,
     cancel: &CancellationToken,
 ) -> Result<SampleClip, AppError> {
+    let ts_path = ts_reserved.path();
     if let Err(error) = validate_sample_clip(ts_path, SampleClipFormat::Ts) {
-        let _ = std::fs::remove_file(ts_path);
         return Err(AppError::Other(format!("invalid sample clip - {}", error)));
     }
 
@@ -1843,9 +1809,25 @@ async fn finalize_sample_clip(
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_default();
-    let mut mp4_reserved =
-        reserve_unique_output_path(parent, &stem, SampleClipFormat::Mp4.extension());
     let ts_str = ts_path.to_string_lossy().to_string();
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let mut mp4_reserved =
+        match reserve_unique_output_path(parent, &stem, SampleClipFormat::Mp4.extension()) {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                log::debug!(
+                    "Sample clip MP4 reservation failed, keeping MPEG-TS ({})",
+                    error
+                );
+                ts_reserved.keep();
+                return Ok(SampleClip {
+                    path: ts_str,
+                    format: SampleClipFormat::Ts,
+                });
+            }
+        };
     let mp4_str = mp4_reserved.path().to_string_lossy().to_string();
     let args = [
         "-hide_banner",
@@ -1877,8 +1859,6 @@ async fn finalize_sample_clip(
     .await;
     let remux_error = match remux {
         Err(AppError::Cancelled) => {
-            let _ = std::fs::remove_file(mp4_reserved.path());
-            let _ = std::fs::remove_file(ts_path);
             return Err(AppError::Cancelled);
         }
         Ok(output) if output.success => {
@@ -1891,14 +1871,13 @@ async fn finalize_sample_clip(
     match remux_error {
         None => {
             mp4_reserved.keep();
-            let _ = std::fs::remove_file(ts_path);
             Ok(SampleClip {
                 path: mp4_str,
                 format: SampleClipFormat::Mp4,
             })
         }
         Some(reason) => {
-            let _ = std::fs::remove_file(mp4_reserved.path());
+            ts_reserved.keep();
             log::debug!("Sample clip MP4 remux failed, keeping MPEG-TS ({})", reason);
             Ok(SampleClip {
                 path: ts_str,
@@ -1917,11 +1896,11 @@ async fn capture_sample_clip_using_binary(
     duration_secs: u32,
     cancel: &CancellationToken,
 ) -> Result<SampleClip, AppError> {
-    let mut ts_reserved = reserve_unique_output_path(
+    let ts_reserved = reserve_unique_output_path(
         Path::new(output_dir),
         file_name,
         SampleClipFormat::Ts.extension(),
-    );
+    )?;
     let ts_str = ts_reserved.path().to_string_lossy().to_string();
     let duration = duration_secs.to_string();
     let mut args = vec![
@@ -1949,10 +1928,7 @@ async fn capture_sample_clip_using_binary(
     )
     .await
     {
-        Err(AppError::Cancelled) => {
-            let _ = std::fs::remove_file(ts_reserved.path());
-            return Err(AppError::Cancelled);
-        }
+        Err(AppError::Cancelled) => return Err(AppError::Cancelled),
         Err(AppError::FfmpegNotAvailable) => return Err(AppError::FfmpegNotAvailable),
         Err(error) => Some(error.to_string()),
         Ok(output) if !output.success => {
@@ -1961,11 +1937,8 @@ async fn capture_sample_clip_using_binary(
         Ok(_) => None,
     };
 
-    match finalize_sample_clip(resolved_bin, ts_reserved.path(), cancel).await {
-        Ok(clip) => {
-            ts_reserved.keep();
-            Ok(clip)
-        }
+    match finalize_sample_clip(resolved_bin, ts_reserved, cancel).await {
+        Ok(clip) => Ok(clip),
         Err(AppError::Other(reason)) => {
             let reason = capture_error.unwrap_or(reason);
             log::warn!("Sample clip capture failed for {} - {}", file_name, reason);
@@ -2443,32 +2416,48 @@ async fn run_combined_diagnostics_using_binary(
     };
     let sample_secs_str = sample_secs.to_string();
     let freeze_filter = freeze_detect_filter(sample_secs);
+    let sample_clip_reserved = sample_clip_secs.and_then(|_| {
+        match reserve_unique_output_path(
+            Path::new(output_dir),
+            file_name,
+            SampleClipFormat::Ts.extension(),
+        ) {
+            Ok(reserved) => Some(reserved),
+            Err(error) => {
+                log::debug!(
+                    "Combined diagnostics: sample clip reservation failed ({})",
+                    error
+                );
+                None
+            }
+        }
+    });
+    // Failed reservations do not contribute an output or a profiling duration.
+    let sample_clip_secs = sample_clip_reserved.as_ref().and(sample_clip_secs);
     let clip_secs_str = sample_clip_secs.map(|secs| secs.to_string());
     if let Some(secs) = sample_clip_secs {
         timeout_duration = timeout_duration
             .max(std::time::Duration::from_secs(u64::from(secs)) + SAMPLE_CLIP_OPEN_GRACE);
     }
-    let mut sample_clip_reserved = sample_clip_secs.map(|_| {
-        reserve_unique_output_path(
-            Path::new(output_dir),
-            file_name,
-            SampleClipFormat::Ts.extension(),
-        )
-    });
     let sample_clip_str = sample_clip_reserved
         .as_ref()
         .map(|reserved| reserved.path().to_string_lossy().to_string());
 
-    // Reserve a unique screenshot destination atomically so concurrent scans
-    // into the same directory never overwrite each other's output.
-    let mut screenshot_reserved = if want_screenshot {
-        Some(reserve_unique_output_path(
+    // A failed artifact reservation must not expose an unowned path to ffmpeg.
+    let (mut screenshot_reserved, screenshot_reservation_error) = if want_screenshot {
+        match reserve_unique_output_path(
             Path::new(output_dir),
             file_name,
             screenshot_format.extension(),
-        ))
+        ) {
+            Ok(reserved) => (Some(reserved), None),
+            Err(error) => (
+                None,
+                Some(format!("Failed to reserve screenshot output: {error}")),
+            ),
+        }
     } else {
-        None
+        (None, None)
     };
     let screenshot_str = screenshot_reserved
         .as_ref()
@@ -2542,9 +2531,6 @@ async fn run_combined_diagnostics_using_binary(
             let _ = child.kill().await;
             let _ = child.wait().await;
             stderr_reader.abort();
-            if let Some(reserved) = &sample_clip_reserved {
-                let _ = std::fs::remove_file(reserved.path());
-            }
             return Err(AppError::Cancelled);
         }
         _ = tokio::time::sleep(timeout_duration) => {
@@ -2657,7 +2643,6 @@ async fn run_combined_diagnostics_using_binary(
                     (Some(saved), None)
                 }
                 Err(error) => {
-                    let _ = std::fs::remove_file(path);
                     log::warn!("Combined diagnostics: invalid screenshot - {}", error);
                     (None, Some(format!("invalid screenshot output - {}", error)))
                 }
@@ -2684,16 +2669,13 @@ async fn run_combined_diagnostics_using_binary(
             (None, Some(reason))
         }
     } else {
-        (None, None)
+        (None, screenshot_reservation_error)
     };
 
-    let sample_clip = match sample_clip_reserved.as_mut() {
+    let sample_clip = match sample_clip_reserved {
         Some(reserved) => {
-            match finalize_sample_clip(resolved_bin.clone(), reserved.path(), cancel).await {
-                Ok(clip) => {
-                    reserved.keep();
-                    Some(clip)
-                }
+            match finalize_sample_clip(resolved_bin.clone(), reserved, cancel).await {
+                Ok(clip) => Some(clip),
                 Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                 Err(error) => {
                     log::debug!("Combined diagnostics: no sample clip ({})", error);
@@ -3218,6 +3200,7 @@ for arg in "$@"; do
       *.ts) {{ printf 'G'; head -c 9000 /dev/zero; }} > "$arg" ;;
       *.mp4) {mp4_behavior} ;;
       *.webp) printf 'RIFF\000\000\000\000WEBP' > "$arg" ;;
+      *.png) printf '\211PNG\r\n\032\n\000\000\000\rIHDR' > "$arg" ;;
     esac
   fi
   prev="$arg"
@@ -3306,6 +3289,147 @@ exit 0
         assert!(!test_dir.join("1-Channel.mp4").exists());
 
         std::fs::remove_dir_all(&test_dir).expect("temp dir should be removable");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sample_clip_keeps_ts_when_mp4_reservation_fails() {
+        let dir = temp_dir("iptv-checker-clip-reserve-error");
+        // Exercise Linux's 255-byte NAME_MAX below the 120-character stem cap.
+        // Character-count filesystems need not reject the longer extension.
+        let stem = "界".repeat(84);
+        let reserved = super::reserve_unique_output_path(&dir, &stem, "ts").unwrap();
+        let ts_path = reserved.path().to_path_buf();
+        let mut media = vec![0; 9001];
+        media[0] = b'G';
+        std::fs::write(&ts_path, &media).unwrap();
+        let binary = write_fake_media_ffmpeg(&dir, MP4_REMUX_OK);
+
+        let clip = super::finalize_sample_clip(binary.clone(), reserved, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(clip.format, SampleClipFormat::Ts);
+        assert_eq!(Path::new(&clip.path), ts_path);
+        assert_eq!(std::fs::read(&ts_path).unwrap(), media);
+        assert!(
+            !Path::new(&format!("{binary}.args")).exists(),
+            "unreserved MP4 is never passed to ffmpeg"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn webp_reservation_failure_allows_fresh_png_capture() {
+        let dir = temp_dir("iptv-checker-webp-reserve-error");
+        let stem = format!("{}aa", "界".repeat(83));
+        let binary = write_fake_media_ffmpeg(&dir, MP4_REMUX_OK);
+        let cancel = CancellationToken::new();
+        let error = capture_screenshot_with_format_using_binary(
+            binary.clone(),
+            "https://example.com/live.ts",
+            &dir.to_string_lossy(),
+            &stem,
+            "UnitTest",
+            ScreenshotFormat::Webp,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, AppError::Other(ref reason) if should_retry_screenshot_as_png(Some(reason))),
+            "reservation errors must reach the standalone PNG fallback"
+        );
+        assert!(!Path::new(&format!("{binary}.args")).exists());
+
+        let png = capture_screenshot_with_format_using_binary(
+            binary.clone(),
+            "https://example.com/live.ts",
+            &dir.to_string_lossy(),
+            &stem,
+            "UnitTest",
+            ScreenshotFormat::Png,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        validate_captured_screenshot(Path::new(&png), ScreenshotFormat::Png).unwrap();
+        let args = std::fs::read_to_string(format!("{binary}.args")).unwrap();
+        assert!(args.contains(&png));
+        assert!(!args.contains(".webp"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_reservations_never_reach_capture_output_arguments() {
+        let dir = temp_dir("iptv-checker-reserve-failure");
+        let blocked_dir = dir.join("existing-capture");
+        std::fs::write(&blocked_dir, b"previous capture").unwrap();
+        let output_dir = blocked_dir.to_string_lossy();
+        let binary = write_fake_media_ffmpeg(&dir, MP4_REMUX_OK);
+        let cancel = CancellationToken::new();
+        assert!(super::reserve_unique_output_path(&blocked_dir, "channel", "webp").is_err());
+        assert!(
+            capture_screenshot_with_format_using_binary(
+                binary.clone(),
+                "https://example.com/live.ts",
+                &output_dir,
+                "channel",
+                "UnitTest",
+                ScreenshotFormat::Webp,
+                &cancel,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            capture_sample_clip_using_binary(
+                binary.clone(),
+                "https://example.com/live.ts",
+                &output_dir,
+                "channel",
+                "UnitTest",
+                5,
+                &cancel,
+            )
+            .await
+            .is_err()
+        );
+        assert!(!Path::new(&format!("{binary}.args")).exists());
+
+        let diag = run_combined_diagnostics_using_binary(
+            binary.clone(),
+            "https://example.com/live.ts",
+            "UnitTest",
+            &output_dir,
+            "channel",
+            ScreenshotFormat::Webp,
+            true,
+            Some(5),
+            false,
+            15.0,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let args = std::fs::read_to_string(format!("{binary}.args")).unwrap();
+        assert!(
+            !args.contains(output_dir.as_ref()),
+            "failed paths never become outputs"
+        );
+        assert!(args.contains("-frames:v 1 -f null -"));
+        assert!(diag.track_presence.has_video, "metadata remains available");
+        assert!(diag.sample_clip.is_none());
+        assert!(diag.screenshot_path.is_none());
+        assert!(
+            diag.screenshot_error_reason
+                .unwrap()
+                .contains("reserve screenshot")
+        );
+        assert_eq!(std::fs::read(&blocked_dir).unwrap(), b"previous capture");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -3901,8 +4025,8 @@ frame=  100 fps= 25 q=-0.0 size=N/A time=00:00:04.00 bitrate=N/A speed=1.0x
     #[test]
     fn reserve_unique_output_path_prevents_concurrent_collisions_and_cleans_unkept_files() {
         let dir = temp_dir("iptv-checker-reserve-output");
-        let mut first = super::reserve_unique_output_path(&dir, "1-Channel", "webp");
-        let second = super::reserve_unique_output_path(&dir, "1-Channel", "webp");
+        let mut first = super::reserve_unique_output_path(&dir, "1-Channel", "webp").unwrap();
+        let second = super::reserve_unique_output_path(&dir, "1-Channel", "webp").unwrap();
 
         assert_ne!(
             first.path(),
