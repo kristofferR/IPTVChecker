@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use url::Url;
@@ -5,6 +7,40 @@ use url::Url;
 use crate::error::AppError;
 use crate::models::channel::ChannelStatus;
 use crate::models::scan::RetryBackoff;
+
+const MAX_CACHED_PROXY_CLIENTS: usize = 64;
+
+static PROXY_CLIENT_CACHE: OnceLock<Mutex<HashMap<(String, u64), reqwest::Client>>> =
+    OnceLock::new();
+
+fn cached_proxy_client(proxy: &str, timeout: f64) -> Option<reqwest::Client> {
+    let timeout_ms = (timeout.max(0.1) * 1000.0).round() as u64;
+    let key = (proxy.to_string(), timeout_ms);
+    let cache = PROXY_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(client) = guard.get(&key)
+    {
+        return Some(client.clone());
+    }
+
+    let proxy_url = reqwest::Proxy::all(proxy).ok()?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy_url)
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs_f64(timeout))
+        .build()
+        .ok()?;
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_PROXY_CLIENTS {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Some(client)
+}
 
 fn is_valid_proxy_entry(candidate: &str) -> bool {
     let parsed = match Url::parse(candidate) {
@@ -132,19 +168,8 @@ async fn test_with_proxy_cancellable(
         return false;
     }
 
-    let proxy_url = match reqwest::Proxy::all(proxy) {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-
-    let client = match reqwest::Client::builder()
-        .proxy(proxy_url)
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs_f64(timeout))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
+    let Some(client) = cached_proxy_client(proxy, timeout) else {
+        return false;
     };
 
     let outcome = crate::engine::checker::check_channel_status_with_debug(
@@ -166,33 +191,36 @@ fn proxy_confirms_access(status: ChannelStatus) -> bool {
     matches!(status, ChannelStatus::Alive | ChannelStatus::Drm)
 }
 
-/// Confirm geoblock by testing with up to 3 random proxies.
+/// Each proxy tests the same stream under the row's single connection permit.
 pub async fn confirm_geoblock(
     url: &str,
     proxy_list: &[String],
     timeout: f64,
     cancel: &tokio_util::sync::CancellationToken,
-) -> crate::models::channel::ChannelStatus {
+) -> ChannelStatus {
     use rand::seq::IndexedRandom;
 
+    if cancel.is_cancelled() || proxy_list.is_empty() {
+        return ChannelStatus::GeoblockedUnconfirmed;
+    }
+
     // Collect sample before any await to avoid Send issues with rng
-    let sample: Vec<String> = {
+    let sample: Vec<_> = {
         let mut rng = rand::rng();
         let sample_count = std::cmp::min(3, proxy_list.len());
-        proxy_list.sample(&mut rng, sample_count).cloned().collect()
+        proxy_list.sample(&mut rng, sample_count).collect()
     };
 
-    for proxy in &sample {
+    for proxy in sample {
         if cancel.is_cancelled() {
             break;
         }
-        log::debug!("Testing geoblock via proxy: {}", proxy);
         if test_with_proxy_cancellable(url, proxy, timeout, 3, cancel).await {
-            return crate::models::channel::ChannelStatus::GeoblockedConfirmed;
+            return ChannelStatus::GeoblockedConfirmed;
         }
     }
 
-    crate::models::channel::ChannelStatus::GeoblockedUnconfirmed
+    ChannelStatus::GeoblockedUnconfirmed
 }
 
 #[cfg(test)]
@@ -214,6 +242,33 @@ mod tests {
         assert!(proxy_confirms_access(ChannelStatus::Alive));
         assert!(proxy_confirms_access(ChannelStatus::Drm));
         assert!(!proxy_confirms_access(ChannelStatus::Placeholder));
+    }
+
+    #[tokio::test]
+    async fn geoblock_holds_one_connection_until_cancelled() {
+        use tokio::time::{Duration, timeout};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxies = vec![format!("http://{}", listener.local_addr().unwrap()); 3];
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stalled_proxy = async {
+            let (_connection, _) = listener.accept().await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err(),
+                "another proxy connected while the first request was pending"
+            );
+            cancel.cancel();
+        };
+        let check =
+            super::confirm_geoblock("http://stream.example.invalid/live", &proxies, 5.0, &cancel);
+        let (status, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(check, stalled_proxy)
+        })
+        .await
+        .expect("cancellation should stop the pending check");
+        assert_eq!(status, ChannelStatus::GeoblockedUnconfirmed);
     }
 
     #[test]
