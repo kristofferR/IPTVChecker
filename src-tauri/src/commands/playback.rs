@@ -22,6 +22,8 @@ pub async fn start_local_playback(
     }
     let state = window.state::<Arc<AppState>>();
     let cancel = CancellationToken::new();
+    let reservation = state.reserve_backend_playback();
+    let finished = reservation.finished.clone();
     state
         .local_playback
         .lock()
@@ -32,48 +34,85 @@ pub async fn start_local_playback(
                 request_id: request_id.clone(),
                 cancel: cancel.clone(),
                 proxy: None,
+                finished: finished.clone(),
             },
         );
 
-    let result =
-        cast_proxy::start_local_playback(window.app_handle().clone(), url, cancel.clone()).await;
-    let mut sessions = state
-        .local_playback
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(session) = sessions
-        .get_mut(window.label())
-        .filter(|s| s.request_id == request_id)
-    else {
-        return Err(AppError::Other("Playback cancelled".into()));
-    };
-    match result {
-        Ok(proxy) if !cancel.is_cancelled() => {
-            let url = proxy.url.clone();
-            session.proxy = Some(proxy);
-            Ok(url)
+    reservation.ready().await;
+    let result = cast_proxy::start_local_playback(
+        window.app_handle().clone(),
+        url,
+        cancel.clone(),
+        reservation,
+    )
+    .await;
+    let outcome = {
+        let mut sessions = state
+            .local_playback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sessions
+            .get_mut(window.label())
+            .filter(|s| s.request_id == request_id)
+        {
+            Some(session) => match result {
+                Ok(proxy) if !cancel.is_cancelled() => {
+                    let url = proxy.url.clone();
+                    session.proxy = Some(proxy);
+                    Ok(url)
+                }
+                result => Err(result
+                    .err()
+                    .unwrap_or_else(|| AppError::Other("Playback cancelled".into()))),
+            },
+            None => Err(AppError::Other("Playback cancelled".into())),
         }
-        result => {
+    };
+    if outcome.is_err() {
+        cancel.cancel();
+        finished.cancelled().await;
+        let mut sessions = state
+            .local_playback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions
+            .get(window.label())
+            .is_some_and(|s| s.request_id == request_id)
+        {
             sessions.remove(window.label());
-            Err(result
-                .err()
-                .unwrap_or_else(|| AppError::Other("Playback cancelled".into())))
         }
     }
+    outcome
 }
 
 #[tauri::command]
 pub async fn stop_local_playback(window: tauri::WebviewWindow, request_id: String) {
     let state = window.state::<Arc<AppState>>();
-    let mut sessions = state
-        .local_playback
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if sessions
-        .get(window.label())
-        .is_some_and(|s| s.request_id == request_id)
-    {
-        sessions.remove(window.label());
+    let finished = {
+        let sessions = state
+            .local_playback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions
+            .get(window.label())
+            .filter(|session| session.request_id == request_id)
+            .map(|session| {
+                session.cancel.cancel();
+                session.finished.clone()
+            })
+    };
+    if let Some(finished) = finished {
+        finished.cancelled().await;
+        let mut sessions = state
+            .local_playback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions
+            .get(window.label())
+            .is_some_and(|s| s.request_id == request_id)
+        {
+            sessions.remove(window.label());
+        }
     }
 }
 

@@ -46,7 +46,7 @@ use crate::engine::proxy_common::{ReadCappedError, parse_byte_range, read_capped
 use crate::engine::stream_proxy::redact_url;
 use crate::error::AppError;
 use crate::models::chromecast::CastStreamKind;
-use crate::state::AppState;
+use crate::state::{AppState, BackendPlaybackReservation};
 
 const CAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CAST_READ_TIMEOUT: Duration = Duration::from_secs(20);
@@ -174,6 +174,7 @@ pub async fn start(
         is_finite,
         false,
         CancellationToken::new(),
+        None,
     )
     .await
 }
@@ -184,6 +185,7 @@ pub async fn start_local_playback(
     app: AppHandle,
     upstream_url: String,
     cancel: CancellationToken,
+    reservation: BackendPlaybackReservation,
 ) -> Result<CastProxyHandle, AppError> {
     start_proxy(
         app,
@@ -192,6 +194,7 @@ pub async fn start_local_playback(
         true,
         true,
         cancel,
+        Some(reservation),
     )
     .await
 }
@@ -203,6 +206,7 @@ async fn start_proxy(
     is_finite: bool,
     local_playback: bool,
     cancel: CancellationToken,
+    reservation: Option<BackendPlaybackReservation>,
 ) -> Result<CastProxyHandle, AppError> {
     let token = generate_token();
     let lan_ip = if local_playback {
@@ -259,6 +263,7 @@ async fn start_proxy(
             client.clone(),
             is_finite,
             local_playback,
+            reservation,
         )
         .await?;
         (
@@ -450,9 +455,9 @@ async fn start_remux(
     client: Arc<reqwest::Client>,
     is_finite: bool,
     local_playback: bool,
+    reservation: Option<BackendPlaybackReservation>,
 ) -> Result<RemuxStartInfo, AppError> {
     let tmpdir = std::env::temp_dir().join(format!("iptv-cast-{token}"));
-    std::fs::create_dir_all(&tmpdir).map_err(AppError::Io)?;
 
     let (user_agent, accept_invalid_certs) = {
         let state = app.state::<Arc<AppState>>();
@@ -633,6 +638,10 @@ async fn start_remux(
         manifest_path.display()
     );
 
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    std::fs::create_dir_all(&tmpdir).map_err(AppError::Io)?;
     let mut child = cmd.spawn().map_err(|err| {
         AppError::Other(format!(
             "Failed to spawn ffmpeg for cast remux ({ffmpeg_bin}): {err}"
@@ -689,7 +698,8 @@ async fn start_remux(
     let upstream_for_worker = upstream_url.clone();
     let remux_state_for_worker = remux_state.clone();
     let stderr_tail_for_worker = stderr_tail.clone();
-    tokio::spawn(async move {
+    let worker = tokio::spawn(async move {
+        let _reservation = reservation;
         tokio::select! {
             status = child.wait() => {
                 match status {
@@ -746,6 +756,7 @@ async fn start_remux(
     .await
     {
         cancel.cancel();
+        let _ = worker.await;
         return Err(err);
     }
 

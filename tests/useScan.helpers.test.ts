@@ -65,6 +65,25 @@ function buildResult(index: number, overrides: Partial<ChannelResult> = {}): Cha
 }
 
 describe("useScan sparse result collections", () => {
+  it("preserves a published thumbnail on scan flush but prefers a new scan image", () => {
+    const previous = buildResultCollections([buildResult(1, { screenshot_path: "playback.png" })]);
+    const scanned = buildResult(1, { status: "alive", screenshot_error_reason: "No frame" });
+    const retained = applyResultUpdates(previous, [scanned], true);
+    expect(resultAtIndex(retained, 1)).toMatchObject({
+      status: "alive",
+      screenshot_path: "playback.png",
+      screenshot_error_reason: null,
+    });
+    const fresh = { ...scanned, screenshot_path: "scan.png", screenshot_error_reason: null };
+    expect(resultAtIndex(applyResultUpdates(retained, [fresh], true), 1)).toBe(fresh);
+    const replacedChannel = { ...scanned, url: "https://example.com/other.ts" };
+    expect(
+      resultAtIndex(applyResultUpdates(previous, [replacedChannel], true), 1)?.screenshot_path,
+    ).toBeNull();
+    // An explicit non-scan update can still clear an image.
+    expect(resultAtIndex(applyResultUpdates(previous, [scanned]), 1)?.screenshot_path).toBeNull();
+  });
+
   it("updates sparse lookup entries without requiring dense arrays", () => {
     const initialA = buildResult(8);
     const initialB = buildResult(107, { status: "alive" });

@@ -633,6 +633,10 @@ export function useLazyPlayback(
       activeChannelIndex: isPendingSwitch
         ? pendingStart.channelIndex
         : (livePlayer?.activeChannelIndex ?? null),
+      // Unknown until the runtime starts the new stream, so a frame of the
+      // previous one is never captured for the pending channel.
+      activeChannelUrl: isPendingSwitch ? null : (livePlayer?.activeChannelUrl ?? null),
+      activeSourceKey: isPendingSwitch ? null : (livePlayer?.activeSourceKey ?? null),
       videoElement: livePlayer?.videoElement ?? null,
       streamMetadata: isPendingSwitch ? null : (livePlayer?.streamMetadata ?? null),
       archiveSession: livePlayer?.archiveSession ?? null,

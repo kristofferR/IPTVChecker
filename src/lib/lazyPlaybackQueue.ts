@@ -19,6 +19,8 @@ export interface LazyStreamPlayerController {
   recoveryAttempt: number | null;
   recoveryMessage: string | null;
   activeChannelIndex: number | null;
+  activeChannelUrl: string | null;
+  activeSourceKey: string | null;
   videoElement: HTMLVideoElement | null;
   streamMetadata: StreamMetadata | null;
   archiveSession: ArchiveSession | null;

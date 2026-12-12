@@ -201,6 +201,131 @@ pub fn build_streaming_proxy_url(port: u16, original: &str) -> String {
     )
 }
 
+/// A screenshot owns its proxy connection. Joining it closes the upstream even
+/// when the provider has stopped sending bytes and ffmpeg has already exited.
+pub struct CaptureProxy {
+    pub url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CaptureProxy {
+    pub async fn close(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for CaptureProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub async fn start_capture_proxy(
+    host: &dyn EngineHost,
+    upstream: &str,
+) -> std::io::Result<CaptureProxy> {
+    use futures::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = build_streaming_proxy_url(listener.local_addr()?.port(), upstream);
+    let upstream = upstream.to_owned();
+    let (user_agent, accept_invalid_certs) = {
+        let settings = host.app_state().settings.lock().await;
+        (settings.user_agent.clone(), settings.accept_invalid_certs)
+    };
+    let task = tokio::spawn(async move {
+        // No detached reader or per-connection tasks: dropping this task drops
+        // every request/body it owns.
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(Some(head)) =
+                crate::engine::proxy_common::read_http_request_head(&mut socket, 8192).await
+            else {
+                continue;
+            };
+            let request = parse_stream_request(&String::from_utf8_lossy(&head), &STREAM_KEY);
+            if !request.is_some_and(|request| request.trusted && request.url == upstream) {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let (mut incoming, mut outgoing) = socket.split();
+            let forward = async {
+                let response = async {
+                    let rules = SystemProxyRules::from_system();
+                    let (allow_private, grant) =
+                        classify_proxy_request(&upstream, Some(STREAM_KEY.as_str()), &rules, false)
+                            .await?;
+                    let mut clients =
+                        SessionProxyClients::new(accept_invalid_certs, allow_private)?;
+                    fetch_with_hop_validation_scoped(
+                        &upstream,
+                        allow_private,
+                        &rules,
+                        grant.as_ref(),
+                        true,
+                        |target, proxy, destination| {
+                            Ok(clients
+                                .client_for(proxy, destination)?
+                                .get(target)
+                                .header(USER_AGENT, &user_agent))
+                        },
+                    )
+                    .await
+                }
+                .await;
+                let Ok(response) = response else {
+                    let _ = outgoing
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("application/octet-stream");
+                let header = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    response.status()
+                );
+                if outgoing.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut body = response.bytes_stream();
+                while let Some(Ok(chunk)) = body.next().await {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if outgoing
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .await
+                        .is_err()
+                        || outgoing.write_all(&chunk).await.is_err()
+                        || outgoing.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = finish_chunked_stream(&mut outgoing).await;
+            };
+            // A probe/retry may close this socket before the upstream emits
+            // anything else. Free that connection before accepting its retry.
+            let mut byte = [0u8; 1];
+            tokio::select! {
+                _ = incoming.read(&mut byte) => {},
+                _ = forward => {},
+            }
+        }
+    });
+    Ok(CaptureProxy { url, task })
+}
+
 struct StreamingProxyAliveGuard {
     state: Arc<AppState>,
     port: u16,
@@ -2814,6 +2939,8 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                     .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
 
                 if request.remux {
+                    let reservation = state.reserve_backend_playback();
+                    reservation.ready().await;
                     let user_agent_text =
                         user_agent.to_str().unwrap_or("TiviMate/5.1.6 (Android 12)");
                     let child = match spawn_playback_remux(
@@ -2876,6 +3003,7 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                         telemetry.clone(),
                     )
                     .await;
+                    drop(reservation);
                     if let Some(telemetry) = &telemetry {
                         telemetry.outcome(forward.outcome);
                     }
@@ -3264,6 +3392,173 @@ fn parse_stream_request(request: &str, key: &str) -> Option<StreamRequest> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn proxy_remux_blocks_thumbnail_until_upstream_and_process_exit() {
+        use crate::engine::host::HeadlessHost;
+
+        let host = HeadlessHost::new(std::env::temp_dir(), Default::default(), |_, _| {});
+        if std::process::Command::new(resolve_binary(&host, "ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("Skipping remux lifecycle test: optional ffmpeg is unavailable");
+            return;
+        }
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = start_streaming_proxy(host.share()).await.unwrap();
+        let url = format!("http://{}/archive.ts", upstream.local_addr().unwrap());
+        let mut request = url::Url::parse(&format!("http://127.0.0.1:{port}/stream")).unwrap();
+        request.query_pairs_mut().extend_pairs([
+            ("url", url.as_str()),
+            ("remux", "1"),
+            ("key", STREAM_KEY.as_str()),
+        ]);
+        let response = reqwest::Client::new()
+            .get(request)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let (mut provider, _) = tokio::time::timeout(Duration::from_secs(5), upstream.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        crate::engine::proxy_common::read_http_request_head(&mut provider, 8192)
+            .await
+            .unwrap();
+        drop(response);
+        host.app_state().clear_playback_capture_window("player");
+        assert!(
+            host.app_state()
+                .try_playback_capture("thumbnail")
+                .await
+                .is_none()
+        );
+        provider
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(provider);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if host
+                    .app_state()
+                    .try_playback_capture("thumbnail")
+                    .await
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("remux process should release its reservation after exit");
+    }
+
+    #[tokio::test]
+    async fn capture_proxy_preserves_redirected_manifest_content_type() {
+        use crate::engine::host::HeadlessHost;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://example.com/segment.ts\n#EXT-X-ENDLIST\n";
+        let server = tokio::spawn(async move {
+            for redirect in [true, false] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                crate::engine::proxy_common::read_http_request_head(&mut socket, 8192)
+                    .await
+                    .unwrap();
+                let response = if redirect {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{address}/live.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
+                        manifest.len()
+                    )
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let host = HeadlessHost::new(std::env::temp_dir(), Default::default(), |_, _| {});
+        let proxy = start_capture_proxy(&host, &format!("http://{address}/live.ts"))
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), reqwest::get(&proxy.url))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "application/vnd.apple.mpegurl"
+        );
+        assert_eq!(response.text().await.unwrap(), manifest);
+        proxy.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn capture_proxy_close_drops_stalled_upstreams_before_returning() {
+        use crate::engine::host::HeadlessHost;
+
+        for send_headers in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = format!("http://{}/live.ts", listener.local_addr().unwrap());
+            let (requested, request_seen) = tokio::sync::oneshot::channel();
+            let (responded, response_seen) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                crate::engine::proxy_common::read_http_request_head(&mut socket, 8192)
+                    .await
+                    .unwrap();
+                requested.send(()).unwrap();
+                if send_headers {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+                responded.send(()).unwrap();
+                let mut byte = [0u8; 1];
+                // The upstream sends no more data, so a detached reader would
+                // hold this connection until its 15-second timeout.
+                match socket.read(&mut byte).await {
+                    Ok(0) | Err(_) => {}
+                    other => panic!("expected upstream disconnect, got {other:?}"),
+                }
+            });
+            let host = HeadlessHost::new(std::env::temp_dir(), Default::default(), |_, _| {});
+            let proxy = start_capture_proxy(&host, &upstream).await.unwrap();
+            let url = proxy.url.clone();
+            let downstream = tokio::spawn(async move {
+                let result = reqwest::get(url).await;
+                if let Ok(response) = result {
+                    let _ = response.bytes().await;
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), request_seen)
+                .await
+                .unwrap()
+                .unwrap();
+            response_seen.await.unwrap();
+            proxy.close().await;
+            tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), downstream)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     fn run_timestamp_filter(inject: &str, format: &str) -> Option<std::process::Output> {
         let input_clock = "setts=pts=101+N+mod(N\\,3):dts=100+N:duration=1";
         let filter = format!(

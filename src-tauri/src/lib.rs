@@ -1172,6 +1172,9 @@ pub fn run() {
             commands::settings::check_ffmpeg_available,
             commands::settings::set_default_m3u8_file_association,
             commands::settings::read_screenshot,
+            commands::media::save_playback_screenshot,
+            commands::media::capture_playback_screenshot,
+            commands::media::cancel_playback_screenshot,
             commands::media::capture_sample_clip,
             commands::media::get_sample_clip_preview_url,
             commands::media::open_media_artifact,
@@ -1196,6 +1199,11 @@ pub fn run() {
             commands::server_test::test_xtream_servers,
         ])
         .on_page_load(|webview, payload| {
+            if payload.event() == PageLoadEvent::Started {
+                webview
+                    .state::<Arc<AppState>>()
+                    .clear_playback_capture_window(webview.window().label());
+            }
             if payload.event() != PageLoadEvent::Finished {
                 return;
             }
@@ -1215,6 +1223,9 @@ pub fn run() {
         .on_window_event(|_window, _event| {
             if matches!(_event, tauri::WindowEvent::Destroyed) {
                 clear_menu_window_state(_window.label());
+                _window
+                    .state::<Arc<AppState>>()
+                    .clear_playback_capture_window(_window.label());
                 _window
                     .state::<Arc<AppState>>()
                     .local_playback

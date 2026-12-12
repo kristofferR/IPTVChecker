@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { UseChromecastResult } from "../hooks/useChromecast";
 import { t } from "../i18n";
 import { errorToString } from "../lib/errors";
@@ -6,6 +7,14 @@ import type { LazyStreamPlayerController } from "../lib/lazyPlaybackQueue";
 import { logger } from "../lib/logger";
 import { supportsPictureInPicture, togglePictureInPicture } from "../lib/pictureInPicture";
 import type { ArchivePlayOptions } from "../lib/playbackMeta";
+import {
+  cacheScreenshot,
+  clearScreenshotCache,
+  getCachedScreenshot,
+  invalidateScreenshot,
+  screenshotCacheRevision,
+  subscribeScreenshotCache,
+} from "../lib/screenshotCache";
 import { readScreenshot } from "../lib/tauri";
 import type { ChannelResult } from "../lib/types";
 import { selectResultByIndex, useAppStore } from "../store";
@@ -19,10 +28,6 @@ const selectLiveSelectedChannel = (state: AppStore): ChannelResult | null => {
   const selected = state.selectedChannel;
   return selected ? (selectResultByIndex(state, selected.index) ?? selected) : null;
 };
-
-// LRU-capped: entries are 50-200 KB base64 data URLs, and a long browsing
-// session would otherwise retain every screenshot ever viewed.
-const SCREENSHOT_CACHE_LIMIT = 50;
 
 interface SelectedChannelSidebarProps {
   sidebarWidth: number;
@@ -60,7 +65,10 @@ export default function SelectedChannelSidebar({
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
   const [screenshotLoading, setScreenshotLoading] = useState(false);
   const [screenshotLoadError, setScreenshotLoadError] = useState(false);
-  const screenshotCacheRef = useRef(new Map<string, string>());
+  const screenshotRevision = useSyncExternalStore(
+    subscribeScreenshotCache,
+    screenshotCacheRevision,
+  );
 
   const playbackVideoElement = streamPlayer.videoElement;
   const handlePip = useCallback(() => {
@@ -75,8 +83,32 @@ export default function SelectedChannelSidebar({
   }, [playbackVideoElement]);
 
   useEffect(() => {
-    screenshotCacheRef.current.clear();
+    clearScreenshotCache();
   }, [playlist]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const listener = listen<string>("playback-screenshot://saved", ({ payload }) => {
+      if (!disposed) invalidateScreenshot(payload);
+    });
+    void listener
+      .then((stop) => {
+        if (disposed) stop();
+        else {
+          unlisten = stop;
+          // A publication may have landed before listener registration completed.
+          clearScreenshotCache();
+          const path = selectLiveSelectedChannel(getStore())?.screenshot_path;
+          if (path) invalidateScreenshot(path);
+        }
+      })
+      .catch((error) => logger.warn("[Screenshot] Could not listen for saved frames:", error));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     const path = liveSelectedChannel?.screenshot_path?.trim() || null;
@@ -88,11 +120,8 @@ export default function SelectedChannelSidebar({
       return;
     }
 
-    const cached = screenshotCacheRef.current.get(path);
+    const cached = getCachedScreenshot(path);
     if (cached) {
-      // Re-insert to refresh recency (Map preserves insertion order).
-      screenshotCacheRef.current.delete(path);
-      screenshotCacheRef.current.set(path, cached);
       setScreenshotUrl(cached);
       setScreenshotLoading(false);
       setScreenshotLoadError(false);
@@ -104,14 +133,8 @@ export default function SelectedChannelSidebar({
     setScreenshotLoadError(false);
     readScreenshot(path)
       .then((dataUrl) => {
-        if (!stale) {
-          const cache = screenshotCacheRef.current;
-          while (cache.size >= SCREENSHOT_CACHE_LIMIT) {
-            const oldest = cache.keys().next().value;
-            if (oldest === undefined) break;
-            cache.delete(oldest);
-          }
-          cache.set(path, dataUrl);
+        if (!stale && screenshotCacheRevision() === screenshotRevision) {
+          cacheScreenshot(path, dataUrl);
           setScreenshotUrl(dataUrl);
           setScreenshotLoading(false);
           setScreenshotLoadError(false);
@@ -127,7 +150,7 @@ export default function SelectedChannelSidebar({
     return () => {
       stale = true;
     };
-  }, [liveSelectedChannel?.screenshot_path]);
+  }, [liveSelectedChannel?.screenshot_path, screenshotRevision]);
 
   if (!liveSelectedChannel) {
     return null;

@@ -84,11 +84,55 @@ pub struct LocalPlaybackState {
     pub request_id: String,
     pub cancel: CancellationToken,
     pub proxy: Option<CastProxyHandle>,
+    pub finished: CancellationToken,
 }
 
 impl Drop for LocalPlaybackState {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+#[derive(Default)]
+struct PlaybackScreenshots {
+    blocked_windows: HashSet<String>,
+    backend_users: usize,
+    active: Option<(String, CancellationToken, CancellationToken)>,
+}
+
+/// Owned by the provider worker, so closing/reloading a window cannot release
+/// the thumbnail gate before the worker has killed and reaped its child.
+pub struct BackendPlaybackReservation {
+    state: Arc<AppState>,
+    pub finished: CancellationToken,
+    capture_finished: Option<CancellationToken>,
+}
+
+impl BackendPlaybackReservation {
+    pub async fn ready(&self) {
+        if let Some(finished) = &self.capture_finished {
+            finished.cancelled().await;
+        }
+    }
+}
+
+impl Drop for BackendPlaybackReservation {
+    fn drop(&mut self) {
+        self.state.screenshots().backend_users -= 1;
+        self.finished.cancel();
+    }
+}
+
+pub struct PlaybackCapture<'a> {
+    state: &'a AppState,
+    pub cancel: CancellationToken,
+}
+
+impl Drop for PlaybackCapture<'_> {
+    fn drop(&mut self) {
+        if let Some((_, _, finished)) = self.state.screenshots().active.take() {
+            finished.cancel();
+        }
     }
 }
 
@@ -141,6 +185,7 @@ pub struct AppState {
     /// Held for a manual sample capture. Process-wide because every window
     /// shares the provider's connection limit and the output folder.
     pub sample_capture_lock: Mutex<()>,
+    playback_screenshots: std::sync::Mutex<PlaybackScreenshots>,
 }
 
 impl AppState {
@@ -158,6 +203,7 @@ impl AppState {
             theater_layouts: std::sync::Mutex::new(HashMap::new()),
             media_roots: std::sync::Mutex::new(HashSet::new()),
             sample_capture_lock: Mutex::new(()),
+            playback_screenshots: Default::default(),
             cast_lifecycle_lock: Mutex::new(()),
             window_scan_states: Mutex::new(HashMap::new()),
             quick_check_tokens: Mutex::new(HashMap::new()),
@@ -174,6 +220,86 @@ impl AppState {
             update_available: Mutex::new(None),
             update_check_wake: Notify::new(),
         })
+    }
+
+    fn screenshots(&self) -> std::sync::MutexGuard<'_, PlaybackScreenshots> {
+        self.playback_screenshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn reserve_backend_playback(self: &Arc<Self>) -> BackendPlaybackReservation {
+        let mut gate = self.screenshots();
+        gate.backend_users += 1;
+        let capture_finished = gate.active.as_ref().map(|(_, cancel, finished)| {
+            cancel.cancel();
+            finished.clone()
+        });
+        BackendPlaybackReservation {
+            state: self.clone(),
+            finished: CancellationToken::new(),
+            capture_finished,
+        }
+    }
+
+    pub async fn try_playback_capture(&self, window: &str) -> Option<PlaybackCapture<'_>> {
+        // Casts and manual captures can survive a webview reload, which clears
+        // that webview's reservations. Their backend lifetime still wins.
+        let _cast_lifecycle = self.cast_lifecycle_lock.try_lock().ok()?;
+        let cast = self.cast_state.try_lock().ok()?;
+        let _sample = self.sample_capture_lock.try_lock().ok()?;
+        if cast.session.is_some() {
+            return None;
+        }
+        let scans = self.window_scan_states.lock().await;
+        let mut gate = self.screenshots();
+        if !gate.blocked_windows.is_empty()
+            || gate.backend_users > 0
+            || gate.active.is_some()
+            || scans.values().any(|scan| scan.scanning)
+        {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        gate.active = Some((window.to_owned(), cancel.clone(), CancellationToken::new()));
+        Some(PlaybackCapture {
+            state: self,
+            cancel,
+        })
+    }
+
+    /// Reserve before signalling cancellation. The capture guard stays alive
+    /// through ffmpeg's kill and wait, including when several windows interrupt it.
+    pub async fn interrupt_playback_capture(&self, window: &str, reserve: bool) {
+        let finished = {
+            let mut gate = self.screenshots();
+            if reserve {
+                gate.blocked_windows.insert(window.to_owned());
+            }
+            let Some((owner, cancel, finished)) = &gate.active else {
+                return;
+            };
+            if !reserve && owner != window {
+                return;
+            }
+            cancel.cancel();
+            finished.clone()
+        };
+        finished.cancelled().await;
+    }
+
+    pub fn release_playback_capture_block(&self, window: &str) {
+        self.screenshots().blocked_windows.remove(window);
+    }
+
+    pub fn clear_playback_capture_window(&self, window: &str) {
+        let mut gate = self.screenshots();
+        gate.blocked_windows.remove(window);
+        if let Some((owner, cancel, _)) = &gate.active
+            && owner == window
+        {
+            cancel.cancel();
+        }
     }
 
     pub async fn with_window_scan_state<R>(
@@ -432,6 +558,127 @@ mod tests {
     use crate::models::playlist::PlaylistPreview;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn foreground_work_waits_for_capture_exit_and_blocks_other_windows() {
+        let state = AppState::new();
+        let capture = state.try_playback_capture("first").await.unwrap();
+        let interrupt = state.interrupt_playback_capture("second", true);
+        tokio::pin!(interrupt);
+        assert!(futures::poll!(&mut interrupt).is_pending());
+        assert!(capture.cancel.is_cancelled());
+        drop(capture);
+        interrupt.await;
+        assert!(state.try_playback_capture("first").await.is_none());
+        state.release_playback_capture_block("second");
+        assert!(state.try_playback_capture("first").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn backend_reservations_wait_for_thumbnail_and_survive_window_release() {
+        let state = Arc::new(AppState::new());
+        let capture = state
+            .try_playback_capture("thumbnail-window")
+            .await
+            .unwrap();
+        let recording = state.reserve_backend_playback();
+        {
+            let ready = recording.ready();
+            tokio::pin!(ready);
+            assert!(capture.cancel.is_cancelled());
+            assert!(futures::poll!(&mut ready).is_pending());
+            drop(capture);
+            ready.await;
+        }
+        let remux = state.reserve_backend_playback();
+        remux.ready().await;
+        let finished = remux.finished.clone();
+        state.clear_playback_capture_window("playback-window");
+        state.release_playback_capture_block("playback-window");
+        assert!(state.try_playback_capture("third-window").await.is_none());
+        drop(remux);
+        assert!(finished.is_cancelled());
+        assert!(state.try_playback_capture("third-window").await.is_none());
+        drop(recording);
+        assert!(state.try_playback_capture("third-window").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn stopped_local_session_keeps_gate_until_worker_finishes() {
+        let state = Arc::new(AppState::new());
+        let reservation = state.reserve_backend_playback();
+        let finished = reservation.finished.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let session = super::LocalPlaybackState {
+            request_id: "synthetic-remux".into(),
+            cancel: cancel.clone(),
+            proxy: None,
+            finished: finished.clone(),
+        };
+        let (exit, exited) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(async move {
+            let _reservation = reservation;
+            cancel.cancelled().await;
+            // Represents the worker's asynchronous kill and wait.
+            let _ = exited.await;
+        });
+        drop(session);
+        assert!(!finished.is_cancelled());
+        assert!(state.try_playback_capture("other-window").await.is_none());
+        exit.send(()).unwrap();
+        worker.await.unwrap();
+        finished.cancelled().await;
+        assert!(state.try_playback_capture("other-window").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn playback_capture_refuses_a_scan_in_another_window() {
+        let state = AppState::new();
+        state
+            .with_window_scan_state("second", |scan| scan.scanning = true)
+            .await;
+        assert!(state.try_playback_capture("first").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_releases_only_its_window_and_cancels_its_capture() {
+        let state = AppState::new();
+        state.interrupt_playback_capture("first", true).await;
+        state.interrupt_playback_capture("second", true).await;
+        state.clear_playback_capture_window("first");
+        assert!(state.try_playback_capture("first").await.is_none());
+        state.clear_playback_capture_window("second");
+        let capture = state.try_playback_capture("first").await.unwrap();
+        state.clear_playback_capture_window("second");
+        assert!(!capture.cancel.is_cancelled());
+        state.clear_playback_capture_window("first");
+        assert!(capture.cancel.is_cancelled());
+        // Reload cannot free an upstream connection before it actually closes.
+        assert!(state.try_playback_capture("second").await.is_none());
+        drop(capture);
+        assert!(state.try_playback_capture("second").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn backend_sample_capture_remains_protected_after_reload() {
+        let state = AppState::new();
+        let sample = state.sample_capture_lock.lock().await;
+        state.clear_playback_capture_window("first");
+        assert!(state.try_playback_capture("second").await.is_none());
+        drop(sample);
+        assert!(state.try_playback_capture("second").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn cast_start_and_swap_remain_protected_after_reload() {
+        let state = AppState::new();
+        let cast_transition = state.cast_lifecycle_lock.lock().await;
+        assert!(state.cast_state.lock().await.session.is_none());
+        state.clear_playback_capture_window("first");
+        assert!(state.try_playback_capture("second").await.is_none());
+        drop(cast_transition);
+        assert!(state.try_playback_capture("second").await.is_some());
+    }
 
     fn preview() -> PlaylistPreview {
         PlaylistPreview {
