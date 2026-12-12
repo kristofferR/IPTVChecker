@@ -13,7 +13,7 @@ import {
   useState,
 } from "react";
 import { setLiquidGlassEffect } from "tauri-plugin-liquid-glass-api";
-import { AppBanners } from "./components/AppBanners";
+import { AppBanners, CastSessionBanner } from "./components/AppBanners";
 import { channelTableLazy, dispatcharrTableLazy } from "./components/channelTableLoader";
 import { LazyFeature } from "./components/FeatureErrorBoundary";
 import { FilterBar } from "./components/FilterBar";
@@ -2122,6 +2122,10 @@ export default function App() {
           </div>
         )}
         <ScanPauseBanners />
+
+        {isCasting && (selectedChannelIndex === null || sidebarHidden) && (
+          <CastSessionBanner chromecast={chromecast} />
+        )}
 
         <AppBanners
           onInstallUpdate={installUpdate}

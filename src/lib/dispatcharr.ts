@@ -174,6 +174,13 @@ function extinfAttribute(extinfLine: string, key: string): string | null {
   return match ? match[1].replace(/\\(.)/g, "$1") : null;
 }
 
+/** Find candidates can belong to limited accounts absent from the loaded rows. */
+export function hasDispatcharrConnectionLimit(extinfLine: string): boolean {
+  const accountId = parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-account-id"));
+  const limit = parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-max-streams"));
+  return accountId !== null && limit !== null && limit > 0;
+}
+
 function parseDispatcharrIdsFallback(extinfLine: string): DispatcharrStreamRef | null {
   if (!extinfLine.includes("x-dispatcharr-stream-id")) return null;
   const channelId = parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-channel-id"));

@@ -1,9 +1,11 @@
-import { CircleAlert, Download, ExternalLink, Info, X } from "lucide-react";
+import { Cast, CircleAlert, Download, ExternalLink, Info, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import type { UseChromecastResult } from "../hooks/useChromecast";
 import { dismissUpdateNotice } from "../hooks/useUpdateCheck";
 import { formatCount, t } from "../i18n";
 import type { ArchiveDownload } from "../lib/archiveDownload";
 import { dispatcharrServerOfProxyPlaylist, hasDispatcharrSource } from "../lib/dispatcharrMeta";
+import { errorToString } from "../lib/errors";
 import { formatBytes, formatNumber } from "../lib/format";
 import { createRetryableLazy } from "../lib/lazyWithRetry";
 import { isScanActive } from "../lib/scanState";
@@ -21,6 +23,27 @@ import { LazyFeature } from "./FeatureErrorBoundary";
 
 // Non-reactive store access for writes inside callbacks/effects.
 const getStore = () => useAppStore.getState();
+
+/** Keep a surviving cast stoppable without selecting or redirecting a channel. */
+export function CastSessionBanner({ chromecast }: { chromecast: UseChromecastResult }) {
+  return (
+    <div className="flex items-center gap-2 px-4 py-2.5 bg-blue-500/10 border-b border-blue-500/20 text-blue-400 text-[13px]">
+      <Cast className="w-4 h-4 shrink-0" />
+      <span className="flex-1">{t("cast.casting")}</span>
+      <button
+        type="button"
+        onClick={() => {
+          void chromecast.stop().catch((error: unknown) => {
+            getStore().setMenuInfo(errorToString(error));
+          });
+        }}
+        className="rounded border border-blue-400/30 px-2.5 py-1 hover:bg-blue-500/15 transition-colors"
+      >
+        {t("cast.stopCasting")}
+      </button>
+    </div>
+  );
+}
 
 const dispatcharrProviderDownBannersLazy = createRetryableLazy(
   () => import("./DispatcharrProviderDownBanners"),

@@ -1,6 +1,8 @@
 import { describe, expect, mock, test } from "bun:test";
 import React, { act, StrictMode, useEffect, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
+import { CastSessionBanner } from "../src/components/AppBanners";
+import { DispatcharrFindPanel } from "../src/components/DispatcharrFindPanel";
 import { ExportMenu, shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
 import { LazyFeature } from "../src/components/FeatureErrorBoundary";
 import ToolbarFull, { preloadExportMenu } from "../src/components/ToolbarFull";
@@ -35,6 +37,7 @@ import {
 } from "../src/lib/dispatcharrMeta";
 import { hasPendingExternalLaunch, openExternalWithGuards } from "../src/lib/externalPlayback";
 import {
+  type ConnectionCastCheckOutcome,
   LazyCastActionQueue,
   LazyPlaybackCommandQueue,
   NativeCastReadinessController,
@@ -279,6 +282,216 @@ describe("playbackTelemetryBridge", () => {
     clearPlaybackTelemetry();
     expect(playbackTelemetry.exportRecords().sessions).toEqual([]);
   });
+});
+
+// Invoke a rendered button through React's props because the minimal DOM has no event dispatch.
+function clickButton(container: Node, label: string): void {
+  const visit = (node: Node): boolean => {
+    if (node.nodeName === "BUTTON" && node.textContent === label) {
+      const key = Object.keys(node).find((key) => key.startsWith("__reactProps$"));
+      const props = key
+        ? (node as unknown as Record<string, { onClick?: () => void; disabled?: boolean }>)[key]
+        : undefined;
+      if (props?.onClick) {
+        expect(props.disabled).not.toBe(true);
+        props.onClick();
+        return true;
+      }
+    }
+    return Array.from(node.childNodes).some(visit);
+  };
+  expect(visit(container)).toBe(true);
+}
+
+function changeAccount(container: Node, value: string): void {
+  const visit = (node: Node): boolean => {
+    if (node.nodeName === "SELECT") {
+      const key = Object.keys(node).find((key) => key.startsWith("__reactProps$"));
+      const props = key
+        ? (
+            node as unknown as Record<
+              string,
+              {
+                "aria-label"?: string;
+                onChange: (event: { target: { value: string } }) => void;
+              }
+            >
+          )[key]
+        : undefined;
+      if (props?.["aria-label"] === t("dispatcharr.find.accountLabel")) {
+        props.onChange({ target: { value } });
+        return true;
+      }
+    }
+    return Array.from(node.childNodes).some(visit);
+  };
+  expect(visit(container)).toBe(true);
+}
+
+test("a surviving cast can be stopped without selecting a channel", async () => {
+  await withMinimalDom(async (container) => {
+    const previous = useAppStore.getState();
+    const root = createRoot(container);
+    const stop = mock(async () => {});
+    try {
+      useAppStore.setState({ selectedChannel: null, sidebarHidden: true });
+      await act(async () => {
+        root.render(
+          React.createElement(CastSessionBanner, {
+            chromecast: {
+              devices: [],
+              discovering: false,
+              session: null,
+              error: null,
+              refreshDevices: async () => {},
+              cast: async () => {},
+              stop,
+            },
+          }),
+        );
+      });
+      await act(async () => clickButton(container, t("cast.stopCasting")));
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().selectedChannel).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      useAppStore.setState(previous);
+    }
+  });
+});
+
+test("Find streams checks native casts and rejects stale or newly busy probe requests", async () => {
+  for (const scenario of [
+    "active",
+    "ready",
+    "source",
+    "target",
+    "busy",
+    "unknown",
+    "candidate",
+    "unlimited",
+    "mixed-filtered",
+    "mixed-running",
+  ] as const) {
+    await withMinimalDom(async (container) => {
+      const previous = useAppStore.getState();
+      const root = createRoot(container);
+      const status = makeDeferred<ConnectionCastCheckOutcome>();
+      const probeDone = makeDeferred<void>();
+      const mixed = scenario === "mixed-filtered" || scenario === "mixed-running";
+      const check = mock(() => status.promise);
+      const row = makeChannel(
+        1,
+        '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="1",Test',
+      );
+      const candidate = makeChannel(
+        2,
+        scenario === "candidate" || mixed
+          ? '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="2" x-dispatcharr-account="Limited" x-dispatcharr-account-id="20" x-dispatcharr-max-streams="1",Test'
+          : "#EXTINF:-1,Test",
+      );
+      const calls: string[] = [];
+      const win = window as unknown as Record<string, unknown>;
+      const internals = win.__TAURI_INTERNALS__;
+      const eventInternals = win.__TAURI_EVENT_PLUGIN_INTERNALS__;
+      win.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+      win.__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string) => {
+          calls.push(cmd);
+          if (cmd === "dispatcharr_find_streams") {
+            const found = [
+              {
+                channel: candidate,
+                stream_id: 2,
+                epg: false,
+                similarity: 100,
+                other_country: null,
+              },
+            ];
+            if (mixed)
+              found.push({
+                ...found[0],
+                stream_id: 3,
+                channel: makeChannel(
+                  3,
+                  '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="3" x-dispatcharr-account="Unlimited",Test',
+                ),
+              });
+            return found;
+          }
+          if (cmd === "dispatcharr_probe_streams" && scenario === "mixed-running")
+            return probeDone.promise;
+          return null;
+        },
+        transformCallback: () => 0,
+      };
+      try {
+        useAppStore.setState({
+          playlist: {
+            file_path: "/tmp/test.m3u",
+            source_identity: "test-source",
+            channels: [row],
+            dispatcharr_connection: { server: "https://example.com", username: "test" },
+            dispatcharr_limited_accounts:
+              !mixed && scenario !== "candidate" && scenario !== "unlimited",
+          } as unknown as PlaylistPreview,
+          resultChunks: [[row]],
+          dispatcharrOrders: {},
+          dispatcharrFind: { channelId: 10, queue: false },
+          scanState: "idle",
+          playIntentActive: false,
+          castActive: false,
+          externalPlaybackActive: false,
+          externalLaunchPendingCount: 0,
+          checkNativeCastActiveForConnection: check,
+        });
+        await act(async () => root.render(React.createElement(DispatcharrFindPanel)));
+        if (scenario === "mixed-filtered")
+          await act(async () => {
+            useAppStore.setState({ playIntentActive: true });
+            changeAccount(container, "Unlimited");
+          });
+        await act(async () =>
+          clickButton(
+            container,
+            t("dispatcharr.find.scanCount", { count: scenario === "mixed-running" ? 2 : 1 }),
+          ),
+        );
+        const unrestricted = scenario === "unlimited" || scenario === "mixed-filtered";
+        expect(check).toHaveBeenCalledTimes(unrestricted ? 0 : 1);
+        if (!unrestricted) expect(calls).not.toContain("dispatcharr_probe_streams");
+        await act(async () => {
+          if (scenario === "source")
+            useAppStore.setState({
+              playlistSourceGeneration: previous.playlistSourceGeneration + 1,
+            });
+          if (scenario === "target") useAppStore.getState().setDispatcharrFind(null);
+          if (scenario === "busy") useAppStore.setState({ externalLaunchPendingCount: 1 });
+          status.resolve(
+            scenario === "active" || scenario === "candidate"
+              ? { kind: "active" }
+              : scenario === "unknown"
+                ? { kind: "unknown", error: new Error("Unavailable") }
+                : { kind: "ready" },
+          );
+        });
+        expect(calls.filter((cmd) => cmd === "dispatcharr_probe_streams")).toHaveLength(
+          scenario === "ready" || unrestricted || scenario === "mixed-running" ? 1 : 0,
+        );
+        if (scenario === "mixed-running") {
+          await act(async () => changeAccount(container, "Unlimited"));
+          await act(async () => useAppStore.setState({ playIntentActive: true }));
+          expect(calls).toContain("cancel_quick_check");
+          await act(async () => probeDone.resolve());
+        } else expect(calls).not.toContain("cancel_quick_check");
+      } finally {
+        await act(async () => root.unmount());
+        useAppStore.setState(previous);
+        win.__TAURI_INTERNALS__ = internals;
+        win.__TAURI_EVENT_PLUGIN_INTERNALS__ = eventInternals;
+      }
+    });
+  }
 });
 
 describe("LazyPlaybackCommandQueue", () => {
