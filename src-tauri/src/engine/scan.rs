@@ -1551,9 +1551,15 @@ async fn wait_if_paused_fast(
     }
 }
 
+/// Stop the scope's scan and drop its log. The window resets this whenever it
+/// loads a playlist, so a later scan of selected rows never carries over
+/// entries from rows the table no longer shows.
 pub(crate) async fn reset_scan_state(state: &AppState, scan_scope: &str) {
     cancel_scan_token(state, scan_scope).await;
     clear_pre_spawn_scan_state(state, scan_scope).await;
+    state
+        .with_window_scan_state(scan_scope, |scan_state| scan_state.scan_log = None)
+        .await;
 }
 
 async fn clear_pre_spawn_scan_state(state: &AppState, scan_scope: &str) {
@@ -3132,9 +3138,9 @@ fn redact_urls_in_text_owned(text: String) -> String {
     }
 }
 
-/// Store the finished scan's debug log on the window scan state. Redaction
-/// runs on a blocking thread before acquiring `window_scan_states` so the
-/// async runtime and state mutex are never stalled on large scans.
+/// Store the finished scan's debug log on the window scan state, together
+/// with the entries it carried over (already redacted) from earlier scans.
+/// Redaction and sorting run on a blocking thread before acquiring the state mutex.
 async fn store_scan_log(
     state: &Arc<AppState>,
     scan_scope: &str,
@@ -3143,15 +3149,19 @@ async fn store_scan_log(
     started_at_epoch_ms: u64,
     summary: ScanSummary,
     channel_logs: Vec<ChannelDebugLog>,
+    carried_channel_logs: Vec<ChannelDebugLog>,
 ) {
     let run_id = run_id.to_string();
     let playlist_path = config.file_path.clone();
     let source_identity = config.source_identity.clone();
-    let redacted_channels = tokio::task::spawn_blocking(move || {
-        channel_logs
+    let channels = tokio::task::spawn_blocking(move || {
+        let mut channels: Vec<ChannelDebugLog> = channel_logs
             .into_iter()
             .map(redact_channel_debug_log)
-            .collect::<Vec<_>>()
+            .chain(carried_channel_logs)
+            .collect();
+        channels.sort_by_key(|entry| entry.channel_index);
+        channels
     })
     .await
     .unwrap_or_default();
@@ -3165,7 +3175,7 @@ async fn store_scan_log(
                 started_at_epoch_ms,
                 finished_at_epoch_ms,
                 summary,
-                channels: redacted_channels,
+                channels,
             });
         })
         .await;
@@ -3180,6 +3190,7 @@ async fn finish_empty_scan(
     run_id: &str,
     scan_started_at_epoch_ms: u64,
     config: &ScanConfig,
+    carried_channel_logs: Vec<ChannelDebugLog>,
 ) -> ScanOutcome {
     let summary = ScanSummary {
         total: 0,
@@ -3205,6 +3216,7 @@ async fn finish_empty_scan(
         scan_started_at_epoch_ms,
         summary.clone(),
         Vec::new(),
+        carried_channel_logs,
     )
     .await;
     host.emit(
@@ -3596,6 +3608,7 @@ async fn execute_scan_run(
     config: ScanConfig,
     cancel_token: CancellationToken,
     resume: bool,
+    carried_channel_logs: Vec<ChannelDebugLog>,
 ) -> Result<ScanOutcome, AppError> {
     log::info!(
         "Starting scan {} for scope '{}': {} (concurrency: {}, retries: {}, retry_backoff: {:?})",
@@ -3645,6 +3658,7 @@ async fn execute_scan_run(
             &run_id,
             scan_started_at_epoch_ms,
             &config,
+            carried_channel_logs,
         )
         .await);
     }
@@ -4050,6 +4064,7 @@ async fn execute_scan_run(
         sweepable_clips_dir,
         checkpoint.as_ref(),
         completed_scan,
+        carried_channel_logs,
     )
     .await)
 }
@@ -4067,6 +4082,7 @@ async fn finish_scan(
     sweepable_clips_dir: Option<String>,
     checkpoint: Option<&CheckpointFiles>,
     mut completed_scan: CompletedScanData,
+    carried_channel_logs: Vec<ChannelDebugLog>,
 ) -> ScanOutcome {
     if !cancel_token.is_cancelled()
         && let Some(dir) = sweepable_clips_dir
@@ -4144,8 +4160,6 @@ async fn finish_scan(
 
     log_scan_summary("completed", run_id, scan_started_at_epoch_ms, &summary);
 
-    let mut channel_logs = completed_scan.channel_logs;
-    channel_logs.sort_by_key(|entry| entry.channel_index);
     store_scan_log(
         state,
         scan_scope,
@@ -4153,7 +4167,8 @@ async fn finish_scan(
         config,
         scan_started_at_epoch_ms,
         summary.clone(),
-        channel_logs,
+        completed_scan.channel_logs,
+        carried_channel_logs,
     )
     .await;
 
@@ -4193,6 +4208,7 @@ pub struct PendingScan {
     config: ScanConfig,
     cancel: CancellationToken,
     resume: bool,
+    carried_channel_logs: Vec<ChannelDebugLog>,
 }
 
 /// Validate `config` and claim `scope` (a window's label, or the CLI's) for a
@@ -4207,17 +4223,18 @@ pub async fn begin_scan(
     let run_id = next_scan_run_id();
     let started_at_epoch_ms = now_epoch_ms();
 
-    state
-        .with_window_scan_state(scope, |scan_state| -> Result<(), AppError> {
+    let previous_log = state
+        .with_window_scan_state(scope, |scan_state| -> Result<_, AppError> {
             try_mark_scan_started(&mut scan_state.scanning)?;
             scan_state.paused = false;
             scan_state.cancel_token = Some(cancel.clone());
             scan_state.current_run_id = Some(run_id.clone());
-            scan_state.scan_log = None;
             scan_state.pause_notify.notify_waiters();
-            Ok(())
+            // No log until this run finishes, so none is exported mid-scan.
+            Ok(scan_state.scan_log.take())
         })
         .await?;
+    let carried_channel_logs = carried_channel_logs(previous_log, &config);
 
     Ok(PendingScan {
         scope: scope.to_string(),
@@ -4226,7 +4243,32 @@ pub async fn begin_scan(
         config,
         cancel,
         resume: true,
+        carried_channel_logs,
     })
+}
+
+/// Entries a new scan keeps from the scope's previous log. A scan of
+/// selected rows leaves the other rows' results in the table, so it keeps
+/// their entries too and a scoped export still finds them. Any other scan
+/// starts the log over, as it does the table.
+fn carried_channel_logs(
+    previous_log: Option<ScanDebugLog>,
+    config: &ScanConfig,
+) -> Vec<ChannelDebugLog> {
+    let (Some(previous_log), Some(selected)) = (previous_log, &config.selected_indices) else {
+        return Vec::new();
+    };
+    if previous_log.playlist_path != config.file_path
+        || previous_log.source_identity != config.source_identity
+    {
+        return Vec::new();
+    }
+    let rescanned: HashSet<usize> = selected.iter().copied().collect();
+    previous_log
+        .channels
+        .into_iter()
+        .filter(|channel| !rescanned.contains(&channel.channel_index))
+        .collect()
 }
 
 impl PendingScan {
@@ -4260,6 +4302,7 @@ impl PendingScan {
             self.config,
             self.cancel,
             self.resume,
+            self.carried_channel_logs,
         )
         .await;
         if let Err(error) = &outcome {
@@ -4420,7 +4463,8 @@ mod tests {
             sample_clip_duration_secs: 5,
             client_capabilities: None,
         };
-        let _ = finish_empty_scan(&host, &state, "test-scope", "run-1", 0, &config).await;
+        let _ =
+            finish_empty_scan(&host, &state, "test-scope", "run-1", 0, &config, Vec::new()).await;
         assert!(
             saw_log_on_complete.load(Ordering::SeqCst),
             "scan_log must be stored before scan://complete is emitted"
@@ -4975,6 +5019,100 @@ mod tests {
         assert!(token.is_cancelled());
     }
 
+    fn logged_scan(playlist_path: &str, channel_indices: &[usize]) -> ScanDebugLog {
+        ScanDebugLog {
+            run_id: "scan-run-earlier".to_string(),
+            playlist_path: playlist_path.to_string(),
+            source_identity: None,
+            started_at_epoch_ms: 0,
+            finished_at_epoch_ms: 0,
+            summary: ScanSummary {
+                total: channel_indices.len(),
+                alive: 0,
+                dead: 0,
+                placeholder: 0,
+                geoblocked: 0,
+                drm: 0,
+                low_framerate: 0,
+                mislabeled: 0,
+                playlist_score: None,
+            },
+            channels: channel_indices
+                .iter()
+                .map(|&channel_index| ChannelDebugLog {
+                    channel_index,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_of_selected_rows_keeps_the_other_rows_log_entries() {
+        let state = AppState::new();
+        let config = ScanConfig {
+            selected_indices: Some(vec![1]),
+            ..crate::models::scan::tests::valid_config()
+        };
+        state
+            .with_window_scan_state("main", |scan_state| {
+                scan_state.scan_log = Some(logged_scan(&config.file_path, &[0, 1, 2]));
+            })
+            .await;
+
+        let pending = begin_scan(&state, "main", config.clone()).await.unwrap();
+        state
+            .with_window_scan_state("main", |scan_state| assert!(scan_state.scan_log.is_none()))
+            .await;
+        let rescanned = ChannelDebugLog {
+            channel_index: 1,
+            final_verdict: "alive".to_string(),
+            ..Default::default()
+        };
+        store_scan_log(
+            &state,
+            "main",
+            &pending.run_id,
+            &config,
+            0,
+            logged_scan(&config.file_path, &[1]).summary,
+            vec![rescanned],
+            pending.carried_channel_logs,
+        )
+        .await;
+
+        let channels = state
+            .with_window_scan_state("main", |scan_state| scan_state.scan_log.clone())
+            .await
+            .unwrap()
+            .channels;
+        let logged: Vec<(usize, &str)> = channels
+            .iter()
+            .map(|channel| (channel.channel_index, channel.final_verdict.as_str()))
+            .collect();
+        assert_eq!(logged, vec![(0, ""), (1, "alive"), (2, "")]);
+    }
+
+    #[test]
+    fn only_a_scan_of_selected_rows_in_the_same_source_carries_entries() {
+        let config = crate::models::scan::tests::valid_config();
+        let earlier = || Some(logged_scan(&config.file_path, &[0, 1]));
+        let selected = ScanConfig {
+            selected_indices: Some(vec![0]),
+            ..config.clone()
+        };
+
+        assert!(carried_channel_logs(earlier(), &config).is_empty());
+        let other_source = ScanConfig {
+            file_path: "/tmp/other.m3u8".to_string(),
+            ..selected.clone()
+        };
+        assert!(carried_channel_logs(earlier(), &other_source).is_empty());
+        let carried = carried_channel_logs(earlier(), &selected);
+        assert_eq!(carried.len(), 1);
+        assert_eq!(carried[0].channel_index, 1);
+    }
+
     #[tokio::test]
     async fn reset_scan_state_cancels_token_and_clears_flag() {
         let state = AppState::new();
@@ -4988,6 +5126,7 @@ mod tests {
                 scan_state.scanning = true;
                 scan_state.paused = true;
                 scan_state.current_run_id = Some("scan-run-test".to_string());
+                scan_state.scan_log = Some(logged_scan("/tmp/test.m3u8", &[0]));
             })
             .await;
         state
@@ -5005,6 +5144,7 @@ mod tests {
                 assert!(!scan_state.scanning);
                 assert!(!scan_state.paused);
                 assert!(scan_state.current_run_id.is_none());
+                assert!(scan_state.scan_log.is_none());
             })
             .await;
         state
