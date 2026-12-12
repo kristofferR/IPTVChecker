@@ -140,12 +140,18 @@ export function ensureEpgLoaded(): Promise<void> {
     if (getEpgLoadRequest().key !== key) epgLoad = null;
     return epgLoad;
   }
+  // A superseded load hands its waiters to the replacement, so no guide row
+  // queries programmes before the load that answers it has finished.
+  function replacement(): Promise<void> {
+    if (epgLoad && epgLoad.promise !== promise) return epgLoad.promise;
+    throw new Error("EPG load cancelled");
+  }
   const promise: Promise<void> = pendingEpgCancel.then(() => {
-    if (!currentLoad()) return;
+    if (!currentLoad()) return replacement();
     return loadEpg(sources, tvgIds).then(
       (summary) => {
         const request = currentLoad();
-        if (!request) return;
+        if (!request) return replacement();
         request.summary = summary;
         request.loadedAt = Date.now();
         useAppStore.getState().setEpgLoadSummary(summary);
@@ -164,7 +170,7 @@ export function ensureEpgLoaded(): Promise<void> {
         }
       },
       (error) => {
-        if (!currentLoad()) return;
+        if (!currentLoad()) return replacement();
         epgLoad = null;
         logger.warn("[EPG] Load failed:", error);
         throw error;

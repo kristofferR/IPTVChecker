@@ -201,6 +201,8 @@ const GuideRow = memo(function GuideRow({
   onContextMenu,
 }: GuideRowProps) {
   const [programmes, setProgrammes] = useState<EpgProgramme[] | null>(null);
+  const playlist = useAppStore((state) => state.playlist);
+  const epgScopeVersion = useAppStore((state) => state.epgScopeVersion);
   const epgSources = useAppStore(
     (state) =>
       state.playlist?.epg_sources_by_playlist[result.playlist] ??
@@ -222,7 +224,7 @@ const GuideRow = memo(function GuideRow({
     return () => {
       stale = true;
     };
-  }, [result.playlist, result.tvg_id, epgSourceKey, spanFrom, spanTo]);
+  }, [result.playlist, result.tvg_id, epgSourceKey, playlist, epgScopeVersion, spanFrom, spanTo]);
 
   const programmeIndex = useMemo(
     () => (programmes ? indexGuideProgrammes(programmes) : null),

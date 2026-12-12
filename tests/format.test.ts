@@ -1,6 +1,11 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { chunksFromFlat } from "../src/hooks/useScan.helpers";
-import { cancelEpgLoads, ensureEpgLoaded, getEpgLoadRequest } from "../src/lib/epgLoader";
+import {
+  cancelEpgLoads,
+  ensureEpgLoaded,
+  fetchGuideProgrammes,
+  getEpgLoadRequest,
+} from "../src/lib/epgLoader";
 import { getExtinfAttribute } from "../src/lib/extinf";
 import {
   codecRank,
@@ -268,10 +273,19 @@ describe("EPG load lifetime", () => {
       const replacement = ensureEpgLoaded();
       await Promise.resolve();
       expect(load).toHaveBeenCalledTimes(2);
+      // Waiters on the cancelled load (such as guide rows) must not run
+      // before the replacement has loaded the guide they will query.
+      let cancelledSettled = false;
+      void cancelled.then(() => {
+        cancelledSettled = true;
+      });
       first.reject(new Error("cancelled"));
-      await cancelled;
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      expect(cancelledSettled).toBe(false);
       second.resolve(summary);
       await replacement;
+      await cancelled;
+      expect(cancelledSettled).toBe(true);
       expect(useAppStore.getState().epgLoadSummary).toBe(summary);
       expect(ensureEpgLoaded()).toBe(replacement);
     } finally {
@@ -291,7 +305,7 @@ describe("EPG load lifetime", () => {
         resultChunks: chunksFromFlat([makeResult({ tvg_id: "different" })]),
         resultCount: 1,
       });
-      await skipped;
+      await expect(skipped).rejects.toThrow("EPG load cancelled");
       expect(load).not.toHaveBeenCalled();
       useAppStore.setState({ resultChunks: [], resultCount: 0 });
       await ensureEpgLoaded();
@@ -299,6 +313,32 @@ describe("EPG load lifetime", () => {
     } finally {
       await cancelEpgLoads();
       load.mockRestore();
+      useAppStore.setState(previous);
+    }
+  });
+
+  it("does not query or cache programmes when cancellation precedes replacement registration", async () => {
+    const previous = useAppStore.getState();
+    const first = Promise.withResolvers<EpgLoadSummary>();
+    const load = spyOn(tauri, "loadEpg")
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValue(summary);
+    const programmes = spyOn(tauri, "getEpgProgrammes").mockResolvedValue([]);
+    try {
+      const result = makeResult({ tvg_id: "incoming-channel" });
+      const outgoing = fetchGuideProgrammes(result, 0, 3600);
+      await Promise.resolve();
+      await cancelEpgLoads();
+      first.reject(new Error("cancelled"));
+      expect(await outgoing).toEqual([]);
+      expect(programmes).not.toHaveBeenCalled();
+      await fetchGuideProgrammes(result, 0, 3600);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(programmes).toHaveBeenCalledTimes(1);
+    } finally {
+      await cancelEpgLoads();
+      load.mockRestore();
+      programmes.mockRestore();
       useAppStore.setState(previous);
     }
   });
