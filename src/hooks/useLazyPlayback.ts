@@ -253,6 +253,8 @@ export function useLazyPlayback(
       const capturedGen = initialState.playlistSourceGeneration;
       const capturedEpoch = sourceEpochRef.current;
       const capturedToken = ++playActionTokenRef.current;
+      // Claiming a new start supersedes queued playback even while cast readiness waits.
+      playbackQueueRef.current?.cancelPendingStarts();
       // If playback was explicitly requested while a scan was already active
       // (e.g., user confirmed "Proceed" in the scan-interference dialog), allow
       // that exact scan run while still cancelling if a *new* scan starts.

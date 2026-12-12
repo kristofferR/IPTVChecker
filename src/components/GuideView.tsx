@@ -488,6 +488,7 @@ export function GuideView({
   const [testOutcome, setTestOutcome] = useState<ArchiveProbeOutcome | null>(null);
   const [testing, setTesting] = useState(false);
   const testRequestRef = useRef(0);
+  const downloadRequestRef = useRef(0);
   const selectionRef = useRef<GuideSelection | null>(null);
 
   useLayoutEffect(() => {
@@ -497,6 +498,7 @@ export function GuideView({
     setTestOutcome(null);
     return () => {
       testRequestRef.current += 1;
+      downloadRequestRef.current += 1;
     };
   }, [playlist]);
 
@@ -1067,9 +1069,14 @@ export function GuideView({
                 const target = menu.selection;
                 setMenu(null);
                 const initial = useAppStore.getState();
+                const request = ++downloadRequestRef.current;
                 if (isSingleConnectionPlaylist(initial.playlist)) {
-                  const ready = await checkArchiveCast(initial);
-                  if (!archiveRequestIsCurrent(initial)) return;
+                  const ready = await checkArchiveCast(
+                    initial,
+                    () => request === downloadRequestRef.current,
+                  );
+                  if (request !== downloadRequestRef.current || !archiveRequestIsCurrent(initial))
+                    return;
                   if (!ready) return;
                 }
                 if (providerBusy()) {

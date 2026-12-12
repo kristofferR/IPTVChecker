@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { getLoadedDispatcharrModule } from "../lib/dispatcharrMeta";
 import { useAppStore } from "../store";
 
 /**
@@ -13,7 +14,19 @@ export function usePlaybackAutoStop(
 ): void {
   useEffect(() => {
     if (playbackChannelIndex === null) return;
-    if (selectedChannelIndex === null || selectedChannelIndex !== playbackChannelIndex) {
+    const state = useAppStore.getState();
+    const view = getLoadedDispatcharrModule()?.getDispatcharrView(
+      state.resultChunks,
+      state.dispatcharrOrders,
+    );
+    // Guide can play a channel's catch-up stream while its primary stays selected.
+    const selectedPrimary =
+      selectedChannelIndex === null
+        ? null
+        : (view?.byStreamIndex.get(selectedChannelIndex)?.primary.index ?? selectedChannelIndex);
+    const playbackPrimary =
+      view?.byStreamIndex.get(playbackChannelIndex)?.primary.index ?? playbackChannelIndex;
+    if (selectedPrimary === null || selectedPrimary !== playbackPrimary) {
       useAppStore.getState().setPlayIntentActive(false);
       stopStream();
     }

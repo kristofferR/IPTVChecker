@@ -113,15 +113,24 @@ interface VerifyRequest {
   mode: ArchiveVerifyMode;
   expectedGeneration: number;
   expectedScanToken: number;
+  expectedSourceGeneration: number;
   /** Order used to resolve the targets, including on retry. */
   dispatcharrOrders: DispatcharrOrders;
+  playlist: ReturnType<typeof useAppStore.getState>["playlist"];
 }
 
-async function runVerifyArchives(
+export async function runVerifyArchives(
   request: VerifyRequest,
 ): Promise<{ kind: "blocked" | "load"; message: string } | { kind: "stale" } | null> {
   try {
     const { archiveVerifyBlockedReason, verifyArchives } = await import("../lib/archiveVerifyRun");
+    const current = useAppStore.getState();
+    if (
+      current.playlist !== request.playlist ||
+      current.playlistSourceGeneration !== request.expectedSourceGeneration
+    ) {
+      return { kind: "stale" };
+    }
     const outcome = await verifyArchives(
       request.targets,
       request.mode,
@@ -514,12 +523,16 @@ const ToolbarFull = memo(function ToolbarFull({
       const latest = useAppStore.getState();
       if (
         latest.archiveProbeGeneration !== request.expectedGeneration ||
-        latest.scanRunToken !== request.expectedScanToken
+        latest.scanRunToken !== request.expectedScanToken ||
+        latest.playlistSourceGeneration !== request.expectedSourceGeneration
       ) {
         return;
       }
       if (failure.kind === "stale") {
-        if (latest.dispatcharrOrders !== request.dispatcharrOrders) {
+        if (
+          latest.dispatcharrOrders !== request.dispatcharrOrders ||
+          latest.playlist !== request.playlist
+        ) {
           setVerifyScope(request.scope);
           setVerifyScopeChanged(true);
           setVerifyMenuVisible(true);
@@ -542,7 +555,9 @@ const ToolbarFull = memo(function ToolbarFull({
       mode: verifyMode,
       expectedGeneration: archiveProbeGeneration,
       expectedScanToken: scanRunToken,
+      expectedSourceGeneration: playlistSourceGeneration,
       dispatcharrOrders,
+      playlist: useAppStore.getState().playlist,
     });
   };
 

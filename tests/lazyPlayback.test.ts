@@ -1,4 +1,5 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
+import { dirname, join, normalize } from "node:path";
 import React, { act, StrictMode, useEffect, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { CastSessionBanner } from "../src/components/AppBanners";
@@ -6,7 +7,7 @@ import { DispatcharrFindPanel } from "../src/components/DispatcharrFindPanel";
 import { ExportMenu, shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
 import { LazyFeature } from "../src/components/FeatureErrorBoundary";
 import { SampleClipRow } from "../src/components/SampleClipRow";
-import ToolbarFull, { preloadExportMenu } from "../src/components/ToolbarFull";
+import ToolbarFull, { preloadExportMenu, runVerifyArchives } from "../src/components/ToolbarFull";
 import {
   type UseChromecastDeps,
   type UseChromecastResult,
@@ -481,6 +482,8 @@ test("Find streams checks native casts and rejects stale or newly busy probe req
         expect(calls.filter((cmd) => cmd === "dispatcharr_probe_streams")).toHaveLength(
           scenario === "ready" || unrestricted || scenario === "mixed-running" ? 1 : 0,
         );
+        if (scenario === "active" || scenario === "candidate")
+          expect(useAppStore.getState().menuInfo).toBe(t("dispatcharr.find.stopPlaybackFirst"));
         if (scenario === "mixed-running") {
           await act(async () => changeAccount(container, "Unlimited"));
           await act(async () => useAppStore.setState({ playIntentActive: true }));
@@ -3010,14 +3013,31 @@ test("idle channel table excludes Dispatcharr editing and cell code", async () =
     packages: "external",
     metafile: true,
   });
-  const inputs = build.metafile.outputs["./ChannelTable.js"].inputs;
-  expect(Object.keys(inputs)).toContain("src/components/ChannelRow.tsx");
+  const outputs = new Map(
+    Object.entries(build.metafile.outputs).map(([path, output]) => [normalize(path), output]),
+  );
+  const inputs = new Set<string>();
+  const visited = new Set<string>();
+  const pending = ["ChannelTable.js"];
+  while (pending.length > 0) {
+    const path = pending.pop()!;
+    if (visited.has(path)) continue;
+    visited.add(path);
+    const output = outputs.get(path);
+    expect(output).toBeDefined();
+    for (const input of Object.keys(output!.inputs)) inputs.add(input);
+    for (const edge of output!.imports) {
+      if (edge.kind === "import-statement" && !edge.external)
+        pending.push(normalize(join(dirname(path), edge.path)));
+    }
+  }
+  expect(inputs.has("src/components/ChannelRow.tsx")).toBe(true);
   for (const file of [
     "src/lib/dispatcharr.ts",
     "src/lib/dispatcharrEdits.ts",
     "src/components/DispatcharrCells.tsx",
   ]) {
-    expect(Object.keys(inputs)).not.toContain(file);
+    expect(inputs.has(file)).toBe(false);
   }
 });
 
@@ -3048,6 +3068,10 @@ test("a fresh open of the same source invalidates both queued and already render
 
 test("a queued File export uses the newly loaded Dispatcharr view before the menu consumes it", async () => {
   await withMinimalDom(async (container) => {
+    const realModule = await import("../src/lib/dispatcharr");
+    const loaded = makeDeferred<DispatcharrModule>();
+    const loader = spyOn(dispatcharrMeta, "loadDispatcharrModule").mockReturnValue(loaded.promise);
+    const cached = spyOn(dispatcharrMeta, "getLoadedDispatcharrModule").mockReturnValue(null);
     const previous = useAppStore.getState();
     const root = createRoot(container);
     const rows = [1, 2].map((id) =>
@@ -3104,8 +3128,12 @@ test("a queued File export uses the newly loaded Dispatcharr view before the men
           }),
         );
       });
+      expect(useAppStore.getState().menuExportRequest).not.toBeNull();
+      expect(exported).toEqual([]);
+      expect(loader).toHaveBeenCalled();
       await act(async () => {
-        await loadDispatcharrModule();
+        cached.mockReturnValue(realModule);
+        loaded.resolve(realModule);
       });
       expect(useAppStore.getState().menuExportRequest).toBeNull();
       expect(exported.map((items) => items.map((item) => item.index))).toEqual([[2]]);
@@ -3113,6 +3141,8 @@ test("a queued File export uses the newly loaded Dispatcharr view before the men
       await act(async () => root.unmount());
       useAppStore.setState(previous);
       win.__TAURI_INTERNALS__ = internals;
+      loader.mockRestore();
+      cached.mockRestore();
     }
   });
 });
@@ -3332,6 +3362,7 @@ test("a rejected Dispatcharr import from a replaced source stays silent", async 
 
 test("a scan interruption stays visible after the sample row is reset to pending", async () => {
   await withMinimalDom(async (container) => {
+    const previous = useAppStore.getState();
     const root = createRoot(container);
     const capture = makeDeferred<void>();
     const requestFrame = globalThis.requestAnimationFrame;
@@ -3350,7 +3381,10 @@ test("a scan interruption stays visible after the sample row is reset to pending
     try {
       await act(async () => render(false));
       await act(async () => clickButton(container, t("player.sample.capture", { duration: "5" })));
-      await act(async () => render(true));
+      await act(async () => {
+        useAppStore.setState({ scanRunToken: previous.scanRunToken + 1 });
+        render(true);
+      });
       await act(async () => capture.reject(new Error(t("toolbar.verify.busyScanning"))));
       expect(container.textContent).toContain(t("toolbar.verify.busyScanning"));
       expect(container.textContent).not.toContain(t("player.sample.none"));
@@ -3358,6 +3392,375 @@ test("a scan interruption stays visible after the sample row is reset to pending
       await act(async () => root.unmount());
       globalThis.requestAnimationFrame = requestFrame;
       globalThis.cancelAnimationFrame = cancelFrame;
+      useAppStore.setState(previous);
     }
   });
+});
+
+test("Dispatcharr detection and candidate limits ignore attribute-like titles after quoted commas", async () => {
+  const { hasDispatcharrConnectionLimit } = await import("../src/lib/dispatcharr");
+  const titleOnly = '#EXTINF:-1 tvg-name="Synthetic, news",News x-dispatcharr-extra="1"';
+  expect(hasDispatcharrExtinf(titleOnly)).toBe(false);
+  expect(
+    hasDispatcharrExtinf('#EXTINF:-1 tvg-name="Synthetic, news" x-dispatcharr-extra="1",News'),
+  ).toBe(true);
+  expect(
+    hasDispatcharrConnectionLimit(
+      '#EXTINF:-1 x-dispatcharr-account-id="20",News x-dispatcharr-max-streams="1"',
+    ),
+  ).toBe(false);
+  expect(
+    hasDispatcharrConnectionLimit(
+      '#EXTINF:-1 x-dispatcharr-max-streams="1",News x-dispatcharr-account-id="20"',
+    ),
+  ).toBe(false);
+  expect(
+    hasDispatcharrConnectionLimit(
+      '#EXTINF:-1 tvg-name="Synthetic, news" x-dispatcharr-account-id="20" x-dispatcharr-max-streams="1",News',
+    ),
+  ).toBe(true);
+});
+
+test("Scan Selected drops hidden or removed rows without widening to the whole playlist", () => {
+  const previous = useAppStore.getState();
+  const live = makeChannel(0);
+  const movie = { ...makeChannel(1), content_type: "movie" as const };
+  let state = {
+    ...previous,
+    playlist: { file_path: "/tmp/test.m3u", channels: [live, movie] } as unknown as PlaylistPreview,
+    resultChunks: [[live, movie]],
+    settings: { ...previous.settings, hide_vod_content: true },
+    groupFilter: "all",
+    scanState: "idle",
+    archiveVerifyRun: null,
+    archiveGuideTestRunning: false,
+    runningArchiveProbeCount: 0,
+    sampleCaptureActive: false,
+  };
+  const finalize = (selection: number[]) =>
+    finalizeScanLaunch({
+      initialSourceGeneration: state.playlistSourceGeneration,
+      initialSourceIdentity: "/tmp/test.m3u",
+      explicitSelection: selection,
+      selectionSourceFilter: state.lastAppliedSourceFilter,
+      dispatcharrMod: null,
+      getState: () => state,
+      isScanActive,
+      playbackHoldsProvider: () => false,
+    });
+  expect(finalize([1])).toEqual({ kind: "stale" });
+  expect(finalize([0, 1])).toMatchObject({ kind: "ready", effectiveSelection: [0] });
+  state = {
+    ...state,
+    resultChunks: [[live]],
+    settings: { ...state.settings, hide_vod_content: false },
+  };
+  expect(finalize([1])).toEqual({ kind: "stale" });
+  expect(finalize([])).toMatchObject({ kind: "ready", effectiveSelection: [] });
+});
+
+test("Verify All explains same-source enrichment but stays silent for a replaced source", async () => {
+  const previous = useAppStore.getState();
+  try {
+    for (const replaced of [false, true]) {
+      const status = makeDeferred<ConnectionCastCheckOutcome>();
+      useAppStore.setState({
+        playlist: {
+          file_path: "/tmp/test.m3u",
+          single_provider: true,
+          channels: [],
+        } as unknown as PlaylistPreview,
+        resultChunks: [],
+        scanState: "idle",
+        archiveVerifyRun: null,
+        archiveGuideTestRunning: false,
+        runningArchiveProbeCount: 0,
+        sampleCaptureActive: false,
+        playIntentActive: false,
+        castActive: false,
+        externalLaunchPendingCount: 0,
+        checkNativeCastActiveForConnection: () => status.promise,
+      });
+      const pending = verifyAllArchives("quick");
+      useAppStore.setState((state) => ({
+        playlist: { ...state.playlist! },
+        playlistSourceGeneration: state.playlistSourceGeneration + (replaced ? 1 : 0),
+      }));
+      status.resolve({ kind: "ready" });
+      const result = await pending;
+      expect(result).toBe(replaced ? "stale" : "changed");
+      expect(archiveVerifyBlockedReason(result)).toBe(
+        replaced ? null : t("toolbar.verify.scopeChanged"),
+      );
+    }
+  } finally {
+    useAppStore.setState(previous);
+  }
+});
+
+test("cancelled Verify All does not report completion under the retained source scope", async () => {
+  const previous = useAppStore.getState();
+  const row = { ...makeChannel(1), catchup_days: 1 };
+  const unsubscribe = useAppStore.subscribe((state) => {
+    if (state.archiveVerifyRun?.running) cancelArchiveVerificationBridge();
+  });
+  try {
+    useAppStore.setState({
+      playlist: { single_provider: false } as PlaylistPreview,
+      resultChunks: [[row]],
+      scanState: "idle",
+      archiveVerifyRun: null,
+      archiveGuideTestRunning: false,
+      runningArchiveProbeCount: 0,
+      sampleCaptureActive: false,
+    });
+    expect(await verifyAllArchives("quick")).toBe("cancelled");
+    expect(useAppStore.getState().archiveVerifyRun).toBeNull();
+    expect(useAppStore.getState().playlistSourceGeneration).toBe(previous.playlistSourceGeneration);
+    expect(useAppStore.getState().scanRunToken).toBe(previous.scanRunToken);
+  } finally {
+    unsubscribe();
+    useAppStore.setState(previous);
+  }
+});
+
+test("toolbar verification rejects enrichment during import and before retry", async () => {
+  const previous = useAppStore.getState();
+  const checkCast = mock(async () => ({ kind: "ready" as const }));
+  try {
+    useAppStore.setState({
+      playlist: { single_provider: true } as PlaylistPreview,
+      checkNativeCastActiveForConnection: checkCast,
+      scanState: "idle",
+      archiveVerifyRun: null,
+      archiveGuideTestRunning: false,
+      runningArchiveProbeCount: 0,
+      sampleCaptureActive: false,
+      playIntentActive: false,
+      castActive: false,
+      externalLaunchPendingCount: 0,
+    });
+    const state = useAppStore.getState();
+    const request = {
+      scope: "all" as const,
+      targets: [],
+      mode: "quick" as const,
+      expectedGeneration: state.archiveProbeGeneration,
+      expectedScanToken: state.scanRunToken,
+      expectedSourceGeneration: state.playlistSourceGeneration,
+      dispatcharrOrders: state.dispatcharrOrders,
+      playlist: state.playlist,
+    };
+    const pending = runVerifyArchives(request);
+    useAppStore.setState({ playlist: { ...state.playlist! } });
+    expect(await pending).toEqual({ kind: "stale" });
+    expect(await runVerifyArchives(request)).toEqual({ kind: "stale" });
+    expect(checkCast).not.toHaveBeenCalled();
+  } finally {
+    useAppStore.setState(previous);
+  }
+});
+
+function PlaybackSelectionHarness({
+  selected,
+  stop,
+}: {
+  selected: number | null;
+  stop: () => void;
+}) {
+  usePlaybackAutoStop(selected, 2, stop);
+  return null;
+}
+
+test("auto-stop preserves another stream of the selected Dispatcharr channel, but stops on another channel or cleared selection", async () => {
+  await withMinimalDom(async (container) => {
+    const previous = useAppStore.getState();
+    const root = createRoot(container);
+    const stop = mock(() => {});
+    const rows = [1, 2, 3].map((index) =>
+      makeChannel(
+        index,
+        `#EXTINF:-1 x-dispatcharr-channel-id="${index === 3 ? 20 : 10}" x-dispatcharr-stream-id="${index}" x-dispatcharr-stream-order="${index === 2 ? 1 : 0}",Synthetic`,
+      ),
+    );
+    try {
+      await loadDispatcharrModule();
+      useAppStore.setState({ resultChunks: [rows], dispatcharrOrders: {} });
+      await act(async () =>
+        root.render(React.createElement(PlaybackSelectionHarness, { selected: 1, stop })),
+      );
+      expect(stop).not.toHaveBeenCalled();
+      await act(async () =>
+        root.render(React.createElement(PlaybackSelectionHarness, { selected: 3, stop })),
+      );
+      expect(stop).toHaveBeenCalledTimes(1);
+      await act(async () =>
+        root.render(React.createElement(PlaybackSelectionHarness, { selected: null, stop })),
+      );
+      expect(stop).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () => root.unmount());
+      useAppStore.setState(previous);
+    }
+  });
+});
+
+test("new Play removes a queued start before waiting for refreshed cast readiness", async () => {
+  await withMinimalDom(async (container) => {
+    const previous = useAppStore.getState();
+    const root = createRoot(container);
+    const status = makeDeferred<CastSession | null>();
+    const getCastStatus = mock(() => status.promise);
+    getCastStatus.mockResolvedValueOnce(null);
+    const { player, calls } = makeMockPlayer();
+    let handle!: ReturnType<typeof useLazyPlayback>;
+    try {
+      useAppStore.setState({ playlist: null, scanState: "idle" });
+      await act(async () =>
+        root.render(
+          React.createElement(DeferredPlaybackHarness, {
+            sourceIdentity: "synthetic",
+            options: { getCastStatus },
+            onHandle: (current) => {
+              handle = current;
+            },
+          }),
+        ),
+      );
+      await act(async () => {
+        await handle.checkNativeCastActiveForConnection();
+      });
+      await act(async () => handle.streamPlayer.play(makeChannel(1)));
+      let check!: Promise<ConnectionCastCheckOutcome>;
+      await act(async () => {
+        check = handle.checkNativeCastActiveForConnection();
+        handle.streamPlayer.play(makeChannel(2));
+        handle.syncRuntime({
+          streamPlayer: player,
+          chromecast: {
+            ...handle.baseChromecast,
+            statusSynced: false,
+            statusListenerActive: false,
+          },
+        });
+        handle.drainQueuedCommands();
+      });
+      expect(calls).toEqual([]);
+      await act(async () => {
+        status.resolve(null);
+        await check;
+      });
+      expect(calls).toEqual([{ method: "play", args: [makeChannel(2)] }]);
+    } finally {
+      await act(async () => root.unmount());
+      useAppStore.setState(previous);
+    }
+  });
+});
+
+test("a rescan invalidates an already displayed capture failure", async () => {
+  await withMinimalDom(async (container) => {
+    const previous = useAppStore.getState();
+    const root = createRoot(container);
+    const render = (scanActive: boolean) =>
+      root.render(
+        React.createElement(SampleClipRow, {
+          result: { ...makeChannel(0), status: scanActive ? "pending" : "alive" },
+          scanActive,
+          durationSecs: 5,
+          onCapture: async () => {
+            throw new Error(t("app.sample.stopCasting"));
+          },
+        }),
+      );
+    try {
+      await act(async () => render(false));
+      await act(async () => clickButton(container, t("player.sample.capture", { duration: "5" })));
+      expect(container.textContent).toContain(t("app.sample.stopCasting"));
+      await act(async () => {
+        useAppStore.setState({ scanRunToken: previous.scanRunToken + 1 });
+        render(true);
+      });
+      expect(container.textContent).not.toContain(t("app.sample.stopCasting"));
+    } finally {
+      await act(async () => root.unmount());
+      useAppStore.setState(previous);
+    }
+  });
+});
+
+test("a surface lifetime guard cancels a ready archive preflight without publishing feedback", async () => {
+  const previous = useAppStore.getState();
+  const pending = makeDeferred<ConnectionCastCheckOutcome>();
+  let mounted = true;
+  try {
+    useAppStore.setState({
+      castActive: false,
+      menuInfo: null,
+      checkNativeCastActiveForConnection: () => pending.promise,
+    });
+    const request = checkArchiveCast(useAppStore.getState(), () => mounted);
+    mounted = false;
+    pending.resolve({ kind: "ready" });
+    expect(await request).toBe(false);
+    expect(useAppStore.getState().menuInfo).toBeNull();
+  } finally {
+    useAppStore.setState(previous);
+  }
+});
+
+test("report Verify All reports completion only for a successful run in its original scope", async () => {
+  const verifier = await import("../src/lib/archiveVerifyRun");
+  const { PlaylistReportPanel } = await import("../src/components/PlaylistReportPanel");
+  for (const scenario of ["ran", "blocked", "new-scan"] as const) {
+    await withMinimalDom(async (container) => {
+      const previous = useAppStore.getState();
+      const root = createRoot(container);
+      const pending = makeDeferred<Awaited<ReturnType<typeof verifyAllArchives>>>();
+      const verify = spyOn(verifier, "verifyAllArchives").mockReturnValue(pending.promise);
+      const completed = mock(() => {});
+      const row = { ...makeChannel(0), catchup: "default", catchup_days: 3 };
+      try {
+        useAppStore.setState({
+          playlist: {
+            file_path: "/tmp/test.m3u",
+            file_name: "test.m3u",
+            channels: [row],
+            total_channels: 1,
+            groups: [],
+          } as unknown as PlaylistPreview,
+          resultChunks: [[row]],
+          resultCount: 1,
+          scanState: "complete",
+          archiveVerifyRun: null,
+          archiveGuideTestRunning: false,
+          runningArchiveProbeCount: 0,
+          playIntentActive: false,
+          castActive: false,
+        });
+        await act(async () =>
+          root.render(
+            React.createElement(PlaylistReportPanel, {
+              onClose: () => {},
+              onVerifyAllCompleted: completed,
+            }),
+          ),
+        );
+        await act(async () =>
+          clickButton(container, t("report.catchup.verifyAll", { count: "1" })),
+        );
+        expect(completed).not.toHaveBeenCalled();
+        await act(async () => {
+          if (scenario === "new-scan")
+            useAppStore.setState({ scanRunToken: previous.scanRunToken + 1 });
+          pending.resolve(scenario === "blocked" ? { kind: "blocked", reason: "playback" } : "ran");
+        });
+        expect(completed).toHaveBeenCalledTimes(scenario === "ran" ? 1 : 0);
+      } finally {
+        await act(async () => root.unmount());
+        verify.mockRestore();
+        useAppStore.setState(previous);
+      }
+    });
+  }
 });
