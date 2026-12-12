@@ -865,6 +865,7 @@ struct FastXmltvScanner<R> {
     validated_end: usize,
     len: usize,
     eof: bool,
+    probe_invalid_utf8: bool,
 }
 
 impl<R: Read> FastXmltvScanner<R> {
@@ -876,25 +877,38 @@ impl<R: Read> FastXmltvScanner<R> {
             validated_end: 0,
             len: 0,
             eof: false,
+            probe_invalid_utf8: false,
         };
         scanner.fill_probe(ENCODING_PREFIX_PROBE_LEN)?;
         Ok(scanner)
     }
 
-    // The bytes after the prologue may not be UTF-8. Keep refills raw until
+    // Probe raw bytes, recording UTF-8 errors without rejecting them until
     // the declaration has selected a decoder.
     fn fill_probe(&mut self, needed: usize) -> Result<(), AppError> {
         if self.buffered().len() < needed && !self.eof {
-            self.buf.copy_within(self.pos..self.len, 0);
-            self.len -= self.pos;
-            self.pos = 0;
-            while self.len < needed {
+            // Retain any incomplete UTF-8 code point, even if the raw prologue
+            // cursor has consumed its first bytes. Enforce validity only after
+            // selecting UTF-8; other declared encodings may use those bytes.
+            let discard = self.pos.min(self.validated_end);
+            self.buf.copy_within(discard..self.len, 0);
+            self.len -= discard;
+            self.pos -= discard;
+            self.validated_end -= discard;
+            while self.len - self.pos < needed {
                 match self.inner.read(&mut self.buf[self.len..]) {
                     Ok(0) => {
                         self.eof = true;
+                        self.probe_invalid_utf8 |= self.validate_utf8_tail().is_err();
                         break;
                     }
-                    Ok(n) => self.len += n,
+                    Ok(n) => {
+                        self.len += n;
+                        if self.validate_utf8_tail().is_err() {
+                            self.probe_invalid_utf8 = true;
+                            self.validated_end = self.len;
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         return Err(AppError::Other(format!("Failed to parse XMLTV: {error}")));
@@ -1440,8 +1454,14 @@ impl<R: Read> FastXmltvScanner<R> {
 
     /// Skip the entire body of an open `root_tag` element including its matching
     /// `</root_tag...>` closing tag while validating every nested open/close tag
-    /// pair against `stack`.
-    fn skip_element(&mut self, root_tag: &[u8], stack: &mut TagStack) -> Result<bool, AppError> {
+    /// pair against `stack`. With `programme_wrappers`, stop before a nested
+    /// programme and transfer its ancestors so the caller can dispatch it.
+    fn skip_element(
+        &mut self,
+        root_tag: &[u8],
+        stack: &mut TagStack,
+        mut programme_wrappers: Option<&mut TagStack>,
+    ) -> Result<bool, AppError> {
         stack.clear();
 
         loop {
@@ -1534,6 +1554,20 @@ impl<R: Read> FastXmltvScanner<R> {
                             return Err(AppError::Other(
                                 "Failed to parse XMLTV: empty tag name".to_string(),
                             ));
+                        }
+                        if &slice[name_start..q] == b"programme"
+                            && let Some(wrappers) = programme_wrappers.as_mut()
+                        {
+                            // Resume normal dispatch at a nested listing while
+                            // retaining the skipped ancestors for end-tag checks.
+                            wrappers.push(root_tag);
+                            let offset = wrappers.names.len();
+                            wrappers
+                                .starts
+                                .extend(stack.starts.iter().map(|start| offset + start));
+                            wrappers.names.extend_from_slice(&stack.names);
+                            self.pos = p;
+                            return Ok(true);
                         }
                         match slice[q] {
                             b'>' => {
@@ -1983,7 +2017,7 @@ impl<R: Read> FastXmltvScanner<R> {
                         self.pos = content_start + rel + 8;
                         if !trimmed.is_empty() {
                             let title = trimmed.to_string();
-                            if !self.skip_element(b"programme", stack)? {
+                            if !self.skip_element(b"programme", stack, None)? {
                                 return Ok(None);
                             }
                             return Ok(Some(Some(title)));
@@ -2004,7 +2038,7 @@ impl<R: Read> FastXmltvScanner<R> {
                             self.pos = content_start + after_cdata + 8;
                             if !trimmed.is_empty() {
                                 let title = trimmed.to_string();
-                                if !self.skip_element(b"programme", stack)? {
+                                if !self.skip_element(b"programme", stack, None)? {
                                     return Ok(None);
                                 }
                                 return Ok(Some(Some(title)));
@@ -2077,7 +2111,7 @@ impl<R: Read> FastXmltvScanner<R> {
                         if !trimmed.is_empty() {
                             current_title = Some(trimmed.to_string());
                             if wrappers.is_empty() {
-                                if !self.skip_element(b"programme", stack)? {
+                                if !self.skip_element(b"programme", stack, None)? {
                                     return Ok(None);
                                 }
                                 return Ok(Some(current_title));
@@ -2091,29 +2125,24 @@ impl<R: Read> FastXmltvScanner<R> {
 
     fn consume_programme_body(
         &mut self,
-        kept: Option<(i64, Option<i64>)>,
+        (start_ts, stop_ts): (i64, Option<i64>),
         run: &mut ChannelRunState,
         title_buf: &mut String,
         ref_buf: &mut Vec<u8>,
         stack: &mut TagStack,
         cdata_end: &memchr::memmem::Finder<'_>,
     ) -> Result<bool, AppError> {
-        if let Some((start_ts, stop_ts)) = kept {
-            let Some(title) = self.read_programme_title(title_buf, ref_buf, stack, cdata_end)?
-            else {
-                return Ok(false);
-            };
-            run.pending_items.push(EpgProgramme {
-                start: start_ts,
-                // `start` is an internal sentinel for an omitted stop time;
-                // finalize replaces it with the following programme or fallback.
-                stop: stop_ts.unwrap_or(start_ts),
-                title: title.unwrap_or_else(|| "Untitled".to_string()),
-            });
-            Ok(true)
-        } else {
-            self.skip_element(b"programme", stack)
-        }
+        let Some(title) = self.read_programme_title(title_buf, ref_buf, stack, cdata_end)? else {
+            return Ok(false);
+        };
+        run.pending_items.push(EpgProgramme {
+            start: start_ts,
+            // `start` is an internal sentinel for an omitted stop time;
+            // finalize replaces it with the following programme or fallback.
+            stop: stop_ts.unwrap_or(start_ts),
+            title: title.unwrap_or_else(|| "Untitled".to_string()),
+        });
+        Ok(true)
     }
 
     fn parse(
@@ -2122,7 +2151,11 @@ impl<R: Read> FastXmltvScanner<R> {
         source_identity: &str,
         index: &mut EpgIndex,
     ) -> Result<(), AppError> {
-        self.validated_end = self.pos;
+        if self.probe_invalid_utf8 {
+            return Err(AppError::Other(
+                "Failed to parse XMLTV: invalid UTF-8".to_string(),
+            ));
+        }
         self.validate_utf8_tail()
             .map_err(|error| AppError::Other(format!("Failed to parse XMLTV: {error}")))?;
 
@@ -2151,14 +2184,19 @@ impl<R: Read> FastXmltvScanner<R> {
                     wanted,
                 )?;
                 self.pos = attrs.end + 1;
-                if !self.consume_programme_body(
-                    kept,
-                    &mut run,
-                    &mut title_buf,
-                    &mut ref_buf,
-                    &mut stack,
-                    &cdata_end,
-                )? {
+                let consumed = if let Some(kept) = kept {
+                    self.consume_programme_body(
+                        kept,
+                        &mut run,
+                        &mut title_buf,
+                        &mut ref_buf,
+                        &mut stack,
+                        &cdata_end,
+                    )?
+                } else {
+                    self.skip_element(b"programme", &mut stack, Some(&mut wrappers))?
+                };
+                if !consumed {
                     break;
                 }
                 continue;
@@ -2274,13 +2312,10 @@ impl<R: Read> FastXmltvScanner<R> {
                             }
                             b'>' => {
                                 self.pos = name_end + 1;
-                                if !self.consume_programme_body(
-                                    None,
-                                    &mut run,
-                                    &mut title_buf,
-                                    &mut ref_buf,
+                                if !self.skip_element(
+                                    b"programme",
                                     &mut stack,
-                                    &cdata_end,
+                                    Some(&mut wrappers),
                                 )? {
                                     break;
                                 }
@@ -2304,14 +2339,19 @@ impl<R: Read> FastXmltvScanner<R> {
                             .map(|field| field.as_ref().map(|attr| attr.value.as_bytes()));
                         let kept = run.evaluate_programme(channel, start, stop, wanted)?;
                         self.pos = end + 1;
-                        if !self.consume_programme_body(
-                            kept,
-                            &mut run,
-                            &mut title_buf,
-                            &mut ref_buf,
-                            &mut stack,
-                            &cdata_end,
-                        )? {
+                        let consumed = if let Some(kept) = kept {
+                            self.consume_programme_body(
+                                kept,
+                                &mut run,
+                                &mut title_buf,
+                                &mut ref_buf,
+                                &mut stack,
+                                &cdata_end,
+                            )?
+                        } else {
+                            self.skip_element(b"programme", &mut stack, Some(&mut wrappers))?
+                        };
+                        if !consumed {
                             break;
                         }
                     } else {
@@ -2845,7 +2885,7 @@ pub(crate) async fn download_epg_source_with_client(
     }
 
     let temp = temporary_cache_path(&target);
-    let mut partial_download = PartialEpgDownload::new(temp.clone());
+    let partial_download = PartialEpgDownload::new(temp.clone());
     let file = tokio::fs::File::create(&temp).await.map_err(AppError::Io)?;
     let mut writer = BufWriter::with_capacity(EPG_WRITE_BUF_CAPACITY, file);
     let mut downloaded: u64 = 0;
@@ -2871,19 +2911,27 @@ pub(crate) async fn download_epg_source_with_client(
     }
     writer.flush().await.map_err(AppError::Io)?;
     drop(writer);
-    let rename_target = target.clone();
-    let rename_temp = temp.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::engine::disk::atomic_rename(&rename_target, &rename_temp)
-    })
-    .await
-    .map_err(|error| AppError::Other(format!("EPG rename task failed: {error}")))??;
-    partial_download.disarm();
+    publish_epg_download(target.clone(), temp, partial_download).await?;
     log::info!(
         "Downloaded EPG {} ({downloaded} bytes)",
         redact_epg_source(url)
     );
     Ok((target, true))
+}
+
+// Once queued, the worker owns the staging file even if its caller is dropped.
+async fn publish_epg_download(
+    target: PathBuf,
+    temp: PathBuf,
+    mut partial_download: PartialEpgDownload,
+) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || {
+        crate::engine::disk::atomic_rename(&target, &temp)?;
+        partial_download.disarm();
+        Ok::<_, AppError>(())
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("EPG rename task failed: {error}")))?
 }
 
 /// Download one EPG source into the cache (streamed), reusing a fresh copy.
@@ -3276,6 +3324,52 @@ mod tests {
         assert!(!stale.exists());
         assert!(unrelated.exists());
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn queued_epg_publication_survives_dropped_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "iptv-epg-publish-test-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("guide.xml");
+        let temp = dir.join("guide.part");
+        std::fs::write(&target, b"previous guide").unwrap();
+        std::fs::write(&temp, b"replacement guide").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            started_rx.await.unwrap();
+            let mut publish = Box::pin(publish_epg_download(
+                target.clone(),
+                temp.clone(),
+                PartialEpgDownload::new(temp.clone()),
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(publish.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(publish);
+            assert!(temp.exists(), "queued worker still owns its input");
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+        });
+        // Runtime shutdown joins queued blocking work, including the detached rename.
+        drop(runtime);
+        assert_eq!(std::fs::read(&target).unwrap(), b"replacement guide");
+        assert!(!temp.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -4066,6 +4160,83 @@ mod tests {
             index.programmes_for("ch", 0, i64::MAX)[0].title,
             r#"name="A">B"#
         );
+    }
+
+    #[test]
+    fn validates_prologue_using_the_selected_encoding() {
+        for (open, close) in [("<!--", "-->"), ("<?vendor ", "?>")] {
+            for payload in [b"\xff".as_slice(), "é🌍".as_bytes()] {
+                for padding in [0, EPG_READ_BUF_CAPACITY] {
+                    for encoding in ["", "UTF-8", "windows-1252"] {
+                        let mut xml = open.as_bytes().to_vec();
+                        xml.extend(std::iter::repeat_n(b'x', padding));
+                        xml.extend_from_slice(payload);
+                        xml.extend_from_slice(close.as_bytes());
+                        if !encoding.is_empty() {
+                            xml.extend_from_slice(
+                                format!("<?xml version='1.0' encoding='{encoding}'?>").as_bytes(),
+                            );
+                        }
+                        xml.extend_from_slice(b"<tv><programme channel='ch' start='20260828200000'><title>Guide</title></programme></tv>");
+                        for chunk_size in [1, 7, xml.len()] {
+                            let mut index = EpgIndex::default();
+                            let result = parse_xmltv_into(
+                                ChunkedReader {
+                                    data: &xml,
+                                    pos: 0,
+                                    chunk_size,
+                                },
+                                &HashSet::new(),
+                                &mut index,
+                            );
+                            let valid =
+                                encoding == "windows-1252" || std::str::from_utf8(payload).is_ok();
+                            assert_eq!(
+                                result.is_ok(),
+                                valid,
+                                "{encoding}, {open}, padding {padding}, chunk {chunk_size}: {result:?}"
+                            );
+                            assert_eq!(index.programme_count(), usize::from(valid));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finds_wanted_programmes_inside_unwanted_programmes() {
+        for declaration in ["", "<?xml version='1.0' encoding='windows-1252'?>"] {
+            for outer in [" channel='other'", "", " channel='wanted' start='invalid'"] {
+                let xml = format!(
+                    "{declaration}<tv><programme{outer}><desc>Skip <!-- <programme> --> <![CDATA[<programme>]]></desc><vendor><programme channel='wanted' start='20260828200000'><title>Nested</title></programme></vendor></programme><programme channel='wanted' start='20260828210000'><title>Next</title></programme></tv>"
+                );
+                for chunk_size in [1, 7, xml.len()] {
+                    let mut index = EpgIndex::default();
+                    parse_xmltv_into(
+                        ChunkedReader {
+                            data: xml.as_bytes(),
+                            pos: 0,
+                            chunk_size,
+                        },
+                        &HashSet::from(["wanted".to_string()]),
+                        &mut index,
+                    )
+                    .unwrap();
+                    let titles: Vec<_> = index
+                        .programmes_for("wanted", 0, i64::MAX)
+                        .into_iter()
+                        .map(|p| p.title)
+                        .collect();
+                    assert_eq!(
+                        titles,
+                        ["Nested", "Next"],
+                        "{declaration}, {outer}, chunk {chunk_size}"
+                    );
+                    assert_eq!(index.programmes_for("other", 0, i64::MAX).len(), 0);
+                }
+            }
+        }
     }
 
     #[test]
