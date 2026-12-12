@@ -22,7 +22,11 @@ import {
   computePlaylistReportMetrics,
   quickselectMedianInPlace,
 } from "../lib/playlistReportMetrics";
-import { hasScanStarted, shouldShowContentCounts } from "../lib/playlistReportVisibility";
+import {
+  hasScanStarted,
+  shouldShowContentCounts,
+  shouldShowLanguageDistribution,
+} from "../lib/playlistReportVisibility";
 import { isScanActive } from "../lib/scanState";
 import { exportM3u } from "../lib/tauri";
 import type { XtreamAccountInfo } from "../lib/types";
@@ -182,7 +186,10 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel(
   const { latencyStats, quality, liveScore: computedScore } = reportMetrics;
 
   const languageSummary = useMemo(
-    () => summarizeLanguageDistribution(channels ?? [], 5),
+    () =>
+      channels && shouldShowLanguageDistribution(channels)
+        ? summarizeLanguageDistribution(channels, 5)
+        : null,
     [channels],
   );
 
@@ -316,9 +323,6 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel(
   const statusSnapshot = summary ?? progress;
   const showHealthScore = hasScanStarted(scanState);
   const showContentCounts = shouldShowContentCounts(playlist.movie_count, playlist.series_count);
-  const totalForLanguage = languageSummary.totalDetected + languageSummary.unknownCount;
-  const showLanguageDistribution =
-    totalForLanguage > 0 && languageSummary.totalDetected / totalForLanguage > 0.5;
   const baseScore = summary?.playlist_score ?? computedScore;
   const displayScore = baseScore ? withCatchupScore(baseScore, catchupScore) : null;
   const ringScore = displayScore?.overall ?? 0;
@@ -501,7 +505,7 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel(
           </section>
         )}
 
-        {showLanguageDistribution && (
+        {languageSummary && (
           <section className="rounded-xl border border-border-app bg-panel-subtle p-3">
             <p className="text-[11px] uppercase tracking-[0.08em] text-text-tertiary mb-2">
               {t("report.languages.title")}

@@ -7,7 +7,8 @@ interface LogoCacheEntry {
   listeners: Set<() => void>;
   inFlight: boolean;
   queued: boolean;
-  retryAfter: number;
+  coolingDown: boolean;
+  retried: boolean;
 }
 
 const LOGO_CACHE_LIMIT = 4096;
@@ -57,11 +58,24 @@ function getOrCreateLogoEntry(url: string): LogoCacheEntry {
     listeners: new Set(),
     inFlight: false,
     queued: false,
-    retryAfter: 0,
+    coolingDown: false,
+    retried: false,
   };
   logoCache.set(url, next);
   evictLogoCacheEntries();
   return next;
+}
+
+function startLogoCooldown(url: string, entry: LogoCacheEntry): void {
+  entry.coolingDown = true;
+  setTimeout(() => {
+    entry.coolingDown = false;
+    // Allow one automatic retry per continuous subscription, through the same
+    // concurrency and scrolling limits as a cold load.
+    if (logoCache.get(url) !== entry || !entry.listeners.size || entry.retried) return;
+    entry.retried = true;
+    enqueueLogoEntry(url, entry);
+  }, logoRetryCooldownMs);
 }
 
 function startLogoLoad(url: string, entry: LogoCacheEntry): void {
@@ -72,7 +86,6 @@ function startLogoLoad(url: string, entry: LogoCacheEntry): void {
   // Transition silently to "loading": ChannelLogo renders the identical fallback
   // for "idle" and "loading", so notifying here would cause a redundant render.
   entry.status = "loading";
-  entry.retryAfter = 0;
   entry.inFlight = true;
   activeLoadCount += 1;
 
@@ -116,9 +129,7 @@ function startLogoLoad(url: string, entry: LogoCacheEntry): void {
       settle("ready", false, true);
       return;
     }
-    // Transient network stall: revert to "idle" with a short cooldown so a
-    // later remount after provider recovery retries cleanly.
-    entry.retryAfter = Date.now() + logoRetryCooldownMs;
+    startLogoCooldown(url, entry);
     settle("idle", true, false);
   }, logoLoadTimeoutMs);
 
@@ -185,7 +196,7 @@ function enqueueLogoEntry(url: string, entry: LogoCacheEntry): void {
     entry.inFlight ||
     entry.queued ||
     entry.listeners.size === 0 ||
-    entry.retryAfter > Date.now()
+    entry.coolingDown
   ) {
     return;
   }
@@ -219,14 +230,16 @@ export function subscribeToLogo(url: string, onStoreChange: () => void): () => v
   enqueueLogoEntry(url, entry);
   return () => {
     entry.listeners.delete(onStoreChange);
-    if (entry.listeners.size === 0 && entry.queued) {
+    if (entry.listeners.size > 0) return;
+    entry.retried = false;
+    if (entry.queued) {
       entry.queued = false;
       pendingQueue.delete(url);
     }
   };
 }
 
-/** Pure read-only snapshot for `useSyncExternalStore` (never mutates the cache). */
+/** Pure read-only cache inspection. */
 export function getLogoStatus(url: string | null): LogoCacheStatus {
   if (!url) {
     return "idle";
@@ -239,7 +252,11 @@ export function useLogoCacheStatus(url: string | null): LogoCacheStatus {
     (onStoreChange: () => void) => (url ? subscribeToLogo(url, onStoreChange) : () => {}),
     [url],
   );
-  const getSnapshot = useCallback(() => getLogoStatus(url), [url]);
+  const getSnapshot = useCallback(() => {
+    // React rechecks the snapshot immediately after subscribing, even without a notification.
+    const status = getLogoStatus(url);
+    return status === "loading" ? "idle" : status;
+  }, [url]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
