@@ -307,11 +307,7 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
   // A stopped player can be replaced by a screenshot during close. Remove the
   // portal before paint instead of showing replacement media without its fade.
   useLayoutEffect(() => {
-    if (
-      !lightboxOpen &&
-      lightboxRendered &&
-      closingMediaRef.current !== lightboxMediaRef.current
-    ) {
+    if (!lightboxOpen && lightboxRendered && closingMediaRef.current !== lightboxMediaRef.current) {
       clearCloseTimer();
       mediaAnimRef.current?.cancel();
       mediaAnimRef.current = null;
