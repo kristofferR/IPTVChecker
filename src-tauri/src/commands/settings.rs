@@ -13,7 +13,7 @@ use crate::models::settings::{
 };
 use crate::state::AppState;
 
-const MAX_SCREENSHOT_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const MAX_SCREENSHOT_BYTES: u64 = 10 * 1024 * 1024;
 /// Ten seconds of stream-copied 4K stays well under this.
 const MAX_SAMPLE_CLIP_BYTES: u64 = 512 * 1024 * 1024;
 const MIN_SCAN_HISTORY_LIMIT: u32 = 1;

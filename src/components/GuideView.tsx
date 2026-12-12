@@ -1,9 +1,10 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { CircleCheck, CircleX, Download, LoaderCircle, Play } from "lucide-react";
+import { CircleCheck, CircleX, Download, Play } from "lucide-react";
 import {
   memo,
   type RefObject,
   useCallback,
+  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -11,10 +12,12 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { resultAtIndex } from "../hooks/useScan.helpers";
 import type { ArchivePlayOptions } from "../hooks/useStreamPlayer";
 import { formatCount, getLocale, localeDirection, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
 import { archiveBadgeText, hasArchive, resolveArchivePlayback } from "../lib/archive";
+import { archiveRequestIsCurrent, checkArchiveCast } from "../lib/archiveConnection";
 import { isArchiveDownloadRunning, startArchiveDownload } from "../lib/archiveDownload";
 import {
   type ArchiveProbeOutcome,
@@ -37,9 +40,10 @@ import {
   programmePlaybackAvailability,
   setInlineScrollOffset,
 } from "../lib/guideProgrammes";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { isInputLikeTarget } from "../lib/shortcuts";
+import { captureTableSelection } from "../lib/tableSelection";
 import { dayLabel, startOfDayEpochS, timeLabel } from "../lib/timeFormat";
 import type { ChannelResult, EpgProgramme } from "../lib/types";
 import { useAppStore } from "../store";
@@ -61,6 +65,7 @@ const GUIDE_CLOCK_INTERVAL_MS = 30_000;
 const RENDER_BUFFER_S = 2 * 3600;
 /** Visible-range changes are quantized so scrolling does not re-render rows every frame. */
 const RENDER_STEP_S = 1800;
+const EMPTY_EPG_SOURCES: readonly string[] = [];
 
 interface GuideSelection {
   result: ChannelResult;
@@ -138,29 +143,35 @@ const GuideProgramme = memo(function GuideProgramme({
   if (width < 2) return null;
   const selection: GuideSelection = { result, programme };
   const playable = isProgrammePlayable(selection, nowEpochS);
-  const tooltipParams = {
-    start: timeLabel(programme.start),
-    stop: timeLabel(programme.stop),
-    title: programme.title,
+  const startLabel = timeLabel(programme.start);
+  const ensureTooltip = (button: HTMLButtonElement) => {
+    const tooltipParams = {
+      start: startLabel,
+      stop: timeLabel(programme.stop),
+      title: programme.title,
+    };
+    const nextTitle = playable
+      ? hasArchive(result)
+        ? t("guide.programmeTooltip", tooltipParams)
+        : t("guide.programmeTooltipLiveNow", tooltipParams)
+      : t("guide.programmeTooltipUnavailable", tooltipParams);
+    if (button.title !== nextTitle) {
+      button.title = nextTitle;
+    }
   };
   return (
     <button
       type="button"
       onClick={() => onSelect(selection)}
       onDoubleClick={() => playable && onActivate(selection)}
+      onMouseEnter={(event) => ensureTooltip(event.currentTarget)}
+      onFocus={(event) => ensureTooltip(event.currentTarget)}
       onContextMenu={(event) => {
         event.preventDefault();
         event.stopPropagation();
         onSelect(selection);
         onContextMenu(selection, event.clientX, event.clientY);
       }}
-      title={
-        playable
-          ? hasArchive(result)
-            ? t("guide.programmeTooltip", tooltipParams)
-            : t("guide.programmeTooltipLiveNow", tooltipParams)
-          : t("guide.programmeTooltipUnavailable", tooltipParams)
-      }
       className={`absolute inset-y-[3px] flex items-center gap-1 overflow-hidden rounded px-1.5 text-start text-[10.5px] transition-colors ${
         selected
           ? "bg-violet-500/35 text-violet-100 ring-1 ring-violet-400/70"
@@ -170,9 +181,7 @@ const GuideProgramme = memo(function GuideProgramme({
       }`}
       style={{ insetInlineStart: `${offset}px`, width: `${width - 1}px` }}
     >
-      <span className="shrink-0 text-[9px] tabular-nums opacity-70">
-        {timeLabel(programme.start)}
-      </span>
+      <span className="shrink-0 text-[9px] tabular-nums opacity-70">{startLabel}</span>
       <span className="truncate" dir="auto">
         {programme.title}
       </span>
@@ -194,11 +203,15 @@ const GuideRow = memo(function GuideRow({
   onContextMenu,
 }: GuideRowProps) {
   const [programmes, setProgrammes] = useState<EpgProgramme[] | null>(null);
-  const epgSourceKey = useAppStore((state) =>
-    JSON.stringify(
-      state.playlist?.epg_sources_by_playlist[result.playlist] ?? state.playlist?.epg_sources ?? [],
-    ),
+  const playlist = useAppStore((state) => state.playlist);
+  const epgScopeVersion = useAppStore((state) => state.epgScopeVersion);
+  const epgSources = useAppStore(
+    (state) =>
+      state.playlist?.epg_sources_by_playlist[result.playlist] ??
+      state.playlist?.epg_sources ??
+      EMPTY_EPG_SOURCES,
   );
+  const epgSourceKey = useMemo(() => epgSources.join("\0"), [epgSources]);
 
   useEffect(() => {
     let stale = false;
@@ -213,7 +226,7 @@ const GuideRow = memo(function GuideRow({
     return () => {
       stale = true;
     };
-  }, [result.playlist, result.tvg_id, epgSourceKey, spanFrom, spanTo]);
+  }, [result.playlist, result.tvg_id, epgSourceKey, playlist, epgScopeVersion, spanFrom, spanTo]);
 
   const programmeIndex = useMemo(
     () => (programmes ? indexGuideProgrammes(programmes) : null),
@@ -237,10 +250,14 @@ const GuideRow = memo(function GuideRow({
             const state = useAppStore.getState();
             // A Dispatcharr channel row stands for all of its streams, and
             // selects its primary even when the row shows its catch-up stream.
-            const view = getDispatcharrView(state.flatResults, state.dispatcharrOrders);
+            const view = getDispatcharrView(state.resultChunks, state.dispatcharrOrders);
             const primary = channelPrimary(view, result);
             state.setSelectedChannel(primary);
-            state.setSelectedChannelIndices(expandDispatcharrSelection(view, [primary.index]), 1);
+            state.setSelectedChannelIndices(
+              expandDispatcharrSelection(view, [primary.index]),
+              1,
+              captureTableSelection(view, [primary.index]),
+            );
           }}
           onDoubleClick={() => onPlayLive(result)}
           onKeyDown={(event) => {
@@ -272,7 +289,8 @@ const GuideRow = memo(function GuideRow({
             className="sticky flex h-full w-max items-center px-2 text-[10px] text-text-tertiary"
             style={{ insetInlineStart: `${CHANNEL_COL_PX}px` }}
           >
-            <LoaderCircle className="me-1.5 h-3 w-3 animate-spin" /> {t("guide.loading")}
+            <span className="me-1.5 inline-block h-1.5 w-1.5 rounded-full bg-text-tertiary/60" />
+            {t("guide.loading")}
           </div>
         ) : programmes.length === 0 ? (
           <div
@@ -324,17 +342,22 @@ export function GuideView({
    */
   headerPortalRef?: RefObject<HTMLDivElement | null>;
 }) {
-  const flatResults = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
+  const resultPositions = useAppStore((s) => s.resultPositions);
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   // A Dispatcharr channel's guide row is its catch-up stream; live plays the
-  // primary, as in the table.
+  // primary, as in the table. Reading store state on click keeps onPlayLive's
+  // identity constant so GuideRow/GuideProgramme memo never breaks on scan flushes.
   const onPlayLive = useCallback(
-    (result: ChannelResult) =>
-      playResultLive(channelPrimary(getDispatcharrView(flatResults, dispatcharrOrders), result)),
-    [playResultLive, flatResults, dispatcharrOrders],
+    (result: ChannelResult) => {
+      const { resultChunks: latestChunks, dispatcharrOrders: latestOrders } =
+        useAppStore.getState();
+      playResultLive(channelPrimary(getDispatcharrView(latestChunks, latestOrders), result));
+    },
+    [playResultLive],
   );
   const playlist = useAppStore((s) => s.playlist);
-  const search = useAppStore((s) => s.search);
+  const search = useDeferredValue(useAppStore((s) => s.search));
   const groupFilter = useAppStore((s) => s.groupFilter);
   const statusFilter = useAppStore((s) => s.statusFilter);
   const duplicateIndices = useAppStore((s) => s.duplicateIndices);
@@ -346,9 +369,7 @@ export function GuideView({
   const scanState = useAppStore((s) => s.scanState);
   const archiveVerifyRun = useAppStore((s) => s.archiveVerifyRun);
   const archiveGuideTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
-  const archiveProbeRunning = useAppStore((s) =>
-    Object.values(s.archiveProbes).some((entry) => entry.running),
-  );
+  const archiveProbeRunning = useAppStore((s) => s.runningArchiveProbeCount > 0);
   const playIntentActive = useAppStore((s) => s.playIntentActive);
   const castActive = useAppStore((s) => s.castActive);
   const sampleCaptureActive = useAppStore((s) => s.sampleCaptureActive);
@@ -367,7 +388,7 @@ export function GuideView({
   // A Dispatcharr channel appears once, through the stream Dispatcharr plays
   // its catch-up from, else its primary.
   const channels = useMemo(() => {
-    const dispatcharrView = getDispatcharrView(flatResults, dispatcharrOrders);
+    const dispatcharrView = getDispatcharrView(resultChunks, dispatcharrOrders);
     const matching = dispatcharrView
       ? filterDispatcharrPrimaries(
           dispatcharrView,
@@ -379,7 +400,7 @@ export function GuideView({
           archiveProbes,
         )
       : filterResultsShared(
-          flatResults,
+          resultChunks,
           search,
           groupFilter,
           statusFilter,
@@ -395,7 +416,7 @@ export function GuideView({
       });
   }, [
     dispatcharrOrders,
-    flatResults,
+    resultChunks,
     search,
     groupFilter,
     statusFilter,
@@ -435,13 +456,15 @@ export function GuideView({
   // change.
   const currentResult = useCallback(
     (selected: ChannelResult) => {
-      const channel = getDispatcharrView(flatResults, dispatcharrOrders)?.byStreamIndex.get(
+      const channel = getDispatcharrView(resultChunks, dispatcharrOrders)?.byStreamIndex.get(
         selected.index,
       );
       if (channel) return channelArchiveStream(channel) ?? channel.primary;
-      return flatResults.find((result) => result.index === selected.index) ?? selected;
+      return (
+        resultAtIndex({ resultChunks, positions: resultPositions }, selected.index) ?? selected
+      );
     },
-    [flatResults, dispatcharrOrders],
+    [resultChunks, resultPositions, dispatcharrOrders],
   );
   const selection = useMemo(
     () =>
@@ -465,14 +488,18 @@ export function GuideView({
   const [testOutcome, setTestOutcome] = useState<ArchiveProbeOutcome | null>(null);
   const [testing, setTesting] = useState(false);
   const testRequestRef = useRef(0);
+  const downloadRequestRef = useRef(0);
   const selectionRef = useRef<GuideSelection | null>(null);
 
-  useEffect(() => {
-    testRequestRef.current += 1;
+  useLayoutEffect(() => {
     selectionRef.current = null;
     setSelection(null);
     setMenu(null);
     setTestOutcome(null);
+    return () => {
+      testRequestRef.current += 1;
+      downloadRequestRef.current += 1;
+    };
   }, [playlist]);
 
   // Esc closes the menu, then returns to the table view.
@@ -619,17 +646,18 @@ export function GuideView({
   }, [menu]);
 
   /** Single-connection providers cannot take a second stream while one is busy. */
-  const providerBusy = () => {
+  const providerBusy = (allowExternal = false) => {
     const state = useAppStore.getState();
     return (
       isScanActive(state.scanState) ||
       state.archiveVerifyRun != null ||
       state.archiveGuideTestRunning ||
-      Object.values(state.archiveProbes).some((entry) => entry.running) ||
+      state.runningArchiveProbeCount > 0 ||
       (isSingleConnectionPlaylist(state.playlist) &&
         (state.playIntentActive ||
           state.castActive ||
-          state.externalPlaybackActive ||
+          (!allowExternal && state.externalPlaybackActive) ||
+          state.externalLaunchPendingCount > 0 ||
           state.sampleCaptureActive ||
           isArchiveDownloadRunning(state.archiveDownloads)))
     );
@@ -662,22 +690,29 @@ export function GuideView({
 
   const runTest = async (target: GuideSelection | null = selection) => {
     if (!target) return;
+    const initial = useAppStore.getState();
+    if (providerBusy(true)) {
+      initial.setMenuInfo(t("guide.menu.providerBusy"));
+      return;
+    }
+    const requestId = ++testRequestRef.current;
+    if (isSingleConnectionPlaylist(initial.playlist)) {
+      const ready = await checkArchiveCast(initial, () => requestId === testRequestRef.current);
+      if (requestId !== testRequestRef.current || !archiveRequestIsCurrent(initial)) return;
+      if (!ready) return;
+      if (providerBusy(true)) {
+        initial.setMenuInfo(t("guide.menu.providerBusy"));
+        return;
+      }
+    }
     const state = useAppStore.getState();
     if (
       state.externalPlaybackActive &&
       isSingleConnectionPlaylist(state.playlist) &&
       !window.confirm(t("archive.confirmCloseExternalPlayerTest"))
-    ) {
+    )
       return;
-    }
-    if (
-      providerBusy() &&
-      !(state.externalPlaybackActive && isSingleConnectionPlaylist(state.playlist))
-    ) {
-      return;
-    }
     const testedSelectionKey = selectionKey(target);
-    const requestId = ++testRequestRef.current;
     const playlistAtStart = state.playlist;
     const now = Math.floor(Date.now() / 1000);
     if (target.programme.start > now) return;
@@ -706,18 +741,17 @@ export function GuideView({
         latencyMs: null,
         error: error instanceof Error ? error.message : String(error),
       };
-    } finally {
-      const currentState = useAppStore.getState();
-      currentState.setArchiveGuideTestRunning(false);
-      if (
-        currentState.playlist === playlistAtStart &&
-        requestId === testRequestRef.current &&
-        selectionKey(selectionRef.current) === testedSelectionKey
-      ) {
-        setTestOutcome(outcome);
-      }
-      setTesting(false);
     }
+    const currentState = useAppStore.getState();
+    currentState.setArchiveGuideTestRunning(false);
+    if (
+      currentState.playlist === playlistAtStart &&
+      requestId === testRequestRef.current &&
+      selectionKey(selectionRef.current) === testedSelectionKey
+    ) {
+      setTestOutcome(outcome);
+    }
+    setTesting(false);
   };
 
   const copyArchiveUrl = async (target: GuideSelection) => {
@@ -1031,9 +1065,20 @@ export function GuideView({
             <button
               type="button"
               disabled={!menuAvailability?.archive}
-              onClick={() => {
+              onClick={async () => {
                 const target = menu.selection;
                 setMenu(null);
+                const initial = useAppStore.getState();
+                const request = ++downloadRequestRef.current;
+                if (isSingleConnectionPlaylist(initial.playlist)) {
+                  const ready = await checkArchiveCast(
+                    initial,
+                    () => request === downloadRequestRef.current,
+                  );
+                  if (request !== downloadRequestRef.current || !archiveRequestIsCurrent(initial))
+                    return;
+                  if (!ready) return;
+                }
                 if (providerBusy()) {
                   useAppStore.getState().setMenuInfo(t("guide.menu.providerBusy"));
                   return;

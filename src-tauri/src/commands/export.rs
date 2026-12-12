@@ -3,7 +3,10 @@ use crate::error::AppError;
 use crate::models::channel::{ChannelResult, ChannelStatus};
 use crate::models::scan_log::ScanDebugLog;
 use crate::state::AppState;
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as FmtWrite;
+use std::io::{BufWriter, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::Manager;
@@ -11,6 +14,7 @@ use tauri_plugin_dialog::DialogExt;
 
 const AUDIO_ONLY_EXPORT_TAG: &str = "#EXTVLCOPT:iptv-checker-audio-only=1";
 const EXPORT_FORMAT_VERSION: u32 = 1;
+const EXPORT_BUF_CAPACITY: usize = 64 * 1024;
 
 fn map_csv_error(error: csv::Error) -> AppError {
     AppError::Other(format!("CSV export failed: {}", error))
@@ -28,7 +32,7 @@ fn now_epoch_ms() -> u64 {
 }
 
 #[derive(serde::Serialize)]
-struct ScanLogJsonExport {
+struct ScanLogJsonExport<'a> {
     version: u32,
     exported_at_epoch_ms: u64,
     /// Logged channels a scoped export left out. `summary` still covers the
@@ -36,9 +40,29 @@ struct ScanLogJsonExport {
     #[serde(skip_serializing_if = "Option::is_none")]
     channels_omitted_by_scope: Option<usize>,
     #[serde(flatten)]
-    scan_log: ScanDebugLog,
+    scan_log: &'a ScanDebugLog,
 }
 
+fn write_scan_log_json_with_version(
+    path: &Path,
+    scan_log: &ScanDebugLog,
+    channels_omitted_by_scope: Option<usize>,
+) -> Result<(), AppError> {
+    let payload = ScanLogJsonExport {
+        version: EXPORT_FORMAT_VERSION,
+        exported_at_epoch_ms: now_epoch_ms(),
+        channels_omitted_by_scope,
+        scan_log,
+    };
+    let file = std::fs::File::create(path).map_err(AppError::Io)?;
+    let mut writer = BufWriter::with_capacity(EXPORT_BUF_CAPACITY, file);
+    serde_json::to_writer_pretty(&mut writer, &payload).map_err(|error| {
+        AppError::Parse(format!("Failed to serialize scan log JSON: {}", error))
+    })?;
+    writer.flush().map_err(AppError::Io)
+}
+
+#[cfg(test)]
 fn serialize_scan_log_json_with_version(
     scan_log: ScanDebugLog,
     channels_omitted_by_scope: Option<usize>,
@@ -47,7 +71,7 @@ fn serialize_scan_log_json_with_version(
         version: EXPORT_FORMAT_VERSION,
         exported_at_epoch_ms: now_epoch_ms(),
         channels_omitted_by_scope,
-        scan_log,
+        scan_log: &scan_log,
     };
     serde_json::to_vec_pretty(&payload)
         .map_err(|error| AppError::Parse(format!("Failed to serialize scan log JSON: {}", error)))
@@ -102,26 +126,75 @@ pub async fn export_app_log(window: tauri::WebviewWindow, text: String) -> Resul
     .await
 }
 
-fn sanitize_csv_cell(value: &str) -> String {
-    let sanitized = value.replace('\u{0000}', "");
-    let starts_with_formula = sanitized
-        .chars()
-        .find(|c| !c.is_whitespace())
-        .map(|c| matches!(c, '=' | '+' | '-' | '@'))
-        .unwrap_or(false);
-
-    if starts_with_formula {
-        format!("'{}", sanitized)
-    } else {
-        sanitized
+#[inline]
+fn format_u64_stack(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if value == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
     }
+    let mut pos = 20;
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[pos..]
 }
 
-fn format_latency(latency_ms: Option<u64>) -> String {
+fn sanitize_csv_cell(value: &str) -> Cow<'_, str> {
+    let bytes = value.as_bytes();
+    let has_nul = bytes.contains(&0);
+    let starts_with_formula = match bytes.first() {
+        Some(&first) if first > b' ' && first < 0x7F => {
+            matches!(first, b'=' | b'+' | b'-' | b'@')
+        }
+        None => false,
+        Some(_) => matches!(
+            value
+                .chars()
+                .find(|&c| c != '\u{0000}' && !c.is_whitespace()),
+            Some('=' | '+' | '-' | '@')
+        ),
+    };
+
+    if !has_nul && !starts_with_formula {
+        return Cow::Borrowed(value);
+    }
+
+    let mut out = String::with_capacity(value.len() + usize::from(starts_with_formula));
+    if starts_with_formula {
+        out.push('\'');
+    }
+    if has_nul {
+        for segment in value.split('\u{0000}') {
+            out.push_str(segment);
+        }
+    } else {
+        out.push_str(value);
+    }
+    Cow::Owned(out)
+}
+
+fn format_latency_bytes<'a>(
+    latency_ms: Option<u64>,
+    stack_buf: &'a mut [u8; 24],
+    float_buf: &'a mut String,
+) -> &'a [u8] {
     match latency_ms {
-        Some(ms) if ms < 1000 => format!("{} ms", ms),
-        Some(ms) => format!("{:.1} s", ms as f64 / 1000.0),
-        None => "Unknown".to_string(),
+        Some(ms) if ms < 1000 => {
+            let mut num = [0u8; 20];
+            let digits = format_u64_stack(ms, &mut num);
+            let len = digits.len();
+            stack_buf[..len].copy_from_slice(digits);
+            stack_buf[len..len + 3].copy_from_slice(b" ms");
+            &stack_buf[..len + 3]
+        }
+        Some(ms) => {
+            float_buf.clear();
+            let _ = write!(float_buf, "{:.1} s", ms as f64 / 1000.0);
+            float_buf.as_bytes()
+        }
+        None => b"Unknown",
     }
 }
 
@@ -133,83 +206,137 @@ pub async fn export_csv(
     include_latency: bool,
 ) -> Result<(), AppError> {
     run_blocking_export("export_csv", move || {
-        use std::io::Write;
-
         let mut file = std::fs::File::create(&path).map_err(AppError::Io)?;
         writeln!(file, "{}", csv_version_marker_row()).map_err(AppError::Io)?;
         let mut writer = csv::WriterBuilder::new()
+            .buffer_capacity(EXPORT_BUF_CAPACITY)
             .has_headers(false)
             .from_writer(file);
 
         // Header matching Python CLI format
-        let mut headers = vec![
-            "Playlist".to_string(),
-            "Channel Number".to_string(),
-            "Total Channels in Playlist".to_string(),
-            "Channel Status".to_string(),
-            "Group Name".to_string(),
-            "Channel Name".to_string(),
-            "Channel ID".to_string(),
-            "Codec".to_string(),
-            "Bit Rate (kbps)".to_string(),
-            "Resolution".to_string(),
-            "Frame Rate".to_string(),
-            "Audio Only".to_string(),
-            "Audio".to_string(),
-            "Error Reason".to_string(),
+        const BASE_HEADERS: &[&str] = &[
+            "Playlist",
+            "Channel Number",
+            "Total Channels in Playlist",
+            "Channel Status",
+            "Group Name",
+            "Channel Name",
+            "Channel ID",
+            "Codec",
+            "Bit Rate (kbps)",
+            "Resolution",
+            "Frame Rate",
+            "Audio Only",
+            "Audio",
+            "Error Reason",
         ];
-        if include_latency {
-            headers.push("Latency".to_string());
-        }
+        const LATENCY_HEADERS: &[&str] = &[
+            "Playlist",
+            "Channel Number",
+            "Total Channels in Playlist",
+            "Channel Status",
+            "Group Name",
+            "Channel Name",
+            "Channel ID",
+            "Codec",
+            "Bit Rate (kbps)",
+            "Resolution",
+            "Frame Rate",
+            "Audio Only",
+            "Audio",
+            "Error Reason",
+            "Latency",
+        ];
+        let headers = if include_latency {
+            LATENCY_HEADERS
+        } else {
+            BASE_HEADERS
+        };
         writer.write_record(headers).map_err(map_csv_error)?;
 
-        let total = results.len();
+        let total_str = results.len().to_string();
+        let total_bytes = total_str.as_bytes();
+        let mut num_buf = [0u8; 20];
+        let mut fps_buf = [0u8; 20];
+        let mut latency_stack = [0u8; 24];
+        let mut codec_buf = String::with_capacity(32);
+        let mut bitrate_buf = String::with_capacity(32);
+        let mut audio_buf = String::with_capacity(48);
+        let mut latency_float_buf = String::with_capacity(16);
+        let mut record = csv::ByteRecord::with_capacity(256, headers.len());
+
         for (i, r) in results.iter().enumerate() {
+            record.clear();
+
             let playlist_cell = if r.playlist.trim().is_empty() {
                 playlist_name.as_str()
             } else {
                 r.playlist.as_str()
             };
-            let status_str = r.status.to_string();
-            let codec = match (&r.codec, &r.hdr_format) {
-                (Some(codec), Some(hdr)) if codec != "Unknown" => format!("{codec} {hdr}"),
-                (Some(_), Some(hdr)) => hdr.clone(),
-                (Some(codec), None) if codec != "Unknown" => codec.clone(),
-                (None, Some(hdr)) => hdr.clone(),
-                _ => "Unknown".to_string(),
-            };
-            let bitrate = r
-                .video_bitrate
-                .as_deref()
-                .map(|b| b.replace("kbps", "").trim().to_string())
-                .unwrap_or_else(|| "Unknown".to_string());
-            let resolution = r.resolution.as_deref().unwrap_or("Unknown");
-            let fps = r.fps.map(|f| f.to_string()).unwrap_or_default();
-            let audio = format_audio_info(r);
-            let audio_only = if r.audio_only { "Yes" } else { "No" };
-            let error_reason = r.error_reason.as_deref().unwrap_or_default();
+            record.push_field(sanitize_csv_cell(playlist_cell).as_bytes());
+            record.push_field(format_u64_stack((i + 1) as u64, &mut num_buf));
+            record.push_field(total_bytes);
+            record.push_field(r.status.as_display_str().as_bytes());
+            record.push_field(sanitize_csv_cell(&r.group).as_bytes());
+            record.push_field(sanitize_csv_cell(&r.name).as_bytes());
+            record.push_field(sanitize_csv_cell(&r.channel_id).as_bytes());
 
-            let mut row = vec![
-                sanitize_csv_cell(playlist_cell),
-                (i + 1).to_string(),
-                total.to_string(),
-                sanitize_csv_cell(&status_str),
-                sanitize_csv_cell(&r.group),
-                sanitize_csv_cell(&r.name),
-                sanitize_csv_cell(&r.channel_id),
-                sanitize_csv_cell(&codec),
-                sanitize_csv_cell(&bitrate),
-                sanitize_csv_cell(resolution),
-                sanitize_csv_cell(&fps),
-                audio_only.to_string(),
-                sanitize_csv_cell(&audio),
-                sanitize_csv_cell(error_reason),
-            ];
-            if include_latency {
-                row.push(sanitize_csv_cell(&format_latency(r.latency_ms)));
+            let codec_str: &str = match (&r.codec, &r.hdr_format) {
+                (Some(codec), Some(hdr)) if codec != "Unknown" => {
+                    codec_buf.clear();
+                    codec_buf.push_str(codec);
+                    codec_buf.push(' ');
+                    codec_buf.push_str(hdr);
+                    codec_buf.as_str()
+                }
+                (Some(_), Some(hdr)) | (None, Some(hdr)) => hdr.as_str(),
+                (Some(codec), None) if codec != "Unknown" => codec.as_str(),
+                _ => "Unknown",
+            };
+            record.push_field(sanitize_csv_cell(codec_str).as_bytes());
+
+            let bitrate_str: &str = match r.video_bitrate.as_deref() {
+                Some(raw) => {
+                    let stripped = raw.strip_suffix("kbps").unwrap_or(raw);
+                    if !stripped.contains("kbps") {
+                        stripped.trim()
+                    } else {
+                        bitrate_buf.clear();
+                        for part in raw.split("kbps") {
+                            bitrate_buf.push_str(part);
+                        }
+                        bitrate_buf.trim()
+                    }
+                }
+                None => "Unknown",
+            };
+            record.push_field(sanitize_csv_cell(bitrate_str).as_bytes());
+
+            let resolution = r.resolution.as_deref().unwrap_or("Unknown");
+            record.push_field(sanitize_csv_cell(resolution).as_bytes());
+
+            if let Some(fps) = r.fps {
+                record.push_field(format_u64_stack(u64::from(fps), &mut fps_buf));
+            } else {
+                record.push_field(b"");
             }
 
-            writer.write_record(row).map_err(map_csv_error)?;
+            record.push_field(if r.audio_only { b"Yes" } else { b"No" });
+
+            audio_buf.clear();
+            write_audio_info_fmt(&mut audio_buf, r);
+            record.push_field(sanitize_csv_cell(&audio_buf).as_bytes());
+
+            let error_reason = r.error_reason.as_deref().unwrap_or_default();
+            record.push_field(sanitize_csv_cell(error_reason).as_bytes());
+
+            if include_latency {
+                let lat =
+                    format_latency_bytes(r.latency_ms, &mut latency_stack, &mut latency_float_buf);
+                record.push_field(lat);
+            }
+
+            writer.write_byte_record(&record).map_err(map_csv_error)?;
         }
 
         writer.flush().map_err(AppError::Io)?;
@@ -235,31 +362,52 @@ pub(crate) fn write_split_playlists(
     keep_empty: bool,
 ) -> Result<(), AppError> {
     #[derive(Default)]
-    struct SplitBuckets {
-        working: Vec<String>,
-        low_quality: Vec<String>,
-        dead: Vec<String>,
-        geoblocked: Vec<String>,
-        drm: Vec<String>,
+    struct SplitBuckets<'a> {
+        working: Vec<&'a ChannelResult>,
+        low_quality: Vec<&'a ChannelResult>,
+        dead: Vec<&'a ChannelResult>,
+        geoblocked: Vec<&'a ChannelResult>,
+        drm: Vec<&'a ChannelResult>,
     }
 
-    let mut playlists: BTreeMap<String, SplitBuckets> = BTreeMap::new();
+    let mut playlists: BTreeMap<String, SplitBuckets<'_>> = BTreeMap::new();
+    let mut key_cache: HashMap<&str, String> = HashMap::new();
+    let mut last_playlist: Option<(&str, String)> = None;
 
     for r in results {
-        let playlist_key = playlist_file_key(&r.playlist);
-        let buckets = playlists.entry(playlist_key).or_default();
-        let entry = build_m3u_entry(r);
+        let playlist_key = match &last_playlist {
+            Some((prev, key)) if *prev == r.playlist.as_str() => key.as_str(),
+            _ => {
+                let raw = r.playlist.as_str();
+                let key = if let Some(cached) = key_cache.get(raw) {
+                    cached.clone()
+                } else {
+                    let computed = playlist_file_key(raw);
+                    key_cache.insert(raw, computed.clone());
+                    computed
+                };
+                last_playlist = Some((raw, key));
+                last_playlist
+                    .as_ref()
+                    .expect("last_playlist just populated")
+                    .1
+                    .as_str()
+            }
+        };
+        let buckets = if let Some(existing) = playlists.get_mut(playlist_key) {
+            existing
+        } else {
+            playlists.entry(playlist_key.to_string()).or_default()
+        };
         match r.status {
             // Same rule as Dispatcharr Fix all's low-quality policy.
-            ChannelStatus::Alive if r.low_bitrate || r.frozen_video => {
-                buckets.low_quality.push(entry)
-            }
-            ChannelStatus::Alive => buckets.working.push(entry),
-            ChannelStatus::Dead | ChannelStatus::Placeholder => buckets.dead.push(entry),
-            ChannelStatus::Drm => buckets.drm.push(entry),
+            ChannelStatus::Alive if r.low_bitrate || r.frozen_video => buckets.low_quality.push(r),
+            ChannelStatus::Alive => buckets.working.push(r),
+            ChannelStatus::Dead | ChannelStatus::Placeholder => buckets.dead.push(r),
+            ChannelStatus::Drm => buckets.drm.push(r),
             ChannelStatus::Geoblocked
             | ChannelStatus::GeoblockedConfirmed
-            | ChannelStatus::GeoblockedUnconfirmed => buckets.geoblocked.push(entry),
+            | ChannelStatus::GeoblockedUnconfirmed => buckets.geoblocked.push(r),
             _ => {}
         }
     }
@@ -282,7 +430,7 @@ pub(crate) fn write_split_playlists(
             } else {
                 bucket.to_string()
             };
-            write_m3u_file(&export_target_path(base_path, &suffix), &entries)?;
+            write_m3u_results(&export_target_path(base_path, &suffix), entries)?;
         }
     }
 
@@ -295,46 +443,37 @@ pub async fn export_renamed(
     base_path: String,
 ) -> Result<(), AppError> {
     run_blocking_export("export_renamed", move || {
-        use std::io::Write;
-
         let path = export_target_path(&base_path, "renamed");
-        let mut file = std::fs::File::create(&path).map_err(AppError::Io)?;
-        writeln!(file, "#EXTM3U").map_err(AppError::Io)?;
+        let file = std::fs::File::create(&path).map_err(AppError::Io)?;
+        let mut writer = BufWriter::with_capacity(EXPORT_BUF_CAPACITY, file);
+        writer.write_all(b"#EXTM3U\n").map_err(AppError::Io)?;
 
         for r in &results {
             if r.status == ChannelStatus::Alive {
-                // Build renamed EXTINF line
-                let video_info = format_video_info(r);
-                let audio_info = format_audio_info(r);
-                let renamed_name = format!("{} ({} | Audio: {})", r.name, video_info, audio_info);
-
-                // Replace channel name in EXTINF line (respecting quoted attribute values)
-                let extinf = if let Some(pos) = find_unquoted_comma(&r.extinf_line) {
-                    format!("{},{}", &r.extinf_line[..pos], renamed_name)
+                if let Some(pos) = find_unquoted_comma(&r.extinf_line) {
+                    writer
+                        .write_all(&r.extinf_line.as_bytes()[..pos])
+                        .map_err(AppError::Io)?;
+                    writer.write_all(b",").map_err(AppError::Io)?;
+                    writer.write_all(r.name.as_bytes()).map_err(AppError::Io)?;
+                    writer.write_all(b" (").map_err(AppError::Io)?;
+                    write_video_info_io(&mut writer, r).map_err(AppError::Io)?;
+                    writer.write_all(b" | Audio: ").map_err(AppError::Io)?;
+                    write_audio_info_io(&mut writer, r).map_err(AppError::Io)?;
+                    writer.write_all(b")\n").map_err(AppError::Io)?;
                 } else {
-                    r.extinf_line.clone()
-                };
-
-                writeln!(file, "{}", extinf).map_err(AppError::Io)?;
-                for meta in &r.metadata_lines {
-                    writeln!(file, "{}", meta).map_err(AppError::Io)?;
+                    writer
+                        .write_all(r.extinf_line.as_bytes())
+                        .map_err(AppError::Io)?;
+                    writer.write_all(b"\n").map_err(AppError::Io)?;
                 }
-                if let Some(audio_only_metadata) = audio_only_export_metadata(r) {
-                    writeln!(file, "{}", audio_only_metadata).map_err(AppError::Io)?;
-                }
-                writeln!(file, "{}", r.url).map_err(AppError::Io)?;
+                write_m3u_entry_tail(&mut writer, r).map_err(AppError::Io)?;
             } else {
-                writeln!(file, "{}", r.extinf_line).map_err(AppError::Io)?;
-                for meta in &r.metadata_lines {
-                    writeln!(file, "{}", meta).map_err(AppError::Io)?;
-                }
-                if let Some(audio_only_metadata) = audio_only_export_metadata(r) {
-                    writeln!(file, "{}", audio_only_metadata).map_err(AppError::Io)?;
-                }
-                writeln!(file, "{}", r.url).map_err(AppError::Io)?;
+                write_m3u_entry_to(&mut writer, r).map_err(AppError::Io)?;
             }
         }
 
+        writer.flush().map_err(AppError::Io)?;
         Ok(())
     })
     .await
@@ -343,8 +482,7 @@ pub async fn export_renamed(
 #[tauri::command]
 pub async fn export_m3u(results: Vec<ChannelResult>, path: String) -> Result<(), AppError> {
     run_blocking_export("export_m3u", move || {
-        let entries = results.iter().map(build_m3u_entry).collect::<Vec<String>>();
-        write_m3u_file(Path::new(&path), &entries)
+        write_m3u_results(Path::new(&path), &results)
     })
     .await
 }
@@ -374,26 +512,41 @@ pub async fn export_scan_log_json(
             }
             None => (scan_log, None),
         };
-        let bytes = serialize_scan_log_json_with_version(scan_log, omitted)?;
-        std::fs::write(path, bytes).map_err(AppError::Io)?;
-        Ok(())
+        write_scan_log_json_with_version(Path::new(&path), &scan_log, omitted)
     })
     .await
 }
 
-fn build_m3u_entry(r: &ChannelResult) -> String {
-    let mut entry = r.extinf_line.clone();
+fn write_m3u_entry_tail<W: IoWrite>(writer: &mut W, r: &ChannelResult) -> std::io::Result<()> {
     for meta in &r.metadata_lines {
-        entry.push('\n');
-        entry.push_str(meta);
+        writer.write_all(meta.as_bytes())?;
+        writer.write_all(b"\n")?;
     }
     if let Some(audio_only_metadata) = audio_only_export_metadata(r) {
-        entry.push('\n');
-        entry.push_str(audio_only_metadata);
+        writer.write_all(audio_only_metadata.as_bytes())?;
+        writer.write_all(b"\n")?;
     }
-    entry.push('\n');
-    entry.push_str(&r.url);
-    entry
+    writer.write_all(r.url.as_bytes())?;
+    writer.write_all(b"\n")
+}
+
+fn write_m3u_entry_to<W: IoWrite>(writer: &mut W, r: &ChannelResult) -> std::io::Result<()> {
+    writer.write_all(r.extinf_line.as_bytes())?;
+    writer.write_all(b"\n")?;
+    write_m3u_entry_tail(writer, r)
+}
+
+fn write_m3u_results<'a>(
+    path: &Path,
+    results: impl IntoIterator<Item = &'a ChannelResult>,
+) -> Result<(), AppError> {
+    let file = std::fs::File::create(path).map_err(AppError::Io)?;
+    let mut writer = BufWriter::with_capacity(EXPORT_BUF_CAPACITY, file);
+    writer.write_all(b"#EXTM3U\n").map_err(AppError::Io)?;
+    for r in results {
+        write_m3u_entry_to(&mut writer, r).map_err(AppError::Io)?;
+    }
+    writer.flush().map_err(AppError::Io)
 }
 
 fn audio_only_export_metadata(result: &ChannelResult) -> Option<&'static str> {
@@ -448,68 +601,101 @@ fn playlist_file_key(playlist: &str) -> String {
     }
 }
 
-fn write_m3u_file(path: &Path, entries: &[String]) -> Result<(), AppError> {
-    use std::io::Write;
-    let mut file = std::fs::File::create(path).map_err(AppError::Io)?;
-    writeln!(file, "#EXTM3U").map_err(AppError::Io)?;
-    for entry in entries {
-        writeln!(file, "{}", entry).map_err(AppError::Io)?;
-    }
-    Ok(())
-}
-
-fn format_video_info(r: &ChannelResult) -> String {
-    let mut parts = Vec::new();
+fn write_video_info_io<W: IoWrite>(writer: &mut W, r: &ChannelResult) -> std::io::Result<()> {
+    let mut wrote_any = false;
     if let Some(ref res) = r.resolution
         && res != "Unknown"
     {
-        let res_display = if let Some(fps) = r.fps {
-            format!("{}{}", res, fps)
-        } else {
-            res.clone()
-        };
-        parts.push(res_display);
+        writer.write_all(res.as_bytes())?;
+        if let Some(fps) = r.fps {
+            write!(writer, "{fps}")?;
+        }
+        wrote_any = true;
     }
     if let Some(ref codec) = r.codec
         && codec != "Unknown"
     {
-        parts.push(codec.clone());
+        if wrote_any {
+            writer.write_all(b" ")?;
+        }
+        writer.write_all(codec.as_bytes())?;
+        wrote_any = true;
     }
     if let Some(ref hdr_format) = r.hdr_format {
-        parts.push(hdr_format.clone());
+        if wrote_any {
+            writer.write_all(b" ")?;
+        }
+        writer.write_all(hdr_format.as_bytes())?;
+        wrote_any = true;
     }
-    let base = if parts.is_empty() {
-        "Unknown".to_string()
-    } else {
-        parts.join(" ")
-    };
+    if !wrote_any {
+        writer.write_all(b"Unknown")?;
+    }
     if let Some(ref bitrate) = r.video_bitrate
         && bitrate != "Unknown"
         && bitrate != "N/A"
     {
-        return format!("{} ({})", base, bitrate);
+        writer.write_all(b" (")?;
+        writer.write_all(bitrate.as_bytes())?;
+        writer.write_all(b")")?;
     }
-    base
+    Ok(())
 }
 
-fn format_audio_info(r: &ChannelResult) -> String {
-    let mut parts = Vec::new();
+fn write_audio_info_io<W: IoWrite>(writer: &mut W, r: &ChannelResult) -> std::io::Result<()> {
+    let mut wrote_any = false;
     if let Some(ref bitrate) = r.audio_bitrate {
-        parts.push(format!("{bitrate} kbps"));
+        writer.write_all(bitrate.as_bytes())?;
+        writer.write_all(b" kbps")?;
+        wrote_any = true;
     }
     if let Some(ref codec) = r.audio_codec
         && codec != "Unknown"
     {
-        parts.push(codec.clone());
+        if wrote_any {
+            writer.write_all(b" ")?;
+        }
+        writer.write_all(codec.as_bytes())?;
+        wrote_any = true;
     }
     if let Some(ref layout) = r.audio_channel_layout {
-        parts.push(layout.clone());
+        if wrote_any {
+            writer.write_all(b" ")?;
+        }
+        writer.write_all(layout.as_bytes())?;
+        wrote_any = true;
     }
+    if !wrote_any {
+        writer.write_all(b"Unknown")?;
+    }
+    Ok(())
+}
 
-    if parts.is_empty() {
-        "Unknown".to_string()
-    } else {
-        parts.join(" ")
+fn write_audio_info_fmt(out: &mut String, r: &ChannelResult) {
+    let mut wrote_any = false;
+    if let Some(ref bitrate) = r.audio_bitrate {
+        out.push_str(bitrate);
+        out.push_str(" kbps");
+        wrote_any = true;
+    }
+    if let Some(ref codec) = r.audio_codec
+        && codec != "Unknown"
+    {
+        if wrote_any {
+            out.push(' ');
+        }
+        out.push_str(codec);
+        wrote_any = true;
+    }
+    if let Some(ref layout) = r.audio_channel_layout {
+        if wrote_any {
+            out.push(' ');
+        }
+        out.push_str(layout);
+        wrote_any = true;
+    }
+    if !wrote_any {
+        out.push_str("Unknown");
     }
 }
 
@@ -875,6 +1061,80 @@ mod tests {
         );
         // Only scoped exports carry the marker.
         assert!(value.get("channels_omitted_by_scope").is_none());
+    }
+
+    #[tokio::test]
+    async fn export_renamed_and_csv_streaming_preserve_exact_formatting() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be monotonic")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("iptv-export-roundtrip-{unique}"));
+        std::fs::create_dir(&dir).expect("temp dir should be creatable");
+
+        let mut alive = sample_result("News One", "News", "n1");
+        alive.extinf_line = "#EXTINF:-1 tvg-id=\"n1\",News One".to_string();
+        alive.hdr_format = Some("HDR10".to_string());
+        alive.audio_channel_layout = Some("5.1".to_string());
+        alive.metadata_lines = vec!["#EXTVLCOPT:http-user-agent=Test".to_string()];
+
+        let mut dead = sample_result("Dead One", "News", "d1");
+        dead.status = ChannelStatus::Dead;
+        dead.extinf_line = "#EXTINF:-1,Dead One".to_string();
+        dead.url = "http://example.com/dead.ts".to_string();
+
+        let base = dir.join("list.m3u8").to_string_lossy().to_string();
+        export_renamed(vec![alive.clone(), dead.clone()], base)
+            .await
+            .expect("renamed export should succeed");
+
+        let renamed =
+            std::fs::read_to_string(dir.join("list_renamed.m3u8")).expect("renamed readable");
+        let expected = "\
+#EXTM3U
+#EXTINF:-1 tvg-id=\"n1\",News One (1080p30 H264 HDR10 (5000 kbps) | Audio: 192 kbps AAC 5.1)
+#EXTVLCOPT:http-user-agent=Test
+http://example.com/live.m3u8
+#EXTINF:-1,Dead One
+http://example.com/dead.ts
+";
+        assert_eq!(renamed, expected);
+
+        // NUL before formula prefix still gets escaped cleanly in sanitize_csv_cell.
+        assert_eq!(sanitize_csv_cell("\u{0000}=SUM(1)"), "'=SUM(1)");
+        assert_eq!(sanitize_csv_cell(" \u{0000} +cmd"), "'  +cmd");
+        assert!(matches!(sanitize_csv_cell("clean cell"), Cow::Borrowed(_)));
+
+        let csv_path = dir.join("roundtrip.csv");
+        let mut multi_kbps = alive;
+        multi_kbps.video_bitrate = Some("5000 kbps kbps".to_string());
+        let mut tricky = sample_result(
+            "\"Quoted\", Name\nLine2",
+            "\u{0000}=Group,\"A\"\r\nB",
+            "id\u{0000}1",
+        );
+        tricky.error_reason = Some("\u{0000}+cmd,\"err\"".to_string());
+        tricky.fps = None;
+        export_csv(
+            vec![multi_kbps, tricky],
+            csv_path.to_string_lossy().to_string(),
+            "List".to_string(),
+            true,
+        )
+        .await
+        .expect("csv export should succeed");
+        let (_, _, rows) = read_exported_csv(&csv_path);
+        assert_eq!(rows[0].get(7), Some("H264 HDR10"));
+        assert_eq!(rows[0].get(8), Some("5000"));
+        assert_eq!(rows[0].get(12), Some("192 kbps AAC 5.1"));
+        assert_eq!(rows[0].get(14), Some("230 ms"));
+        assert_eq!(rows[1].get(4), Some("'=Group,\"A\"\r\nB"));
+        assert_eq!(rows[1].get(5), Some("\"Quoted\", Name\nLine2"));
+        assert_eq!(rows[1].get(6), Some("id1"));
+        assert_eq!(rows[1].get(10), Some(""));
+        assert_eq!(rows[1].get(13), Some("'+cmd,\"err\""));
+
+        std::fs::remove_dir_all(dir).expect("temp dir should be removable");
     }
 }
 

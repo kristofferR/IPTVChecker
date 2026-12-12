@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::engine::host::Host;
@@ -15,6 +17,7 @@ const V2_DIR_NAME: &str = "scan-history-v2";
 const V2_INDEX_FILE_NAME: &str = "index.json";
 const V2_LOCK_FILE_NAME: &str = "index.lock";
 const V2_RUNS_DIR_NAME: &str = "runs";
+const RUN_FILE_WRITE_BUF_CAPACITY: usize = 128 * 1024;
 
 // ── V1 types (for migration) ──────────────────────────────────────────────
 
@@ -162,45 +165,79 @@ fn clamp_history_limit(limit: usize) -> usize {
     limit.clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT)
 }
 
-use crate::urlnorm::canonicalize_stream_url;
+use crate::urlnorm::canonicalize_stream_url_cow;
 
-fn channel_identity_key(result: &ChannelResult) -> String {
-    let base_url = result.stream_url.as_deref().unwrap_or(&result.url);
-    canonicalize_stream_url(base_url)
+/// 3-field zero-copy projection of a persisted `ChannelResult` used for diffing
+/// against a previous run without allocating the other 39 fields (or unescaped URLs).
+#[derive(Deserialize)]
+struct ChannelDiffRecord<'a> {
+    #[serde(borrow)]
+    url: Cow<'a, str>,
+    #[serde(default, borrow)]
+    stream_url: Option<Cow<'a, str>>,
+    status: ChannelStatus,
+}
+
+trait DiffChannel {
+    fn identity_url(&self) -> &str;
+    fn status(&self) -> ChannelStatus;
+}
+
+impl DiffChannel for ChannelResult {
+    fn identity_url(&self) -> &str {
+        self.stream_url.as_deref().unwrap_or(&self.url)
+    }
+
+    fn status(&self) -> ChannelStatus {
+        self.status
+    }
+}
+
+impl DiffChannel for ChannelDiffRecord<'_> {
+    fn identity_url(&self) -> &str {
+        self.stream_url.as_deref().unwrap_or(self.url.as_ref())
+    }
+
+    fn status(&self) -> ChannelStatus {
+        self.status
+    }
 }
 
 fn is_alive(status: &ChannelStatus) -> bool {
     matches!(status, ChannelStatus::Alive | ChannelStatus::Drm)
 }
 
-fn compute_history_diff_from_results(
-    newer_results: &[ChannelResult],
-    older_results: &[ChannelResult],
+fn compute_history_diff<N: DiffChannel, O: DiffChannel>(
+    newer_results: &[N],
+    older_results: &[O],
 ) -> ScanHistoryDiff {
-    let newer_map: HashMap<String, ChannelStatus> = newer_results
-        .iter()
-        .map(|result| (channel_identity_key(result), result.status))
-        .collect();
-    let older_map: HashMap<String, ChannelStatus> = older_results
-        .iter()
-        .map(|result| (channel_identity_key(result), result.status))
-        .collect();
+    let mut newer_map: HashMap<Cow<'_, str>, ChannelStatus> =
+        HashMap::with_capacity(newer_results.len());
+    for result in newer_results {
+        newer_map.insert(
+            canonicalize_stream_url_cow(result.identity_url()),
+            result.status(),
+        );
+    }
 
-    let channels_gained = newer_map
-        .keys()
-        .filter(|key| !older_map.contains_key(*key))
-        .count();
-    let channels_lost = older_map
-        .keys()
-        .filter(|key| !newer_map.contains_key(*key))
-        .count();
+    let mut older_map: HashMap<Cow<'_, str>, ChannelStatus> =
+        HashMap::with_capacity(older_results.len());
+    for result in older_results {
+        older_map.insert(
+            canonicalize_stream_url_cow(result.identity_url()),
+            result.status(),
+        );
+    }
 
+    let mut channels_gained = 0usize;
+    let mut matched_in_older = 0usize;
     let mut status_changed = 0usize;
     let mut became_alive = 0usize;
     let mut became_dead = 0usize;
 
     for (key, new_status) in &newer_map {
         if let Some(old_status) = older_map.get(key) {
+            matched_in_older += 1;
             if new_status != old_status {
                 status_changed += 1;
             }
@@ -210,8 +247,11 @@ fn compute_history_diff_from_results(
             if is_alive(old_status) && !is_alive(new_status) {
                 became_dead += 1;
             }
+        } else {
+            channels_gained += 1;
         }
     }
+    let channels_lost = older_map.len() - matched_in_older;
 
     ScanHistoryDiff {
         channels_gained,
@@ -220,6 +260,13 @@ fn compute_history_diff_from_results(
         became_alive,
         became_dead,
     }
+}
+
+fn compute_history_diff_from_results(
+    newer_results: &[ChannelResult],
+    older_results: &[ChannelResult],
+) -> ScanHistoryDiff {
+    compute_history_diff(newer_results, older_results)
 }
 
 // ── V2 directory layout helpers ────────────────────────────────────────────
@@ -299,6 +346,69 @@ fn save_v2_index(base_dir: &Path, index: &HistoryIndexV2) -> Result<(), AppError
     crate::engine::disk::atomic_write(&index_path, &tmp_path, &bytes)
 }
 
+fn contains_catchup_source_ci(haystack: &str) -> bool {
+    const NEEDLE: &[u8] = b"catchup-source";
+    let bytes = haystack.as_bytes();
+    if bytes.len() < NEEDLE.len() {
+        return false;
+    }
+    // Anchor on the hyphen at byte 7 of "catchup-source" to skip nearly all
+    // positions in one byte check.
+    let mut i = 7usize;
+    let end = bytes.len() - 6;
+    while i < end {
+        if bytes[i] == b'-' && bytes[i - 7..i + 7].eq_ignore_ascii_case(NEEDLE) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn needs_extinf_sanitization(extinf_line: &str) -> bool {
+    if extinf_line.is_ascii() {
+        contains_catchup_source_ci(extinf_line)
+    } else {
+        static CATCHUP_SOURCE_UNICODE_RE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)catchup-source").expect("valid catchup-source regex")
+            });
+        CATCHUP_SOURCE_UNICODE_RE.is_match(extinf_line)
+    }
+}
+
+enum MaybeSanitized<'a> {
+    Borrowed(&'a ChannelResult),
+    Owned(Box<ChannelResult>),
+}
+
+impl serde::Serialize for MaybeSanitized<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Borrowed(result) => result.serialize(serializer),
+            Self::Owned(result) => result.serialize(serializer),
+        }
+    }
+}
+
+fn prepare_persisted_result(result: &ChannelResult) -> MaybeSanitized<'_> {
+    let needs_extinf = needs_extinf_sanitization(&result.extinf_line);
+    if result.catchup_source.is_none() && !needs_extinf {
+        return MaybeSanitized::Borrowed(result);
+    }
+    let mut sanitized = result.clone();
+    if let Some(catchup_source) = sanitized.catchup_source.as_deref() {
+        sanitized.catchup_source = Some(crate::engine::resume::sanitize_url_for_persistence(
+            catchup_source,
+        ));
+    }
+    if needs_extinf {
+        sanitized.extinf_line =
+            crate::engine::resume::sanitize_extinf_for_persistence(&sanitized.extinf_line);
+    }
+    MaybeSanitized::Owned(Box::new(sanitized))
+}
+
 fn write_run_file(
     base_dir: &Path,
     run_id: &str,
@@ -310,36 +420,53 @@ fn write_run_file(
     std::fs::create_dir_all(&runs_dir).map_err(AppError::Io)?;
 
     let run_path = v2_run_file_path(base_dir, run_id);
-    // Credentials are stripped one result at a time, so a large scan is
-    // never copied whole.
-    let persisted = results.iter().map(|result| {
-        let mut result = result.clone();
-        result.catchup_source = result
-            .catchup_source
-            .as_deref()
-            .map(crate::engine::resume::sanitize_url_for_persistence);
-        result.extinf_line =
-            crate::engine::resume::sanitize_extinf_for_persistence(&result.extinf_line);
-        result
-    });
-    let mut bytes = Vec::new();
-    serde_json::Serializer::new(&mut bytes)
-        .collect_seq(persisted)
-        .map_err(|error| {
-            AppError::Parse(format!(
-                "Failed to serialize run file {}: {}",
-                run_id, error
-            ))
-        })?;
-    std::fs::write(&run_path, bytes).map_err(AppError::Io)?;
-    Ok(())
+    let tmp_path = runs_dir.join(format!("{run_id}.json.tmp"));
+    // Borrow unmodified results directly and only clone/sanitize rows that
+    // actually carry a catchup-source credential template.
+    let persisted = results.iter().map(prepare_persisted_result);
+
+    let write_result = (|| -> Result<(), AppError> {
+        let file = std::fs::File::create(&tmp_path).map_err(AppError::Io)?;
+        let mut writer = BufWriter::with_capacity(RUN_FILE_WRITE_BUF_CAPACITY, file);
+        serde_json::Serializer::new(&mut writer)
+            .collect_seq(persisted)
+            .map_err(|error| {
+                AppError::Parse(format!(
+                    "Failed to serialize run file {}: {}",
+                    run_id, error
+                ))
+            })?;
+        writer.flush().map_err(AppError::Io)
+    })();
+
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    crate::engine::disk::atomic_rename(&run_path, &tmp_path)
 }
 
+#[cfg(test)]
 fn load_run_file(base_dir: &Path, run_id: &str) -> Result<Vec<ChannelResult>, AppError> {
     let run_path = v2_run_file_path(base_dir, run_id);
     let bytes = std::fs::read(&run_path).map_err(AppError::Io)?;
     serde_json::from_slice(&bytes)
         .map_err(|error| AppError::Parse(format!("Failed to parse run file {}: {}", run_id, error)))
+}
+
+fn load_run_file_for_diff(
+    base_dir: &Path,
+    run_id: &str,
+    newer_results: &[ChannelResult],
+) -> Result<ScanHistoryDiff, AppError> {
+    let run_path = v2_run_file_path(base_dir, run_id);
+    let bytes = std::fs::read(&run_path).map_err(AppError::Io)?;
+    let prev_results: Vec<ChannelDiffRecord<'_>> =
+        serde_json::from_slice(&bytes).map_err(|error| {
+            AppError::Parse(format!("Failed to parse run file {}: {}", run_id, error))
+        })?;
+    Ok(compute_history_diff(newer_results, &prev_results))
 }
 
 fn delete_run_file(base_dir: &Path, run_id: &str) {
@@ -543,16 +670,21 @@ fn append_scan_history_at_dir(
     let scope_key = build_scope_key(config);
 
     // Find most recent entry with same playlist_key AND scope_key
-    let mut candidates: Vec<&IndexEntryV2> = index
+    let prev_entry = index
         .entries
         .iter()
         .filter(|e| e.playlist_key == playlist_key && e.scope_key == scope_key)
-        .collect();
-    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.scanned_at_epoch_ms));
+        .reduce(|best, entry| {
+            if entry.scanned_at_epoch_ms > best.scanned_at_epoch_ms {
+                entry
+            } else {
+                best
+            }
+        });
 
-    let diff = if let Some(prev_entry) = candidates.first() {
-        match load_run_file(base_dir, &prev_entry.id) {
-            Ok(prev_results) => Some(compute_history_diff_from_results(results, &prev_results)),
+    let diff = if let Some(prev_entry) = prev_entry {
+        match load_run_file_for_diff(base_dir, &prev_entry.id, results) {
+            Ok(diff) => Some(diff),
             Err(error) => {
                 log::warn!(
                     "Failed to load previous run file {} for diff computation: {}",
@@ -684,8 +816,13 @@ pub async fn get_scan_history(
     playlist_path: String,
     source_identity: Option<String>,
 ) -> Result<Vec<ScanHistoryItem>, AppError> {
-    let base_dir = history_base_dir(&app)?;
-    get_scan_history_from_dir(&base_dir, &playlist_path, source_identity.as_deref())
+    let data_dir = app.app_data_dir()?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&data_dir).map_err(AppError::Io)?;
+        get_scan_history_from_dir(&data_dir, &playlist_path, source_identity.as_deref())
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("Scan history load task failed: {error}")))?
 }
 
 #[tauri::command]
@@ -694,8 +831,13 @@ pub async fn clear_scan_history(
     playlist_path: String,
     source_identity: Option<String>,
 ) -> Result<usize, AppError> {
-    let base_dir = history_base_dir(&app)?;
-    clear_scan_history_at_dir(&base_dir, &playlist_path, source_identity.as_deref())
+    let data_dir = app.app_data_dir()?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&data_dir).map_err(AppError::Io)?;
+        clear_scan_history_at_dir(&data_dir, &playlist_path, source_identity.as_deref())
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("Scan history clear task failed: {error}")))?
 }
 
 #[cfg(test)]
@@ -1417,5 +1559,106 @@ http://streams.example.com/c.m3u8
         assert_eq!(diff.became_dead, 1);
 
         let _ = std::fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn write_run_file_sanitizes_only_catchup_rows_and_projected_diff_matches_full() {
+        let root = create_test_root_dir("projected-diff");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut prev_clean =
+            sample_result("http://Example.COM:80/live/1.ts#frag", ChannelStatus::Dead);
+        prev_clean.extinf_line = "#EXTINF:-1 group-title=\"News\",Clean".to_string();
+
+        let mut prev_catchup = sample_result("http://example.com/live/2.ts", ChannelStatus::Alive);
+        prev_catchup.catchup_source = Some(
+            "http://archive.example.com/timeshift/alice/secret/60/100/2.ts?token=abc".to_string(),
+        );
+        prev_catchup.extinf_line =
+            "#EXTINF:-1 CATCHUP-SOURCE=\"http://archive.example.com/timeshift/alice/secret/60/100/2.ts?token=abc\",Archive".to_string();
+
+        let prev_lost = sample_result("http://example.com/live/3.ts", ChannelStatus::Alive);
+
+        let mut prev_unicode_catchup =
+            sample_result("http://example.com/live/4.ts", ChannelStatus::Alive);
+        prev_unicode_catchup.extinf_line = "#EXTINF:-1 catchup-\u{017f}ource=\"https://archive:unicode-secret@example.com/timeshift?token=uni\",UnicodeArchive".to_string();
+
+        // Clean international Unicode rows must stay borrowed without cloning.
+        let mut clean_unicode =
+            sample_result("http://example.com/live/99.ts", ChannelStatus::Alive);
+        clean_unicode.extinf_line =
+            "#EXTINF:-1 group-title=\"Émissions\",Chaîne Café 日本語".to_string();
+        assert!(matches!(
+            prepare_persisted_result(&clean_unicode),
+            MaybeSanitized::Borrowed(_)
+        ));
+        assert!(matches!(
+            prepare_persisted_result(&prev_unicode_catchup),
+            MaybeSanitized::Owned(_)
+        ));
+
+        let prev_results = vec![prev_clean, prev_catchup, prev_lost, prev_unicode_catchup];
+        write_run_file(&root, "run-prev", &prev_results).expect("write_run_file should succeed");
+
+        let loaded = load_run_file(&root, "run-prev").expect("load_run_file should succeed");
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(
+            loaded[0].extinf_line,
+            "#EXTINF:-1 group-title=\"News\",Clean"
+        );
+        assert!(
+            !loaded[1]
+                .catchup_source
+                .as_deref()
+                .unwrap()
+                .contains("secret")
+        );
+        assert!(!loaded[1].extinf_line.contains("secret"));
+        assert!(!loaded[3].extinf_line.contains("unicode-secret"));
+        assert!(!loaded[3].extinf_line.contains("token=uni"));
+        assert!(!v2_runs_dir(&root).join("run-prev.json.tmp").exists());
+
+        let newer_results = vec![
+            sample_result("http://example.com/live/1.ts", ChannelStatus::Alive),
+            sample_result("http://example.com/live/2.ts", ChannelStatus::Dead),
+            sample_result("http://example.com/live/4.ts", ChannelStatus::Alive),
+            sample_result("http://example.com/live/5.ts", ChannelStatus::Alive),
+        ];
+
+        let projected =
+            load_run_file_for_diff(&root, "run-prev", &newer_results).expect("projected diff");
+        let full = compute_history_diff_from_results(&newer_results, &loaded);
+        assert_eq!(projected.channels_gained, full.channels_gained);
+        assert_eq!(projected.channels_lost, full.channels_lost);
+        assert_eq!(projected.status_changed, full.status_changed);
+        assert_eq!(projected.became_alive, full.became_alive);
+        assert_eq!(projected.became_dead, full.became_dead);
+        assert_eq!(projected.channels_gained, 1);
+        assert_eq!(projected.channels_lost, 1);
+        assert_eq!(projected.became_alive, 1);
+        assert_eq!(projected.became_dead, 1);
+        assert_eq!(projected.status_changed, 2);
+
+        // Verify `#[serde(borrow)] Cow<'a, str>` also handles JSON-escaped URLs cleanly.
+        let escaped_path = v2_run_file_path(&root, "run-escaped");
+        std::fs::write(
+            &escaped_path,
+            br#"[{"url":"http:\/\/example.com\/live\/5.ts?a=1\u0026b=2","stream_url":null,"status":"dead"}]"#,
+        )
+        .expect("escaped json write");
+        let escaped_diff = load_run_file_for_diff(
+            &root,
+            "run-escaped",
+            &[sample_result(
+                "http://example.com/live/5.ts?a=1&b=2",
+                ChannelStatus::Alive,
+            )],
+        )
+        .expect("escaped diff should parse via Cow::Owned");
+        assert_eq!(escaped_diff.channels_gained, 0);
+        assert_eq!(escaped_diff.channels_lost, 0);
+        assert_eq!(escaped_diff.became_alive, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,14 +1,27 @@
 import { describe, expect, it } from "bun:test";
+import { runHideVodUpdate } from "../src/hooks/usePlaylistSources";
+import {
+  applyResultUpdates,
+  buildResultCollectionsFrom,
+  getResultChunks,
+  getResultCount,
+} from "../src/hooks/useScan.helpers";
+import { applyXtreamArchiveUpdatesToPreview } from "../src/lib/archive";
+import { toPendingChannelResult } from "../src/lib/channelResults";
+import { getDispatcharrView } from "../src/lib/dispatcharr";
 import {
   applyContentVisibilityToPreview,
   applySourceFilterToPreview,
+  buildVisiblePlaylistPreview,
   compileSourceFilterRegex,
   hasDirtySourceFilter,
   normalizeSourceFilter,
   resolvePreservedGroupFilter,
   validateSourceFilterPattern,
 } from "../src/lib/sourceFilter";
+import { captureTableSelection } from "../src/lib/tableSelection";
 import type { CurrentSourceDescriptor, PlaylistPreview } from "../src/lib/types";
+import { useAppStore } from "../src/store";
 
 const fileSource: CurrentSourceDescriptor = {
   kind: "path",
@@ -237,4 +250,228 @@ describe("sourceFilter helpers", () => {
       "live.m3u8": ["https://example.com/live.xml"],
     });
   });
+
+  it("fuses source filter and hideVodContent identically to sequential passes", () => {
+    const richPreview: PlaylistPreview = {
+      ...preview,
+      epg_sources: ["https://example.com/a.xml", "https://example.com/b.xml"],
+      epg_sources_by_playlist: {
+        "a.m3u8": ["https://example.com/a.xml"],
+        "b.m3u8": ["https://example.com/b.xml"],
+      },
+      channels: [
+        { ...preview.channels[0], playlist: "a.m3u8" },
+        { ...preview.channels[1], playlist: "b.m3u8" },
+        { ...preview.channels[2], name: "Disney Movie", playlist: "b.m3u8" },
+      ],
+    };
+
+    const sequential = applyContentVisibilityToPreview(
+      applySourceFilterToPreview(richPreview, "disney"),
+      true,
+    );
+    const fused = buildVisiblePlaylistPreview(richPreview, "disney", true);
+    expect(fused).toEqual(sequential);
+    expect(buildVisiblePlaylistPreview(richPreview, "", false)).toBe(richPreview);
+  });
+
+  it("keeps Hide VOD active when Xtream archive enrichment replaces previews mid-reset, and aborts on source replacement", async () => {
+    const baseCollections = buildResultCollectionsFrom(preview.channels, toPendingChannelResult);
+    useAppStore.setState({
+      cachedSourcePreview: preview,
+      playlist: preview,
+      lastAppliedSourceFilter: "",
+      groupFilter: "all",
+      resultChunks: getResultChunks(baseCollections),
+      resultCount: getResultCount(baseCollections),
+      resultPositions: baseCollections.positions,
+      selectedChannel: null,
+      selectedChannelIndices: [8, 107],
+      selectedRowCount: 2,
+      selectedTableSelection: {
+        sourceGeneration: useAppStore.getState().playlistSourceGeneration,
+        rows: [
+          { kind: "stream", index: 8 },
+          { kind: "stream", index: 107 },
+        ],
+      },
+      dispatcharrAddedRows: [],
+    });
+
+    let releaseReset!: () => void;
+    const resetGate = new Promise<void>((resolve) => {
+      releaseReset = resolve;
+    });
+
+    let committedGen = 1;
+    let loadAttemptGen = 1;
+    const hideVodPromise = runHideVodUpdate({
+      hideVodContent: true,
+      isCurrentHideVod: () => true,
+      isCurrentSourceLoad: () => committedGen === 1,
+      cancelProbes: async () => {},
+      syncFromPlaylist: async (channels, _preserve, shouldApply, options) => {
+        await resetGate;
+        if (shouldApply && !shouldApply()) return false;
+        const effective = options?.resolveChannels ? options.resolveChannels() : channels;
+        const rebuilt = buildResultCollectionsFrom(effective, toPendingChannelResult);
+        useAppStore.setState((state) => ({
+          resultChunks: getResultChunks(rebuilt),
+          resultCount: getResultCount(rebuilt),
+          resultPositions: rebuilt.positions,
+          ...(options?.buildCommitPatch ? options.buildCommitPatch(state) : {}),
+        }));
+        return true;
+      },
+    });
+
+    // Simulate BOTH a failed source-open attempt (advancing loadAttemptGen without
+    // committing) AND Xtream archive enrichment replacing preview references while
+    // resetScan is awaiting. Neither should abort Hide VOD.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    loadAttemptGen += 1;
+    expect(loadAttemptGen).toBe(2);
+    const enriched = applyXtreamArchiveUpdatesToPreview(preview, [
+      {
+        index: 8,
+        catchup: "xc",
+        catchup_days: 7,
+        extinf_line: '#EXTINF:-1 catchup="xc" catchup-days="7",SE: Disney Junior [Multi-Audio]',
+      },
+    ]);
+    useAppStore.setState({ cachedSourcePreview: enriched, playlist: enriched });
+
+    releaseReset();
+    expect(await hideVodPromise).toBe(true);
+
+    // VOD channel (index 107) must be hidden AND live channel (index 8) must keep archive enrichment.
+    const after = useAppStore.getState();
+    expect(after.playlist?.channels.map((c) => c.index)).toEqual([8, 42]);
+    expect(after.playlist?.channels[0].catchup).toBe("xc");
+    expect(after.playlist?.channels[0].catchup_days).toBe(7);
+    expect(after.resultCount).toBe(2);
+    expect(after.selectedChannelIndices).toEqual([8]);
+    expect(after.selectedTableSelection?.rows).toEqual([{ kind: "stream", index: 8 }]);
+
+    // Now verify that a newly COMMITTED source DOES abort an in-flight Hide VOD toggle.
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const stalePromise = runHideVodUpdate({
+      hideVodContent: false,
+      isCurrentHideVod: () => true,
+      isCurrentSourceLoad: () => committedGen === 1,
+      cancelProbes: async () => {},
+      syncFromPlaylist: async (_channels, _preserve, shouldApply) => {
+        await secondGate;
+        return shouldApply ? shouldApply() : true;
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    committedGen = 2; // new playlist committed
+    releaseSecond();
+    expect(await stalePromise).toBe(false);
+
+    useAppStore.setState({
+      cachedSourcePreview: null,
+      playlist: null,
+      resultChunks: [],
+      resultCount: 0,
+      resultPositions: new Map(),
+      selectedChannelIndices: [],
+      selectedRowCount: 0,
+      selectedTableSelection: null,
+    });
+  });
 });
+
+it.each([
+  [1, false],
+  [11, false],
+  [11, true],
+] as const)(
+  "preserves selection through Hide VOD rebuild (original index %i, mixed playlist %s)",
+  async (originalIndex, mixed) => {
+    const previous = useAppStore.getState();
+    const live = {
+      ...preview.channels[0],
+      index: 0,
+      extinf_line:
+        '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="100" x-dispatcharr-stream-order="0" x-dispatcharr-stream-count="2",Synthetic live',
+    };
+    const movie = {
+      ...preview.channels[2],
+      index: 10,
+      extinf_line:
+        '#EXTINF:-1 x-dispatcharr-channel-id="20" x-dispatcharr-stream-id="200" x-dispatcharr-stream-order="0" x-dispatcharr-stream-count="1",Synthetic movie',
+    };
+    const channels = originalIndex === 1 ? [live] : [live, movie];
+    if (mixed) channels.push({ ...preview.channels[1], playlist: "ordinary.m3u8" });
+    const cached = { ...preview, channels };
+    const added = toPendingChannelResult({
+      ...live,
+      index: originalIndex,
+      url: "https://example.com/linked.ts",
+      extinf_line:
+        '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="101" x-dispatcharr-stream-order="1" x-dispatcharr-stream-count="2",Synthetic linked',
+    });
+    const rows = [...channels.map(toPendingChannelResult), ...(mixed ? [] : [added])];
+    const selected = mixed ? rows[0] : added;
+    const initial = buildResultCollectionsFrom(rows, (row) => row);
+    const orders = { 10: [100, 101], 20: [200] };
+    try {
+      useAppStore.setState({
+        cachedSourcePreview: cached,
+        playlist: cached,
+        lastAppliedSourceFilter: "",
+        resultChunks: getResultChunks(initial),
+        resultCount: getResultCount(initial),
+        resultPositions: initial.positions,
+        dispatcharrAddedRows: mixed ? [] : [added],
+        dispatcharrOrders: orders,
+        selectedChannel: selected,
+        pendingPlaybackChannel: selected,
+      });
+      previous.setSelectedChannelIndices(
+        [selected.index],
+        1,
+        captureTableSelection(getDispatcharrView(rows, orders), [selected.index]),
+      );
+      for (const hideVodContent of [true, false]) {
+        expect(
+          await runHideVodUpdate({
+            hideVodContent,
+            isCurrentHideVod: () => true,
+            isCurrentSourceLoad: () => true,
+            cancelProbes: async () => {},
+            syncFromPlaylist: async (input, _preserve, _shouldApply, options) => {
+              const effective = options?.resolveChannels?.() ?? input;
+              let rebuilt = buildResultCollectionsFrom(effective, toPendingChannelResult);
+              const extra = options?.extraRows?.(rebuilt) ?? [];
+              rebuilt = applyResultUpdates(rebuilt, extra);
+              useAppStore.setState((state) => ({
+                resultChunks: getResultChunks(rebuilt),
+                resultCount: getResultCount(rebuilt),
+                resultPositions: rebuilt.positions,
+                ...options?.buildCommitPatch?.(state),
+              }));
+              return true;
+            },
+          }),
+        ).toBe(true);
+        const expectedIndex = mixed ? selected.index : hideVodContent ? 1 : originalIndex;
+        const state = useAppStore.getState();
+        expect(state.selectedChannelIndices).toEqual([expectedIndex]);
+        expect(state.selectedTableSelection?.rows).toEqual([
+          { kind: "stream", index: expectedIndex },
+        ]);
+        expect(state.selectedChannel?.index).toBe(expectedIndex);
+        expect(state.selectedChannel?.url).toBe(selected.url);
+        expect(state.pendingPlaybackChannel?.index).toBe(expectedIndex);
+      }
+    } finally {
+      useAppStore.setState(previous);
+    }
+  },
+);

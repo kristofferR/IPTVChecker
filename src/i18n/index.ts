@@ -107,17 +107,23 @@ function withLatinDigits(tag: string): string {
  */
 export async function initI18n({ locale: code, suggested, system }: UiLocale) {
   if (suggested && isLocaleCode(suggested)) {
-    const { default: offered } = await LOCALES[suggested].load();
-    const pitch = flatten(offered, new Map(english));
+    const { LANGUAGE_SUGGESTION_COPY } = await import("./suggestions");
+    const pitch = LANGUAGE_SUGGESTION_COPY[suggested];
     suggestion = {
       code: suggested,
-      available: pitch.get("languagePrompt.available") as string,
-      switchTo: pitch.get("languagePrompt.switchTo") as string,
+      available: pitch.available,
+      switchTo: pitch.switchTo,
     };
+  } else {
+    suggestion = null;
   }
   if (!isLocaleCode(code)) return;
-  const { default: translation } = await LOCALES[code].load();
-  messages = flatten(translation, new Map(english));
+  if (code === "en") {
+    messages = english;
+  } else {
+    const { default: translation } = await LOCALES[code].load();
+    messages = flatten(translation, new Map(english));
+  }
   locale = code;
   formatLocale = withLatinDigits(pickFormatLocale(code, system));
   pluralRules = new Intl.PluralRules(code);

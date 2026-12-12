@@ -1,6 +1,6 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, CircleAlert, CircleCheck, Download, Info, LoaderCircle } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { formatCount, t } from "../i18n";
 import { realCatchupResults, stripFakeCatchupResults } from "../lib/archiveExport";
 import type { ArchiveProbeEntry } from "../lib/archiveProbe";
@@ -11,7 +11,29 @@ import { isScanActive, type ScanState } from "../lib/scanState";
 import { readStoredVisibleColumnOrder } from "../lib/tableColumns";
 import { exportCsv, exportM3u, exportRenamed, exportScanLogJson, exportSplit } from "../lib/tauri";
 import type { ChannelResult } from "../lib/types";
+import { useAppStore } from "../store";
+import type { MenuExportRequest } from "../store/types";
 import { SFChevronDown, SFSquareArrowUp } from "./SFSymbols";
+
+export function shouldExecuteMenuExportRequest(
+  request: MenuExportRequest | null | undefined,
+  lastHandledId: number | null,
+  currentSourceIdentity: string | null | undefined,
+  exporting: boolean,
+  disabled: boolean,
+): boolean {
+  if (!request || lastHandledId === request.id) return false;
+  if (exporting || disabled) return false;
+  if (request.sourceGeneration !== useAppStore.getState().playlistSourceGeneration) return false;
+  if (
+    request.sourceIdentity !== undefined &&
+    currentSourceIdentity !== undefined &&
+    request.sourceIdentity !== currentSourceIdentity
+  ) {
+    return false;
+  }
+  return true;
+}
 
 interface ExportMenuProps {
   scopeCounts: Record<ExportScope, number>;
@@ -20,17 +42,19 @@ interface ExportMenuProps {
   resolveScopeResults: (scope: ExportScope) => ChannelResult[];
   playlistName: string;
   playlistPath: string;
+  sourceIdentity?: string | null;
   disabled: boolean;
+  /** Optional explanation shown if a native File→Export command arrives while disabled. */
+  disabledReason?: string | null;
   showButtonText?: boolean;
-  menuRequest?: {
-    id: number;
-    action: "csv" | "split" | "renamed" | "m3u" | "scanlog";
-  } | null;
+  menuRequest?: MenuExportRequest | null;
+  onConsumeMenuRequest?: (id: number) => void;
   scanState: ScanState;
   isMac?: boolean;
   /** Catch-up verdicts; enables the verdict-based playlist exports once any exist. */
   archiveProbes?: Record<number, ArchiveProbeEntry>;
   catchupVerdictsAvailable?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 interface ExportFeedback {
@@ -38,31 +62,43 @@ interface ExportFeedback {
   message: string;
 }
 
-export function ExportMenu({
-  scopeCounts,
-  defaultScope,
-  resolveScopeResults,
-  playlistName,
-  playlistPath,
-  disabled,
-  showButtonText = true,
-  menuRequest,
-  scanState,
-  isMac,
-  archiveProbes,
-  catchupVerdictsAvailable = false,
-}: ExportMenuProps) {
+export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
+  const {
+    scopeCounts,
+    defaultScope,
+    resolveScopeResults,
+    playlistName,
+    playlistPath,
+    sourceIdentity,
+    disabled,
+    disabledReason,
+    menuRequest,
+    onConsumeMenuRequest,
+    scanState,
+    isMac,
+    archiveProbes,
+    onOpenChange,
+  } = props;
+  const showButtonText = props.showButtonText ?? true;
+  const catchupVerdictsAvailable = props.catchupVerdictsAvailable ?? false;
   const IconExport = isMac ? SFSquareArrowUp : Download;
   const IconChevron = isMac ? SFChevronDown : ChevronDown;
-  const [open, setOpen] = useState(false);
+  const [open, setOpenState] = useState(false);
+  const setOpen = useCallback(
+    (next: boolean) => {
+      setOpenState(next);
+      onOpenChange?.(next);
+    },
+    [onOpenChange],
+  );
   const [busyAction, setBusyAction] = useState<
     "csv" | "split" | "renamed" | "m3u" | "scanlog" | null
   >(null);
   const [feedback, setFeedback] = useState<ExportFeedback | null>(null);
   const [scope, setScope] = useState<ExportScope>("all");
   const ref = useRef<HTMLDivElement>(null);
-  // A request older than this menu is never replayed.
-  const lastMenuRequestId = useRef(menuRequest?.id ?? null);
+  // Start unset so a request queued while lazy ExportMenu was loading runs on mount.
+  const lastMenuRequestId = useRef<number | null>(null);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -72,7 +108,7 @@ export function ExportMenu({
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
-  }, []);
+  }, [setOpen]);
 
   useEffect(() => {
     if (!feedback) return;
@@ -158,11 +194,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.csvFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [playlistName, partialSuffix, resolveScopedResults, showFeedback],
+    [playlistName, partialSuffix, resolveScopedResults, setOpen, showFeedback],
   );
 
   const handleExportSplit = useCallback(
@@ -190,11 +225,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.splitFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [playlistPath, sourceDir, resolveScopedResults, showFeedback],
+    [playlistPath, sourceDir, resolveScopedResults, setOpen, showFeedback],
   );
 
   const handleExportRenamed = useCallback(
@@ -222,11 +256,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.renamedFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [playlistPath, sourceDir, sourceStem, resolveScopedResults, showFeedback],
+    [playlistPath, sourceDir, sourceStem, resolveScopedResults, setOpen, showFeedback],
   );
 
   const handleExportM3u = useCallback(
@@ -259,11 +292,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.m3uFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [sourceStem, partialSuffix, resolveScopedResults, showFeedback],
+    [sourceStem, partialSuffix, resolveScopedResults, setOpen, showFeedback],
   );
 
   const exportCatchupPlaylist = useCallback(
@@ -290,25 +322,22 @@ export function ExportMenu({
         return;
       }
       setBusyAction("m3u");
+      const successMessage =
+        variant === "real"
+          ? t("exportMenu.feedback.realCatchupExported", { count: results.length, path })
+          : t("exportMenu.feedback.strippedCatchupExported", { count: results.length, path });
       try {
         await exportM3u(results, path);
-        showFeedback({
-          kind: "success",
-          message:
-            variant === "real"
-              ? t("exportMenu.feedback.realCatchupExported", { count: results.length, path })
-              : t("exportMenu.feedback.strippedCatchupExported", { count: results.length, path }),
-        });
+        showFeedback({ kind: "success", message: successMessage });
       } catch (err) {
         showFeedback({
           kind: "error",
           message: t("exportMenu.feedback.m3uFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [archiveProbes, resolveScopedResults, showFeedback, sourceStem],
+    [archiveProbes, resolveScopedResults, setOpen, showFeedback, sourceStem],
   );
 
   const handleExportScanLog = useCallback(
@@ -337,8 +366,9 @@ export function ExportMenu({
 
       setBusyAction("scanlog");
       logger.info(`[Export] Starting ${scope} structured scan log export: path=${path}`);
+      const scopedIndices = scoped ? scoped.map((result) => result.index) : null;
       try {
-        await exportScanLogJson(path, scoped?.map((result) => result.index) ?? null);
+        await exportScanLogJson(path, scopedIndices);
         showFeedback({
           kind: "success",
           message: t("exportMenu.feedback.scanLogExported", { path }),
@@ -349,20 +379,31 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.scanLogFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [scanState, sourceStem, partialSuffix, resolveScopedResults, showFeedback],
+    [scanState, sourceStem, partialSuffix, resolveScopedResults, setOpen, showFeedback],
   );
 
   const exporting = busyAction !== null;
 
   useEffect(() => {
     if (!menuRequest || lastMenuRequestId.current === menuRequest.id) return;
-    // Taken even when it cannot run, so it never fires later on its own.
+    // Consume the request immediately so remounts never replay it.
+    const shouldRun = shouldExecuteMenuExportRequest(
+      menuRequest,
+      lastMenuRequestId.current,
+      sourceIdentity,
+      exporting,
+      false,
+    );
     lastMenuRequestId.current = menuRequest.id;
-    if (exporting) return;
+    onConsumeMenuRequest?.(menuRequest.id);
+    if (!shouldRun) return;
+    if (disabled && disabledReason) {
+      showFeedback({ kind: "error", message: disabledReason });
+      return;
+    }
 
     if (menuRequest.action === "csv") {
       void handleExportCsv(defaultScope);
@@ -378,8 +419,13 @@ export function ExportMenu({
     }
   }, [
     menuRequest,
+    sourceIdentity,
+    onConsumeMenuRequest,
     defaultScope,
+    disabled,
+    disabledReason,
     exporting,
+    showFeedback,
     handleExportCsv,
     handleExportSplit,
     handleExportRenamed,
@@ -540,4 +586,4 @@ export function ExportMenu({
       )}
     </div>
   );
-}
+});

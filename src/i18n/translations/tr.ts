@@ -60,6 +60,7 @@ export default {
     dnsFailure: "DNS hatası",
     tlsError: "SSL/TLS hatası",
     invalidUrl: "Geçersiz URL",
+    invalidProxy: "Geçersiz üst akış proxy yapılandırması",
     redirectLoop: "Yönlendirme döngüsü",
     playlistRecursionLimit: "Oynatma listesi iç içe geçme sınırı aşıldı",
     manifestReadFailed: "Manifest gövdesi okunamadı",
@@ -469,6 +470,7 @@ export default {
       invalidSourceFilter: "Geçersiz kaynak filtresi regex ifadesi: {error}",
     },
     verify: {
+      scopeChanged: "Kanal akışları değişti. Hangi kanalların doğrulanacağını onaylayın.",
       label: "Geri izlemeyi doğrula",
       title: "Geri izlemeyi doğrula: gerçek mi sahte mi",
       button: "Doğrula",
@@ -476,6 +478,8 @@ export default {
       busyVerifying: "Doğrulama sürüyor; ilerleme satırından iptal edin",
       busyScanning: "Taramanın bitmesini bekleyin",
       busyOtherTest: "Başka bir geri izleme testi sürüyor",
+      busyDownloading: "Catch-up indirmesinin bitmesini bekleyin",
+      busyCapturing: "Örnek kaydın bitmesini bekleyin",
       mode: "Mod",
       modeQuick: "Hızlı · gerçek mi sahte mi",
       modeQuickCost: "Kanal başına 1 istek",
@@ -1344,6 +1348,7 @@ export default {
       loadingGuide: "Rehber yükleniyor...",
       programmesLabel: "Geri izlenebilir programlar",
       watchFromHere: "Buradan izle",
+      waitForPlaylistUpdate: "Oynatma listesinin güncellenmesinin bitmesini bekleyin",
       waitForScan: "Taramanın bitmesini bekleyin",
       stopPlaybackFirst: "Geri izlemeyi test etmeden önce oynatmayı durdurun",
       confirmExternalPlayerClosed:

@@ -1,11 +1,18 @@
-import type { ScanUiMetrics } from "../hooks/useScan.helpers";
+import type {
+  ResultChunks,
+  ResultPositionIndex,
+  ScanStatusCounts,
+  ScanUiMetrics,
+} from "../hooks/useScan.helpers";
 import type { ArchiveDownload } from "../lib/archiveDownload";
 import type { ArchiveProbeEntry } from "../lib/archiveProbe";
 import type { ArchiveVerifyRun } from "../lib/archiveVerifyRun";
 import type { DispatcharrOrders } from "../lib/dispatcharr";
 import type { OrderChange } from "../lib/dispatcharrEdits";
+import type { ConnectionCastCheckOutcome } from "../lib/lazyPlaybackQueue";
 import type { Platform } from "../lib/platform";
 import type { ScanState } from "../lib/scanState";
+import type { TableSelectionRow } from "../lib/tableSelection";
 import type {
   AppSettings,
   ChannelResult,
@@ -30,6 +37,8 @@ import type { UpdateNotice, UpdatePhase } from "../lib/updateState";
 
 export interface PlaylistSlice {
   playlist: PlaylistPreview | null;
+  /** Monotonic counter incremented synchronously whenever the committed playlist source changes or clears. */
+  playlistSourceGeneration: number;
   cachedSourcePreview: PlaylistPreview | null;
   playlistLoading: boolean;
   playlistLoadProgress: PlaylistLoadProgress | null;
@@ -60,13 +69,18 @@ export interface ScanTelemetry {
 }
 
 export interface ScanCollectionsUpdate {
-  flatResults: ChannelResult[];
-  resultPositions: Map<number, number>;
+  resultChunks: ResultChunks;
+  resultCount: number;
+  resultPositions: ResultPositionIndex;
   uiMetrics: ScanUiMetrics;
+  statusCounts?: ScanStatusCounts;
+  resultsVersion?: number;
+  epgScopeVersion?: number;
 }
 
 export interface ScanRuntimeUpdate {
   duplicateIndices?: Set<number>;
+  duplicateCheckError?: string | null;
   progress?: ScanProgress | null;
   summary?: ScanSummary | null;
   scanState?: ScanState;
@@ -78,15 +92,29 @@ export interface ScanRuntimeUpdate {
 }
 
 export interface ScanSlice {
-  flatResults: ChannelResult[];
-  /** Channel index -> position in `flatResults`. Mutated in place as results
-   *  arrive, so subscribe to `flatResults` to observe changes. */
-  resultPositions: Map<number, number>;
+  /** Immutable 256-element chunks holding live scan results (primary store state). */
+  resultChunks: ResultChunks;
+  /** Total number of rows across `resultChunks`. */
+  resultCount: number;
+  /** Monotonic counter incremented whenever scan results change. */
+  resultsVersion: number;
+  /** Monotonic counter incremented when published rows change `tvg_id` or `content_type`. */
+  epgScopeVersion: number;
+  /** Immutable, snapshot-safe channel index -> position in `resultChunks`.
+   *  Updates to existing rows reuse the same reference; appends copy only touched
+   *  256-entry partitions, so subscribe to `resultChunks` or `resultsVersion` to
+   *  observe every batch update. */
+  resultPositions: ResultPositionIndex;
   uiMetrics: ScanUiMetrics;
+  /** Incremental status & flag tallies maintained in O(batch). */
+  statusCounts: ScanStatusCounts;
   duplicateIndices: Set<number>;
+  duplicateCheckError: string | null;
   progress: ScanProgress | null;
   summary: ScanSummary | null;
   scanState: ScanState;
+  /** Monotonic token incremented whenever a new scan starts or resets. */
+  scanRunToken: number;
   scanError: string | null;
   telemetry: ScanTelemetry;
   screenshotsPaused: boolean;
@@ -97,6 +125,11 @@ export interface ScanSlice {
 
   applyScanCollections: (update: ScanCollectionsUpdate) => void;
   applyScanRuntime: (update: ScanRuntimeUpdate) => void;
+  /** Atomically commits scan collection and runtime updates in one store notification. */
+  applyScanFlush: (
+    collections: ScanCollectionsUpdate | null,
+    runtime: ScanRuntimeUpdate | null,
+  ) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +156,10 @@ export interface FilterSlice {
 export interface ArchiveSlice {
   /** Session-only spot-probe results for catch-up channels, keyed by channel index. */
   archiveProbes: Record<number, ArchiveProbeEntry>;
+  /** Currently running probe entries (O(1) slot updated without spreading `archiveProbes`). */
+  activeArchiveProbes: Record<number, ArchiveProbeEntry>;
+  /** Number of probes currently in `running: true` state across active and committed entries (O(1)). */
+  runningArchiveProbeCount: number;
   /** Changes whenever per-playlist archive state is reset. */
   archiveProbeGeneration: number;
   /** Whether a programme selected in the Guide is being tested. */
@@ -137,6 +174,19 @@ export interface ArchiveSlice {
   archiveDownloads: Record<string, ArchiveDownload>;
 
   setArchiveProbe: (generation: number, index: number, entry: ArchiveProbeEntry) => void;
+  /** Publish or clear a live running probe in O(1) without copying `archiveProbes`. */
+  setActiveArchiveProbe: (
+    generation: number,
+    index: number,
+    entry: ArchiveProbeEntry | null,
+    verifyRun?: ArchiveVerifyRun | null,
+  ) => void;
+  /** Apply multiple probe updates (and optional verify run update) in a single spread. */
+  setArchiveProbesBatch: (
+    generation: number,
+    updates: ReadonlyArray<readonly [number, ArchiveProbeEntry]>,
+    verifyRun?: ArchiveVerifyRun | null,
+  ) => void;
   setArchiveGuideTestRunning: (running: boolean) => void;
   setEpgLoadSummary: (summary: EpgLoadSummary | null) => void;
   setArchiveVerifyRun: (run: ArchiveVerifyRun | null) => void;
@@ -154,9 +204,17 @@ export interface SelectionSlice {
   /** Table rows the selection was made of. A Dispatcharr channel row stands
    *  for all of its streams, so this can be lower than the index count. */
   selectedRowCount: number;
+  selectedTableSelection: {
+    sourceGeneration: number;
+    rows: TableSelectionRow[];
+  } | null;
 
   setSelectedChannel: (channel: ChannelResult | null) => void;
-  setSelectedChannelIndices: (indices: number[], rowCount: number) => void;
+  setSelectedChannelIndices: (
+    indices: number[],
+    rowCount: number,
+    rows?: TableSelectionRow[],
+  ) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +236,8 @@ export interface OpenSourceDialogState {
 export interface MenuExportRequest {
   id: number;
   action: "csv" | "split" | "renamed" | "m3u" | "scanlog";
+  sourceIdentity?: string | null;
+  sourceGeneration: number;
 }
 
 export type { UpdateNotice, UpdatePhase } from "../lib/updateState";
@@ -240,6 +300,7 @@ export interface UiSlice {
   ) => void;
   setMenuExportRequest: (request: MenuExportRequest | null) => void;
   queueMenuExportRequest: (action: MenuExportRequest["action"]) => void;
+  consumeMenuExportRequest: (id: number) => void;
   setUpdateNotice: (notice: UpdateNotice | null) => void;
   setUpdatePhase: (phase: UpdatePhase) => void;
   setAppVersion: (version: string) => void;
@@ -253,7 +314,10 @@ export interface UiSlice {
 export interface PlayerSlice {
   playIntentActive: boolean;
   castActive: boolean;
+  checkNativeCastActiveForConnection: (() => Promise<ConnectionCastCheckOutcome>) | null;
   externalPlaybackActive: boolean;
+  /** Number of `openChannelInPlayer` IPC launches currently in flight. */
+  externalLaunchPendingCount: number;
   pendingPlaybackChannel: ChannelResult | null;
   /** A manual sample capture holds an upstream connection. */
   sampleCaptureActive: boolean;
@@ -261,6 +325,8 @@ export interface PlayerSlice {
   setPlayIntentActive: (active: boolean) => void;
   setCastActive: (active: boolean) => void;
   setExternalPlaybackActive: (active: boolean) => void;
+  beginExternalLaunch: () => void;
+  endExternalLaunch: () => void;
   setPendingPlaybackChannel: (channel: ChannelResult | null) => void;
   setSampleCaptureActive: (active: boolean) => void;
 }

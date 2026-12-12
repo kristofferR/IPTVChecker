@@ -46,13 +46,13 @@ use crate::engine::proxy_common::{ReadCappedError, parse_byte_range, read_capped
 use crate::engine::stream_proxy::redact_url;
 use crate::error::AppError;
 use crate::models::chromecast::CastStreamKind;
-use crate::state::AppState;
+use crate::state::{AppState, BackendPlaybackReservation};
 
 const CAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CAST_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const REMUX_PLAYLIST_READY_TIMEOUT: Duration = Duration::from_secs(20);
-const REMUX_PLAYLIST_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const REMUX_PLAYLIST_POLL_BACKOFF_MS: &[u64] = &[20, 50, 100];
 const REMUX_PLAYLIST_SEGMENTS: &str = "6";
 /// Hard cap on manifest body buffered into memory before rewriting. Real HLS
 /// playlists are well under a megabyte; this exists so a misclassified upstream
@@ -174,6 +174,7 @@ pub async fn start(
         is_finite,
         false,
         CancellationToken::new(),
+        None,
     )
     .await
 }
@@ -184,6 +185,7 @@ pub async fn start_local_playback(
     app: AppHandle,
     upstream_url: String,
     cancel: CancellationToken,
+    reservation: BackendPlaybackReservation,
 ) -> Result<CastProxyHandle, AppError> {
     start_proxy(
         app,
@@ -192,6 +194,7 @@ pub async fn start_local_playback(
         true,
         true,
         cancel,
+        Some(reservation),
     )
     .await
 }
@@ -203,6 +206,7 @@ async fn start_proxy(
     is_finite: bool,
     local_playback: bool,
     cancel: CancellationToken,
+    reservation: Option<BackendPlaybackReservation>,
 ) -> Result<CastProxyHandle, AppError> {
     let token = generate_token();
     let lan_ip = if local_playback {
@@ -259,6 +263,7 @@ async fn start_proxy(
             client.clone(),
             is_finite,
             local_playback,
+            reservation,
         )
         .await?;
         (
@@ -370,25 +375,72 @@ fn dash_window_size(is_finite: bool) -> &'static str {
     }
 }
 
+async fn check_initial_read_burst(ffmpeg_bin: &str) -> bool {
+    let mut cmd = tokio::process::Command::new(ffmpeg_bin);
+    configure_background_process(&mut cmd);
+    cmd.kill_on_drop(true)
+        .args(["-hide_banner", "-h", "long"])
+        .stdin(std::process::Stdio::null());
+    match tokio::time::timeout(Duration::from_millis(500), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).contains("-readrate_initial_burst")
+        }
+        _ => false,
+    }
+}
+
 async fn supports_initial_read_burst(ffmpeg_bin: &str) -> bool {
     // The resolved binary is fixed for the app lifetime. Older system ffmpeg
     // installations can still remux without this optional startup optimization.
     static SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     *SUPPORTED
-        .get_or_init(|| async {
-            let mut cmd = tokio::process::Command::new(ffmpeg_bin);
-            configure_background_process(&mut cmd);
-            cmd.kill_on_drop(true)
-                .args(["-hide_banner", "-h", "full"])
-                .stdin(std::process::Stdio::null());
-            match tokio::time::timeout(Duration::from_millis(500), cmd.output()).await {
-                Ok(Ok(output)) if output.status.success() => {
-                    String::from_utf8_lossy(&output.stdout).contains("-readrate_initial_burst")
-                }
-                _ => false,
-            }
-        })
+        .get_or_init(|| check_initial_read_burst(ffmpeg_bin))
         .await
+}
+
+#[doc(hidden)]
+pub async fn bench_check_initial_read_burst(ffmpeg_bin: &str) -> bool {
+    check_initial_read_burst(ffmpeg_bin).await
+}
+
+#[doc(hidden)]
+pub async fn bench_probe_codecs(
+    ffprobe_bin: &str,
+    upstream_url: &str,
+    user_agent: &str,
+    accept_invalid_certs: bool,
+) -> (Option<String>, Option<String>) {
+    probe_codecs(ffprobe_bin, upstream_url, user_agent, accept_invalid_certs).await
+}
+
+#[doc(hidden)]
+pub async fn bench_wait_for_manifest(
+    path: &Path,
+    is_dash: bool,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), AppError> {
+    wait_for_manifest(path, is_dash, timeout, cancel).await
+}
+
+#[doc(hidden)]
+pub async fn bench_serve_remux_file(
+    socket: &mut tokio::net::TcpStream,
+    tmpdir: &Path,
+    relative: &str,
+    method: &str,
+    range_header: Option<&str>,
+    local_playback: bool,
+) -> std::io::Result<()> {
+    serve_remux_file(
+        socket,
+        tmpdir,
+        relative,
+        method,
+        range_header,
+        local_playback,
+    )
+    .await
 }
 
 /// Spawn ffmpeg to remux the upstream MPEG-TS into a sliding-window HLS
@@ -403,9 +455,9 @@ async fn start_remux(
     client: Arc<reqwest::Client>,
     is_finite: bool,
     local_playback: bool,
+    reservation: Option<BackendPlaybackReservation>,
 ) -> Result<RemuxStartInfo, AppError> {
     let tmpdir = std::env::temp_dir().join(format!("iptv-cast-{token}"));
-    std::fs::create_dir_all(&tmpdir).map_err(AppError::Io)?;
 
     let (user_agent, accept_invalid_certs) = {
         let state = app.state::<Arc<AppState>>();
@@ -586,6 +638,10 @@ async fn start_remux(
         manifest_path.display()
     );
 
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    std::fs::create_dir_all(&tmpdir).map_err(AppError::Io)?;
     let mut child = cmd.spawn().map_err(|err| {
         AppError::Other(format!(
             "Failed to spawn ffmpeg for cast remux ({ffmpeg_bin}): {err}"
@@ -642,7 +698,8 @@ async fn start_remux(
     let upstream_for_worker = upstream_url.clone();
     let remux_state_for_worker = remux_state.clone();
     let stderr_tail_for_worker = stderr_tail.clone();
-    tokio::spawn(async move {
+    let worker = tokio::spawn(async move {
+        let _reservation = reservation;
         tokio::select! {
             status = child.wait() => {
                 match status {
@@ -699,6 +756,7 @@ async fn start_remux(
     .await
     {
         cancel.cancel();
+        let _ = worker.await;
         return Err(err);
     }
 
@@ -727,21 +785,19 @@ async fn wait_for_manifest(
     cancel: &CancellationToken,
 ) -> Result<(), AppError> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut poll_step = 0usize;
     loop {
-        if path.exists() {
-            // Block until at least one segment is referenced so the Chromecast
-            // doesn't request an empty manifest. HLS uses `#EXTINF`; DASH with
-            // SegmentTimeline emits `<S ` entries once the first segment is
-            // muxed.
-            if let Ok(content) = tokio::fs::read_to_string(path).await {
-                let ready = if is_dash {
-                    content.contains("<S ") || content.contains("<S\t")
-                } else {
-                    content.contains("#EXTINF")
-                };
-                if ready {
-                    return Ok(());
-                }
+        // Block until at least one segment is referenced so the Chromecast
+        // doesn't request an empty manifest. HLS uses `#EXTINF`; DASH with
+        // SegmentTimeline emits `<S ` entries once the first segment is muxed.
+        if let Ok(content) = tokio::fs::read_to_string(path).await {
+            let ready = if is_dash {
+                content.contains("<S ") || content.contains("<S\t")
+            } else {
+                content.contains("#EXTINF")
+            };
+            if ready {
+                return Ok(());
             }
         }
         if cancel.is_cancelled() {
@@ -749,12 +805,24 @@ async fn wait_for_manifest(
                 "Cast remux was cancelled before manifest became ready".to_string(),
             ));
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(AppError::Other(
                 "ffmpeg did not produce a manifest in time".to_string(),
             ));
         }
-        tokio::time::sleep(REMUX_PLAYLIST_POLL_INTERVAL).await;
+        let delay_ms =
+            REMUX_PLAYLIST_POLL_BACKOFF_MS[poll_step.min(REMUX_PLAYLIST_POLL_BACKOFF_MS.len() - 1)];
+        poll_step = poll_step.saturating_add(1);
+        let delay = Duration::from_millis(delay_ms).min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(AppError::Other(
+                    "Cast remux was cancelled before manifest became ready".to_string(),
+                ));
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
 }
 
@@ -932,6 +1000,43 @@ fn spawn_upstream_pump(
 ///
 /// Returns `(None, None)` on any failure — the caller falls through to the
 /// untagged H.264+copy remux, which is correct for the well-tested case.
+fn parse_probe_codecs_csv(stdout: &str) -> (Option<String>, Option<String>) {
+    let mut video: Option<String> = None;
+    let mut audio: Option<String> = None;
+    for line in stdout.lines() {
+        let mut fields = line
+            .split(',')
+            .map(str::trim)
+            .filter(|field| !field.is_empty());
+        let (Some(first), Some(second)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (kind, name) =
+            if first.eq_ignore_ascii_case("video") || first.eq_ignore_ascii_case("audio") {
+                (first, second)
+            } else if second.eq_ignore_ascii_case("video") || second.eq_ignore_ascii_case("audio") {
+                (second, first)
+            } else {
+                continue;
+            };
+        if video.is_none() && kind.eq_ignore_ascii_case("video") {
+            video = Some(name.to_ascii_lowercase());
+        } else if audio.is_none() && kind.eq_ignore_ascii_case("audio") {
+            audio = Some(name.to_ascii_lowercase());
+        }
+        if video.is_some() && audio.is_some() {
+            break;
+        }
+    }
+    (video, audio)
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+}
+
 async fn probe_codecs(
     ffprobe_bin: &str,
     upstream_url: &str,
@@ -940,67 +1045,51 @@ async fn probe_codecs(
 ) -> (Option<String>, Option<String>) {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
-    let run = |stream_selector: &'static str| {
-        let ffprobe_bin = ffprobe_bin.to_string();
-        let upstream_url = upstream_url.to_string();
-        let user_agent = user_agent.to_string();
-        async move {
-            let mut cmd = tokio::process::Command::new(&ffprobe_bin);
-            configure_background_process(&mut cmd);
-            cmd.kill_on_drop(true);
-            cmd.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null());
+    let mut cmd = tokio::process::Command::new(ffprobe_bin);
+    configure_background_process(&mut cmd);
+    cmd.kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
 
-            cmd.arg("-hide_banner").arg("-v").arg("error");
-            cmd.arg("-user_agent").arg(&user_agent);
-            if accept_invalid_certs && upstream_url.to_ascii_lowercase().starts_with("https://") {
-                cmd.arg("-tls_verify").arg("0");
-            }
-            cmd.arg("-select_streams").arg(stream_selector);
-            cmd.arg("-show_entries").arg("stream=codec_name");
-            cmd.arg("-of").arg("default=nokey=1:noprint_wrappers=1");
-            cmd.arg(&upstream_url);
+    cmd.arg("-hide_banner").arg("-v").arg("error");
+    cmd.arg("-user_agent").arg(user_agent);
+    if accept_invalid_certs && is_https_url(upstream_url) {
+        cmd.arg("-tls_verify").arg("0");
+    }
+    cmd.arg("-show_entries").arg("stream=codec_type,codec_name");
+    cmd.arg("-of").arg("csv=p=0");
+    cmd.arg(upstream_url);
 
-            let output = match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
-                Ok(Ok(out)) => out,
-                Ok(Err(err)) => {
-                    log::warn!(
-                        "[CastProxy] ffprobe spawn failed for {} ({stream_selector}): {err}",
-                        redact_url(&upstream_url)
-                    );
-                    return None;
-                }
-                Err(_) => {
-                    log::warn!(
-                        "[CastProxy] ffprobe codec probe timed out for {} ({stream_selector})",
-                        redact_url(&upstream_url)
-                    );
-                    return None;
-                }
-            };
-            if !output.status.success() {
-                log::debug!(
-                    "[CastProxy] ffprobe codec probe exited non-zero for {} ({stream_selector}, status {:?})",
-                    redact_url(&upstream_url),
-                    output.status.code()
-                );
-                return None;
-            }
-            // ffprobe occasionally emits the codec name multiple times (e.g.
-            // once per probe pass) even with a single `-select_streams` index.
-            // Take the first non-empty token.
+    let (video, audio) = match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            let codec = stdout
-                .split_ascii_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if codec.is_empty() { None } else { Some(codec) }
+            parse_probe_codecs_csv(&stdout)
+        }
+        Ok(Ok(output)) => {
+            log::debug!(
+                "[CastProxy] ffprobe codec probe exited non-zero for {} (status {:?})",
+                redact_url(upstream_url),
+                output.status.code()
+            );
+            (None, None)
+        }
+        Ok(Err(err)) => {
+            log::warn!(
+                "[CastProxy] ffprobe spawn failed for {}: {err}",
+                redact_url(upstream_url)
+            );
+            (None, None)
+        }
+        Err(_) => {
+            log::warn!(
+                "[CastProxy] ffprobe codec probe timed out for {}",
+                redact_url(upstream_url)
+            );
+            (None, None)
         }
     };
 
-    let (video, audio) = tokio::join!(run("v:0"), run("a:0"));
     log::info!(
         "[CastProxy] Probed codecs video={} audio={} for {}",
         video.as_deref().unwrap_or("?"),
@@ -1179,6 +1268,8 @@ async fn serve_remux_file(
     range_header: Option<&str>,
     local_playback: bool,
 ) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
     // Cross-platform path-traversal guard. The string-level checks reject
     // backslashes (Windows separator), drive letters (`C:foo`), and UNC
     // forms (`\\host\share`) that `Path::components` on Unix would otherwise
@@ -1190,30 +1281,6 @@ async fn serve_remux_file(
         return Ok(());
     }
     let file_path = tmpdir.join(relative);
-    let mut bytes = match tokio::fs::read(&file_path).await {
-        Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let _ = write_simple(socket, 404, "text/plain", b"Not found").await;
-            return Ok(());
-        }
-        Err(err) => {
-            log::warn!("[CastProxy] Failed to read remux file {file_path:?}: {err}");
-            let _ = write_simple(socket, 500, "text/plain", b"Read error").await;
-            return Ok(());
-        }
-    };
-    if local_playback && relative.ends_with(".m3u8") {
-        // This growing playlist is a recording starting at the requested
-        // replay/seek position. Explicitly start there: WebKit's default live
-        // edge selection both skips content and delays the first video frame.
-        if let Some(body) = bytes.strip_prefix(b"#EXTM3U\n") {
-            bytes = [
-                b"#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n".as_slice(),
-                body,
-            ]
-            .concat();
-        }
-    }
     let content_type = if relative.ends_with(".m3u8") {
         "application/vnd.apple.mpegurl"
     } else if relative.ends_with(".mpd") {
@@ -1228,19 +1295,90 @@ async fn serve_remux_file(
     } else {
         "application/octet-stream"
     };
-    let total_len = bytes.len() as u64;
     let is_head = method.eq_ignore_ascii_case("HEAD");
+
+    // Local archive playlists are small and need the `#EXT-X-START` header
+    // injected in memory. Segment files (.ts / .m4s) are streamed directly
+    // from disk via metadata + seek + take so HEAD and Range probes never load
+    // whole segments into RAM.
+    let in_memory_manifest = if local_playback && relative.ends_with(".m3u8") {
+        let mut bytes = match tokio::fs::read(&file_path).await {
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = write_simple(socket, 404, "text/plain", b"Not found").await;
+                return Ok(());
+            }
+            Err(err) => {
+                log::warn!("[CastProxy] Failed to read remux file {file_path:?}: {err}");
+                let _ = write_simple(socket, 500, "text/plain", b"Read error").await;
+                return Ok(());
+            }
+        };
+        // This growing playlist is a recording starting at the requested
+        // replay/seek position. Explicitly start there: WebKit's default live
+        // edge selection both skips content and delays the first video frame.
+        if let Some(body) = bytes.strip_prefix(b"#EXTM3U\n") {
+            bytes = [
+                b"#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n".as_slice(),
+                body,
+            ]
+            .concat();
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let (total_len, mut opened_file) = match &in_memory_manifest {
+        Some(bytes) => (bytes.len() as u64, None),
+        None if is_head => match tokio::fs::metadata(&file_path).await {
+            Ok(meta) => (meta.len(), None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = write_simple(socket, 404, "text/plain", b"Not found").await;
+                return Ok(());
+            }
+            Err(err) => {
+                log::warn!("[CastProxy] Failed to stat remux file {file_path:?}: {err}");
+                let _ = write_simple(socket, 500, "text/plain", b"Read error").await;
+                return Ok(());
+            }
+        },
+        None => {
+            let file = match tokio::fs::File::open(&file_path).await {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = write_simple(socket, 404, "text/plain", b"Not found").await;
+                    return Ok(());
+                }
+                Err(err) => {
+                    log::warn!("[CastProxy] Failed to open remux file {file_path:?}: {err}");
+                    let _ = write_simple(socket, 500, "text/plain", b"Read error").await;
+                    return Ok(());
+                }
+            };
+            let len = match file.metadata().await {
+                Ok(meta) => meta.len(),
+                Err(err) => {
+                    log::warn!("[CastProxy] Failed to stat remux file {file_path:?}: {err}");
+                    let _ = write_simple(socket, 500, "text/plain", b"Read error").await;
+                    return Ok(());
+                }
+            };
+            (len, Some(file))
+        }
+    };
 
     // Honour byte-range requests so the receiver can resume a paused segment
     // (Shaka issues 0-N range probes for fMP4 init segments). Falls back to
     // 200/full body if the header is absent or malformed.
-    let (status_line, content_range_line, body_slice): (&str, String, &[u8]) =
+    let (status_line, content_range_line, start, body_len): (&str, String, u64, u64) =
         if let Some(range) = range_header {
             match parse_byte_range(range, total_len) {
                 Some((start, end_inclusive)) => (
                     "HTTP/1.1 206 Partial Content\r\n",
                     format!("Content-Range: bytes {start}-{end_inclusive}/{total_len}\r\n"),
-                    &bytes[start as usize..=end_inclusive as usize],
+                    start,
+                    end_inclusive - start + 1,
                 ),
                 None => {
                     // Unsatisfiable: respond per RFC 7233 §4.4.
@@ -1259,10 +1397,9 @@ async fn serve_remux_file(
                 }
             }
         } else {
-            ("HTTP/1.1 200 OK\r\n", String::new(), &bytes[..])
+            ("HTTP/1.1 200 OK\r\n", String::new(), 0, total_len)
         };
 
-    let body_len = body_slice.len();
     let header = format!(
         "{status_line}\
          Content-Type: {content_type}\r\n\
@@ -1278,8 +1415,17 @@ async fn serve_remux_file(
          \r\n",
     );
     socket.write_all(header.as_bytes()).await?;
-    if !is_head {
-        socket.write_all(body_slice).await?;
+    if !is_head && body_len > 0 {
+        if let Some(bytes) = &in_memory_manifest {
+            let start = start as usize;
+            let end = start + body_len as usize;
+            socket.write_all(&bytes[start..end]).await?;
+        } else if let Some(file) = opened_file.as_mut() {
+            if start > 0 {
+                file.seek(std::io::SeekFrom::Start(start)).await?;
+            }
+            tokio::io::copy(&mut file.take(body_len), socket).await?;
+        }
     }
     Ok(())
 }
@@ -1480,15 +1626,14 @@ async fn serve_upstream(
                 let Some(item) = chunk else { break; };
                 match item {
                     Ok(bytes) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
                         if use_chunked {
-                            let size_line = format!("{:x}\r\n", bytes.len());
-                            if socket.write_all(size_line.as_bytes()).await.is_err() {
-                                return Ok(());
-                            }
-                            if socket.write_all(&bytes).await.is_err() {
-                                return Ok(());
-                            }
-                            if socket.write_all(b"\r\n").await.is_err() {
+                            if crate::engine::stream_proxy::write_http_chunk(socket, &bytes)
+                                .await
+                                .is_err()
+                            {
                                 return Ok(());
                             }
                         } else if socket.write_all(&bytes).await.is_err() {
@@ -2097,5 +2242,107 @@ seg-1.ts
             "expected TooLarge, got {:?}",
             result.map(|b| b.len())
         );
+    }
+
+    #[test]
+    fn parse_probe_codecs_csv_handles_field_orders_and_trailing_commas() {
+        // Real ffprobe output puts codec_name first and appends trailing comma on video.
+        assert_eq!(
+            parse_probe_codecs_csv("mpeg2video,video,\nmp2,audio,\n"),
+            (Some("mpeg2video".to_string()), Some("mp2".to_string()))
+        );
+        // Also supports codec_type first and keeps first match per stream type.
+        assert_eq!(
+            parse_probe_codecs_csv("video,HEVC\naudio,AAC\nvideo,h264\naudio,ac3\n"),
+            (Some("hevc".to_string()), Some("aac".to_string()))
+        );
+        assert_eq!(
+            parse_probe_codecs_csv("aac,audio\n"),
+            (None, Some("aac".to_string()))
+        );
+        assert_eq!(parse_probe_codecs_csv(""), (None, None));
+    }
+
+    #[tokio::test]
+    async fn serve_remux_file_streams_head_range_416_and_full_segment() {
+        let tmpdir = std::env::temp_dir().join(format!("iptv-remux-range-{}", generate_token()));
+        std::fs::create_dir_all(&tmpdir).unwrap();
+        let data: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        std::fs::write(tmpdir.join("seg_00001.ts"), &data).unwrap();
+
+        async fn run_one(tmpdir: &Path, method: &str, range: Option<&str>) -> Vec<u8> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let dir = tmpdir.to_path_buf();
+            let method = method.to_string();
+            let range = range.map(str::to_string);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                serve_remux_file(
+                    &mut socket,
+                    &dir,
+                    "seg_00001.ts",
+                    &method,
+                    range.as_deref(),
+                    false,
+                )
+                .await
+                .unwrap();
+            });
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            server.await.unwrap();
+            raw
+        }
+
+        // HEAD: Content-Length 4096, empty body
+        let head = run_one(&tmpdir, "HEAD", None).await;
+        let head_str = String::from_utf8_lossy(&head);
+        assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_str.contains("Content-Length: 4096\r\n"));
+        assert!(head_str.ends_with("\r\n\r\n"));
+
+        // GET Range: 206 Partial Content with exact bytes 100..=199
+        let partial = run_one(&tmpdir, "GET", Some("bytes=100-199")).await;
+        let split = partial.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let partial_hdr = String::from_utf8_lossy(&partial[..split]);
+        assert!(partial_hdr.starts_with("HTTP/1.1 206 Partial Content\r\n"));
+        assert!(partial_hdr.contains("Content-Range: bytes 100-199/4096\r\n"));
+        assert_eq!(&partial[split..], &data[100..=199]);
+
+        // Unsatisfiable range: 416
+        let bad_range = run_one(&tmpdir, "GET", Some("bytes=9999-")).await;
+        assert!(
+            String::from_utf8_lossy(&bad_range)
+                .starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n")
+        );
+
+        // Full GET: 200 OK with full payload
+        let full = run_one(&tmpdir, "GET", None).await;
+        let split = full.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(String::from_utf8_lossy(&full[..split]).starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(&full[split..], data.as_slice());
+
+        let _ = std::fs::remove_dir_all(&tmpdir);
+    }
+
+    #[tokio::test]
+    async fn probe_codecs_handles_multibyte_unicode_urls_without_panicking() {
+        // Byte index 8 lands inside the 2-byte UTF-8 character `é` (bytes 7..9).
+        let unicode_http = "http://é.example/live.ts";
+        assert!(!is_https_url(unicode_http));
+        assert!(is_https_url("HTTPS://é.example/live.ts"));
+        assert!(!is_https_url("http://"));
+
+        // Must not panic when building the ffprobe command with accept_invalid_certs = true.
+        let (video, audio) = probe_codecs(
+            "/nonexistent-ffprobe-binary-for-unit-test",
+            unicode_http,
+            "IPTVCheckerTests/1.0",
+            true,
+        )
+        .await;
+        assert_eq!((video, audio), (None, None));
     }
 }

@@ -60,6 +60,7 @@ export default {
     dnsFailure: "Errore DNS",
     tlsError: "Errore SSL/TLS",
     invalidUrl: "URL non valido",
+    invalidProxy: "Configurazione del proxy upstream non valida",
     redirectLoop: "Ciclo di reindirizzamenti",
     playlistRecursionLimit: "Superato il limite di ricorsione della playlist",
     manifestReadFailed: "Lettura del manifest non riuscita",
@@ -484,6 +485,7 @@ export default {
       invalidSourceFilter: "Regex del filtro sorgente non valida: {error}",
     },
     verify: {
+      scopeChanged: "I flussi dei canali sono cambiati. Conferma quali canali verificare.",
       label: "Verifica replay",
       title: "Verifica replay: reale o falso",
       button: "Verifica",
@@ -491,6 +493,8 @@ export default {
       busyVerifying: "Verifica in corso; annullala dalla riga di avanzamento",
       busyScanning: "Attendi il termine della scansione",
       busyOtherTest: "È in corso un altro test del replay",
+      busyDownloading: "Attendi la fine del download del catch-up",
+      busyCapturing: "Attendi la fine della registrazione del campione",
       mode: "Modalità",
       modeQuick: "Rapida · reale o falso",
       modeQuickCost: "1 richiesta / canale",
@@ -1444,6 +1448,7 @@ export default {
       loadingGuide: "Caricamento guida...",
       programmesLabel: "Programmi in replay",
       watchFromHere: "Guarda da qui",
+      waitForPlaylistUpdate: "Attendi che la playlist finisca di aggiornarsi",
       waitForScan: "Attendi il termine della scansione",
       stopPlaybackFirst: "Interrompi la riproduzione prima di testare il replay",
       confirmExternalPlayerClosed:

@@ -11,7 +11,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { formatCount, getLocale, isolate, LOCALES, type MessageKey, t } from "../i18n";
-import { fixPreferencesFrom } from "../lib/dispatcharr";
+import { withFinally } from "../lib/asyncCleanup";
+import { fixPreferencesFrom } from "../lib/dispatcharrMeta";
 import { formatBytes } from "../lib/format";
 import {
   clampSampleClipDuration,
@@ -361,23 +362,24 @@ export function SettingsPanel({ settings, onSave }: SettingsPanelProps) {
 
   const handleSelectExternalPlayer = async () => {
     setExternalPlayerError(null);
+    const filters =
+      platform === "macos"
+        ? [{ name: t("settings.general.externalPlayer.applicationsFilter"), extensions: ["app"] }]
+        : platform === "windows"
+          ? [
+              {
+                name: t("settings.general.externalPlayer.applicationsFilter"),
+                extensions: ["exe"],
+              },
+            ]
+          : undefined;
+    const dialogOptions = {
+      multiple: false as const,
+      title: t("settings.general.externalPlayer.dialogTitle"),
+      ...(filters ? { filters } : {}),
+    };
     try {
-      const filters =
-        platform === "macos"
-          ? [{ name: t("settings.general.externalPlayer.applicationsFilter"), extensions: ["app"] }]
-          : platform === "windows"
-            ? [
-                {
-                  name: t("settings.general.externalPlayer.applicationsFilter"),
-                  extensions: ["exe"],
-                },
-              ]
-            : undefined;
-      const path = await open({
-        multiple: false,
-        title: t("settings.general.externalPlayer.dialogTitle"),
-        ...(filters ? { filters } : {}),
-      });
+      const path = await open(dialogOptions);
       if (typeof path === "string") {
         updateSetting("external_player_path", path, { immediate: true });
       }
@@ -393,12 +395,13 @@ export function SettingsPanel({ settings, onSave }: SettingsPanelProps) {
 
   const handleClearScreenshotCache = async () => {
     setCacheBusy(true);
-    try {
-      const stats = await clearScreenshotCache();
-      setCacheStats(stats);
-    } finally {
-      setCacheBusy(false);
-    }
+    await withFinally(
+      async () => {
+        const stats = await clearScreenshotCache();
+        setCacheStats(stats);
+      },
+      () => setCacheBusy(false),
+    );
   };
 
   const handleSetDefaultM3u8Association = async () => {
@@ -410,9 +413,8 @@ export function SettingsPanel({ settings, onSave }: SettingsPanelProps) {
       setAssociationNotice(message);
     } catch (err) {
       setAssociationError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setAssociationBusy(false);
     }
+    setAssociationBusy(false);
   };
 
   const handleSavePreset = async () => {
@@ -441,9 +443,8 @@ export function SettingsPanel({ settings, onSave }: SettingsPanelProps) {
       setPresetNotice(t("settings.scanning.presets.notices.saved", { name: isolate(name) }));
     } catch (error) {
       setPresetError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setPresetBusy(false);
     }
+    setPresetBusy(false);
   };
 
   const handleLoadPreset = () => {
@@ -489,9 +490,8 @@ export function SettingsPanel({ settings, onSave }: SettingsPanelProps) {
       setPresetNotice(t("settings.scanning.presets.notices.renamed", { name: isolate(nextName) }));
     } catch (error) {
       setPresetError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setPresetBusy(false);
     }
+    setPresetBusy(false);
   };
 
   const handleDeletePreset = async () => {
@@ -510,19 +510,23 @@ export function SettingsPanel({ settings, onSave }: SettingsPanelProps) {
     setPresetBusy(true);
     setPresetError(null);
     setPresetNotice(null);
+    let deletedCollection: ScanPresetCollection | null = null;
     try {
-      const next = await deleteScanPreset(selectedPreset.name);
-      setPresetCollection(next);
+      deletedCollection = await deleteScanPreset(selectedPreset.name);
+    } catch (error) {
+      setPresetError(error instanceof Error ? error.message : String(error));
+    }
+    if (deletedCollection) {
+      setPresetCollection(deletedCollection);
       setPresetNameDraft("");
-      setSelectedPresetName(next.default_preset ?? next.presets[0]?.name ?? "");
+      setSelectedPresetName(
+        deletedCollection.default_preset ?? deletedCollection.presets[0]?.name ?? "",
+      );
       setPresetNotice(
         t("settings.scanning.presets.notices.deleted", { name: isolate(selectedPreset.name) }),
       );
-    } catch (error) {
-      setPresetError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setPresetBusy(false);
     }
+    setPresetBusy(false);
   };
 
   const handleSetDefaultPreset = async () => {
@@ -541,9 +545,8 @@ export function SettingsPanel({ settings, onSave }: SettingsPanelProps) {
       );
     } catch (error) {
       setPresetError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setPresetBusy(false);
     }
+    setPresetBusy(false);
   };
 
   const handleClearDefaultPreset = async () => {
@@ -556,9 +559,8 @@ export function SettingsPanel({ settings, onSave }: SettingsPanelProps) {
       setPresetNotice(t("settings.scanning.presets.notices.defaultCleared"));
     } catch (error) {
       setPresetError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setPresetBusy(false);
     }
+    setPresetBusy(false);
   };
 
   const tabs: Array<{

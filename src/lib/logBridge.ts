@@ -126,7 +126,7 @@ export function createLogBridgeController({
     handleHistoryRequest(request) {
       emitHistory({
         requestId: request.requestId,
-        entries: [...history],
+        entries: snapshotLogHistory(history, maxEntries),
       });
     },
 
@@ -140,6 +140,10 @@ export function createLogBridgeController({
   };
 }
 
+/** Compact once slack reaches 2,000 entries above cap so steady-state appends
+ *  amortize to O(1) instead of slicing 10,000 elements on every log line. */
+const LOG_HISTORY_COMPACT_THRESHOLD = MAX_LOG_ENTRIES + 2_000;
+
 let started = false;
 let startPromise: Promise<void> | null = null;
 const mainController = createLogBridgeController({
@@ -150,6 +154,26 @@ const mainController = createLogBridgeController({
     void emitTo("log", APP_LOG_HISTORY_EVENT, response).catch(() => {});
   },
 });
+
+export function appendLogHistoryEntry(
+  buffer: AppLogEntry[],
+  entry: AppLogEntry,
+  maxEntries = MAX_LOG_ENTRIES,
+  compactThreshold = LOG_HISTORY_COMPACT_THRESHOLD,
+): AppLogEntry[] {
+  buffer.push(entry);
+  if (buffer.length >= compactThreshold) {
+    return buffer.slice(-maxEntries);
+  }
+  return buffer;
+}
+
+export function snapshotLogHistory(
+  buffer: readonly AppLogEntry[],
+  maxEntries = MAX_LOG_ENTRIES,
+): AppLogEntry[] {
+  return buffer.length > maxEntries ? buffer.slice(-maxEntries) : buffer.slice();
+}
 
 async function setupMainLogBridge(): Promise<void> {
   const cleanup: Array<() => void> = [];

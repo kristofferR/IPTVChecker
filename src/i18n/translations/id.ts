@@ -60,6 +60,7 @@ export default {
     dnsFailure: "Kegagalan DNS",
     tlsError: "Kesalahan SSL/TLS",
     invalidUrl: "URL tidak valid",
+    invalidProxy: "Konfigurasi proxy upstream tidak valid",
     redirectLoop: "Pengalihan berulang",
     playlistRecursionLimit: "Batas rekursi daftar putar terlampaui",
     manifestReadFailed: "Gagal membaca isi manifest",
@@ -454,6 +455,7 @@ export default {
       invalidSourceFilter: "Regex filter sumber tidak valid: {error}",
     },
     verify: {
+      scopeChanged: "Stream saluran telah berubah. Konfirmasikan saluran yang ingin diverifikasi.",
       label: "Verifikasi tonton ulang",
       title: "Verifikasi tonton ulang: asli atau palsu",
       button: "Verifikasi",
@@ -461,6 +463,8 @@ export default {
       busyVerifying: "Verifikasi sedang berjalan; batalkan dari baris progres",
       busyScanning: "Tunggu pemindaian selesai",
       busyOtherTest: "Uji tonton ulang lain sedang berjalan",
+      busyDownloading: "Tunggu hingga unduhan catch-up selesai",
+      busyCapturing: "Tunggu hingga perekaman sampel selesai",
       mode: "Mode",
       modeQuick: "Cepat · asli atau palsu",
       modeQuickCost: "1 permintaan / saluran",
@@ -1283,6 +1287,7 @@ export default {
       loadingGuide: "Memuat jadwal...",
       programmesLabel: "Acara tonton ulang",
       watchFromHere: "Tonton dari sini",
+      waitForPlaylistUpdate: "Tunggu hingga playlist selesai diperbarui",
       waitForScan: "Tunggu pemindaian selesai",
       stopPlaybackFirst: "Hentikan pemutaran sebelum menguji tonton ulang",
       confirmExternalPlayerClosed:

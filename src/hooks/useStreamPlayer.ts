@@ -27,6 +27,7 @@ import {
   isHlsManifestRejection,
   isHlsMediaRejection,
   isHttpFailure,
+  isSingleConnectionPlaylist,
   isUnsupportedAudioCodec,
   MAX_PLAYBACK_RECOVERY_ATTEMPTS,
   type PlaybackRecoveryIssue,
@@ -45,6 +46,7 @@ import {
   tryConvertToXtreamHls,
   xtreamTimeshiftTsVariant,
 } from "../lib/playback";
+import type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
 import { observePlayback, type PlaybackObserver } from "../lib/playbackObserver";
 import { confirmPlaybackStarted } from "../lib/playbackStartup";
 import {
@@ -58,6 +60,7 @@ import { createRuntimeMonitor, type MpegtsPlayer } from "../lib/runtimeMonitor";
 import {
   getStreamingProxy,
   getStreamingProxyKey,
+  reservePlaybackConnection,
   startLocalPlayback,
   stopLocalPlayback,
 } from "../lib/tauri";
@@ -69,27 +72,7 @@ import { useAppStore } from "../store";
 // alongside the hook. The implementation lives in lib/playback.
 export { MAX_PLAYBACK_RECOVERY_ATTEMPTS } from "../lib/playback";
 
-/** Active catch-up playback: which channel, where in its archive, and the
- * seekable window. Present only while playing an archive URL. */
-export interface ArchiveSession {
-  baseResult: ChannelResult;
-  /** Exact synthetic URL currently loaded by the player. */
-  url: string;
-  /** Where the current archive URL starts, epoch seconds. */
-  startEpochS: number;
-  /** Earliest seekable point (programme start or the picked time). */
-  windowStartEpochS: number;
-  /** Latest seekable point (programme end, clamped to launch time). */
-  windowEndEpochS: number;
-  title: string | null;
-}
-
-export interface ArchivePlayOptions {
-  startEpochS: number;
-  /** Programme end; defaults to now (watch from start up to live edge). */
-  endEpochS?: number;
-  title?: string;
-}
+export type { ArchivePlayOptions, ArchiveSession } from "../lib/playbackMeta";
 
 export interface UseStreamPlayerReturn {
   playerState: PlayerState;
@@ -101,6 +84,8 @@ export interface UseStreamPlayerReturn {
   recoveryAttempt: number | null;
   recoveryMessage: string | null;
   activeChannelIndex: number | null;
+  activeChannelUrl: string | null;
+  activeSourceKey: string | null;
   videoElement: HTMLVideoElement;
   streamMetadata: StreamMetadata | null;
   archiveSession: ArchiveSession | null;
@@ -194,6 +179,9 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
   const [recoveryAttempt, setRecoveryAttempt] = useState<number | null>(null);
   const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
   const [activeChannelIndex, setActiveChannelIndex] = useState<number | null>(null);
+  const [activeChannelUrl, setActiveChannelUrl] = useState<string | null>(null);
+  const [activeSourceKey, setActiveSourceKey] = useState<string | null>(null);
+  const currentSourceKeyRef = useRef<string | null>(null);
   const [streamMetadata, setStreamMetadata] = useState<StreamMetadata | null>(null);
   const [archiveSession, setArchiveSessionState] = useState<ArchiveSession | null>(null);
   const archiveSessionRef = useRef<ArchiveSession | null>(null);
@@ -477,6 +465,7 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       isPausedRef.current = false;
       clearRecoveryTimer();
       currentChannelRef.current = null;
+      currentSourceKeyRef.current = null;
       recoveryTimestampsRef.current = [];
       hasStartedPlayingRef.current = false;
       playbackStartedAtRef.current = null;
@@ -487,6 +476,8 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       setErrorMessage(null);
       setIsPaused(false);
       setActiveChannelIndex(null);
+      setActiveChannelUrl(null);
+      setActiveSourceKey(null);
       if (!options?.preserveArchiveSession) {
         setArchiveSession(null);
       }
@@ -534,7 +525,10 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
           : describePlaybackFailure(reason),
       );
       setIsPaused(false);
+      currentSourceKeyRef.current = null;
       setActiveChannelIndex(null);
+      setActiveChannelUrl(null);
+      setActiveSourceKey(null);
       // A failed archive URL says nothing about the live channel's health, so
       // let the caller distinguish it from a live channel failure.
       onPlaybackFailedRef.current?.(result, notifyBackend && !archiveSessionRef.current);
@@ -626,6 +620,8 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       setErrorMessage(null);
       setIsPaused(false);
       setActiveChannelIndex(recoveryResult.index);
+      setActiveChannelUrl(recoveryResult.url);
+      setActiveSourceKey(currentSourceKeyRef.current);
 
       recoveryTimerRef.current = setTimeout(() => {
         if (playbackSessionIdRef.current !== sessionId) {
@@ -1122,6 +1118,8 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       setErrorMessage(null);
       setIsPaused(false);
       setActiveChannelIndex(result.index);
+      setActiveChannelUrl(result.url);
+      setActiveSourceKey(currentSourceKeyRef.current);
       if (recoveryAttemptCount > 0) {
         showRecoveryUi(recoveryAttemptCount);
       } else {
@@ -1151,6 +1149,22 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
         }
         finalizePlaybackFailure(result, reason, true);
       };
+
+      if (isSingleConnectionPlaylist(useAppStore.getState().playlist)) {
+        const connection = reservePlaybackConnection();
+        abortController.signal.addEventListener("abort", connection.release, { once: true });
+        try {
+          await connection.ready;
+        } catch {
+          if (isCurrentPlayback()) {
+            // No media route ran: clear the intent and report the playback
+            // error without asking the caller to recheck channel health.
+            finalizePlaybackFailure(result, "Unable to play stream", false);
+          }
+          return;
+        }
+        if (!isCurrentPlayback()) return;
+      }
 
       // Records an HTTP error for the channel's own URL. A client error is
       // final: every remaining route would request the same URL again.
@@ -1579,6 +1593,9 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       const sessionId = playbackSessionIdRef.current;
       clearRecoveryTimer();
       currentChannelRef.current = result;
+      currentSourceKeyRef.current = state.playlist
+        ? (state.playlist.source_identity ?? state.playlist.file_path)
+        : null;
       recoveryTimestampsRef.current = [];
       hasStartedPlayingRef.current = false;
       playbackStartedAtRef.current = performance.now();
@@ -1720,6 +1737,8 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
     recoveryAttempt,
     recoveryMessage,
     activeChannelIndex,
+    activeChannelUrl,
+    activeSourceKey,
     videoElement,
     streamMetadata,
     archiveSession,

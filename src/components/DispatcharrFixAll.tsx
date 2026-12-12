@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useFixPreferences } from "../hooks/useFixPreferences";
 import { formatCount, t } from "../i18n";
+import { withFinally } from "../lib/asyncCleanup";
 import { type DispatcharrView, isUntestedStatus } from "../lib/dispatcharr";
 import { applyFixPlan, planFix } from "../lib/dispatcharrEdits";
 import type { ChannelResult } from "../lib/types";
@@ -76,12 +77,13 @@ export function DispatcharrFixAll({
   const handleConfirm = async () => {
     if (disabled) return;
     setApplying(true);
-    try {
-      await applyFixPlan(plan);
-    } finally {
-      setApplying(false);
-      setOpen(false);
-    }
+    await withFinally(
+      () => applyFixPlan(plan),
+      () => {
+        setApplying(false);
+        setOpen(false);
+      },
+    );
   };
 
   return (

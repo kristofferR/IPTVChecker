@@ -48,6 +48,7 @@ export default {
     loadingGuide: "Loading guide...",
     programmesLabel: "Catch-up programmes",
     watchFromHere: "Watch from here",
+    waitForPlaylistUpdate: "Wait for the playlist to finish updating",
     waitForScan: "Wait for the scan to finish",
     stopPlaybackFirst: "Stop playback before testing catch-up",
     confirmExternalPlayerClosed: "Confirm the external player is closed before testing catch-up",

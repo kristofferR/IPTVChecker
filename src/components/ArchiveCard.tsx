@@ -1,18 +1,23 @@
 import { ChevronRight, CircleCheck, CircleX, LoaderCircle, Play } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useDisclosure } from "../hooks/useDisclosure";
 import type { ArchivePlayOptions, ArchiveSession } from "../hooks/useStreamPlayer";
-import { formatCount, getFormatLocale, t } from "../i18n";
+import { formatCount, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
 import { archivePickerDefault, archiveTitle, hasArchive, MAX_CATCHUP_DAYS } from "../lib/archive";
+import { archiveRequestIsCurrent, checkArchiveCast } from "../lib/archiveConnection";
 import type { ArchiveProbeOutcome } from "../lib/archiveProbe";
-import { probeChannelArchive } from "../lib/archiveProbe";
+import {
+  isArchiveProbesSuspended,
+  probeChannelArchive,
+  subscribeArchiveProbeSuspension,
+} from "../lib/archiveProbe";
 import { archiveFailure, archiveFailureSentence, archiveVerdict } from "../lib/archiveVerification";
 import { ensureEpgLoaded, epgSourcesFor } from "../lib/epgLoader";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import { getEpgProgrammes } from "../lib/tauri";
-import { dayLabel } from "../lib/timeFormat";
+import { dayLabel, localeTimeLabel } from "../lib/timeFormat";
 import type { ChannelResult, EpgProgramme } from "../lib/types";
 import { useAppStore } from "../store";
 
@@ -28,13 +33,6 @@ interface ArchiveCardProps {
 
 const MAX_RENDERED_PROGRAMMES = 2_000;
 
-function timeLabel(epochS: number): string {
-  return new Date(epochS * 1000).toLocaleTimeString(getFormatLocale(), {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
 /** Probe point name; derived from depth so the stored label stays a stable key. */
 function outcomePointLabel(outcome: ArchiveProbeOutcome): string {
   return outcome.daysBack <= 0
@@ -43,7 +41,9 @@ function outcomePointLabel(outcome: ArchiveProbeOutcome): string {
 }
 
 function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "isCasting">) {
-  const entry = useAppStore((state) => state.archiveProbes[result.index]);
+  const entry = useAppStore(
+    (state) => state.activeArchiveProbes[result.index] ?? state.archiveProbes[result.index],
+  );
   const setArchiveProbe = useAppStore((state) => state.setArchiveProbe);
   const scanState = useAppStore((state) => state.scanState);
   const archiveGuideTestRunning = useAppStore((state) => state.archiveGuideTestRunning);
@@ -51,15 +51,24 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
   const playIntentActive = useAppStore((state) => state.playIntentActive);
   const castActive = useAppStore((state) => state.castActive);
   const externalPlaybackActive = useAppStore((state) => state.externalPlaybackActive);
+  const externalLaunchPending = useAppStore((state) => state.externalLaunchPendingCount > 0);
   const captureHoldsConnection = useAppStore(
     (state) => state.sampleCaptureActive && isSingleConnectionPlaylist(state.playlist),
   );
-  const anotherProbeRunning = useAppStore((state) =>
-    Object.values(state.archiveProbes).some((probe) => probe.running),
+  const anotherProbeRunning = useAppStore((state) => state.runningArchiveProbeCount > 0);
+  const probesSuspended = useSyncExternalStore(
+    subscribeArchiveProbeSuspension,
+    isArchiveProbesSuspended,
   );
   const running = entry?.running ?? false;
-  const playbackBlocksProbe = playIntentActive || castActive || isCasting || captureHoldsConnection;
+  const playbackBlocksProbe =
+    playIntentActive ||
+    castActive ||
+    isCasting ||
+    captureHoldsConnection ||
+    (externalLaunchPending && isSingleConnectionPlaylist(playlist));
   const disabled =
+    probesSuspended ||
     archiveGuideTestRunning ||
     anotherProbeRunning ||
     isScanActive(scanState) ||
@@ -67,16 +76,23 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
   const outcomes = entry?.outcomes ?? [];
   const failure = archiveVerdict(result, entry) === "fake" ? archiveFailure(entry) : null;
 
-  const runProbe = () => {
+  const runProbe = async () => {
+    const initial = useAppStore.getState();
+    if (isSingleConnectionPlaylist(initial.playlist)) {
+      if (!(await checkArchiveCast(initial)) || !archiveRequestIsCurrent(initial)) return;
+    }
     const state = useAppStore.getState();
     if (
+      state.archiveVerifyRun ||
+      isArchiveProbesSuspended() ||
       isScanActive(state.scanState) ||
       state.archiveGuideTestRunning ||
-      Object.values(state.archiveProbes).some((probe) => probe.running) ||
+      state.runningArchiveProbeCount > 0 ||
       state.playIntentActive ||
       state.castActive ||
       isCasting ||
-      (state.sampleCaptureActive && isSingleConnectionPlaylist(state.playlist))
+      ((state.sampleCaptureActive || state.externalLaunchPendingCount > 0) &&
+        isSingleConnectionPlaylist(state.playlist))
     ) {
       return;
     }
@@ -106,7 +122,8 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
           !latest.archiveGuideTestRunning &&
           !latest.playIntentActive &&
           !latest.castActive &&
-          !latest.externalPlaybackActive
+          !latest.externalPlaybackActive &&
+          (!isSingleConnectionPlaylist(latest.playlist) || latest.externalLaunchPendingCount === 0)
         );
       },
     );
@@ -118,13 +135,15 @@ function ArchiveProbe({ result, isCasting }: Pick<ArchiveCardProps, "result" | "
         type="button"
         disabled={disabled}
         title={
-          isScanActive(scanState)
-            ? t("archive.card.waitForScan")
-            : playbackBlocksProbe
-              ? t("archive.card.stopPlaybackFirst")
-              : externalPlaybackActive && isSingleConnectionPlaylist(playlist)
-                ? t("archive.card.confirmExternalPlayerClosed")
-                : undefined
+          probesSuspended
+            ? t("archive.card.waitForPlaylistUpdate")
+            : isScanActive(scanState)
+              ? t("archive.card.waitForScan")
+              : playbackBlocksProbe
+                ? t("archive.card.stopPlaybackFirst")
+                : externalPlaybackActive && isSingleConnectionPlaylist(playlist)
+                  ? t("archive.card.confirmExternalPlayerClosed")
+                  : undefined
         }
         onClick={runProbe}
         className="flex w-full items-center justify-center gap-1.5 rounded-md bg-btn px-3 py-1.5 text-[12px] font-medium text-text-primary border border-border-app shadow-sm hover:bg-btn-hover transition-colors disabled:opacity-40"
@@ -288,6 +307,7 @@ export function ArchiveCard({
     const nowEpochS = Math.floor(now.getTime() / 1000);
     const retentionStartEpochS = nowEpochS - depthDays * 86_400;
     const groups: Array<{ label: string; entries: EpgProgramme[] }> = [];
+    const groupsByLabel = new Map<string, { label: string; entries: EpgProgramme[] }>();
     const visibleProgrammes = programmes
       .filter(
         (programme) => programme.start >= retentionStartEpochS && programme.start <= nowEpochS,
@@ -296,11 +316,13 @@ export function ArchiveCard({
     // Newest day first, programmes within a day in airing order.
     for (const programme of visibleProgrammes) {
       const label = dayLabel(programme.start, now);
-      const group = groups.find((candidate) => candidate.label === label);
+      let group = groupsByLabel.get(label);
       if (group) {
         group.entries.push(programme);
       } else {
-        groups.push({ label, entries: [programme] });
+        group = { label, entries: [programme] };
+        groupsByLabel.set(label, group);
+        groups.push(group);
       }
     }
     groups.reverse();
@@ -374,7 +396,7 @@ export function ArchiveCard({
                       }`}
                     >
                       <span className="shrink-0 tabular-nums text-text-tertiary">
-                        {timeLabel(programme.start)}
+                        {localeTimeLabel(programme.start)}
                       </span>
                       <span className="min-w-0 flex-1 truncate" dir="auto">
                         {programme.title}

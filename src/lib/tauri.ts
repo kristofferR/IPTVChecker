@@ -50,8 +50,13 @@ export function setPlayerFullscreen(fullscreen: boolean): Promise<void> {
   return invoke("set_player_fullscreen", { fullscreen });
 }
 
-function toCommandChannelResults(results: ChannelResult[]) {
-  return results.map(toCommandChannelResult);
+function toCommandChannelResults(results: ChannelResult[]): ChannelResult[] {
+  for (let i = 0; i < results.length; i += 1) {
+    if (results[i].error_reason === undefined) {
+      return results.map(toCommandChannelResult);
+    }
+  }
+  return results;
 }
 
 export async function openPlaylist(
@@ -204,11 +209,22 @@ export async function dispatcharrSetAccountServer(
   return invoke("dispatcharr_set_account_server", { ...target, accountId, server, expected });
 }
 
-export async function startScan(config: ScanConfig): Promise<string> {
-  return invoke("start_scan", { config });
+let scanStartGeneration = 0;
+
+export async function startScan(config: ScanConfig): Promise<string | null> {
+  const generation = ++scanStartGeneration;
+  const connection = reservePlaybackConnection();
+  try {
+    await connection.ready;
+    if (generation !== scanStartGeneration) return null;
+    return await invoke<string>("start_scan", { config });
+  } finally {
+    connection.release();
+  }
 }
 
 export async function cancelScan(): Promise<void> {
+  scanStartGeneration++;
   return invoke("cancel_scan");
 }
 
@@ -221,6 +237,7 @@ export async function resumeScan(): Promise<void> {
 }
 
 export async function resetScan(): Promise<void> {
+  scanStartGeneration++;
   return invoke("reset_scan");
 }
 
@@ -228,7 +245,7 @@ export async function quickCheckChannel(
   channel: ChannelResult,
   requestId?: string,
 ): Promise<ChannelResult> {
-  return invoke("quick_check_channel", {
+  return invokeWithPlaybackConnection("quick_check_channel", {
     channel: toCommandChannelResult(channel),
     requestId,
   });
@@ -386,11 +403,77 @@ export async function readScreenshot(path: string): Promise<string> {
   return invoke("read_screenshot", { path });
 }
 
+export async function savePlaybackScreenshot(params: {
+  channelIndex: number;
+  channelName: string;
+  channelUrl: string;
+  source: string;
+  format: "webp" | "png";
+  dataBase64: string;
+}): Promise<string> {
+  return invoke("save_playback_screenshot", params);
+}
+
+export async function capturePlaybackScreenshot(
+  result: Pick<ChannelResult, "index" | "name" | "url" | "stream_url">,
+  source: string,
+): Promise<string | null> {
+  return invoke("capture_playback_screenshot", {
+    channelIndex: result.index,
+    channelName: result.name,
+    url: result.url,
+    streamUrl: result.stream_url,
+    source,
+  });
+}
+
+export async function cancelPlaybackScreenshot(blocked?: boolean): Promise<void> {
+  return invoke("cancel_playback_screenshot", { blocked });
+}
+
+// Each webview owns one backend reservation. Serialize its edges so a late
+// release cannot overtake a new start, and share the wait for ffmpeg to exit.
+let providerUsers = 0;
+let reservation = Promise.resolve();
+
+export function reservePlaybackConnection() {
+  if (++providerUsers === 1) {
+    reservation = reservation.then(() => cancelPlaybackScreenshot(true));
+  }
+  let released = false;
+  return {
+    ready: reservation,
+    release() {
+      if (released) return;
+      released = true;
+      if (--providerUsers === 0) {
+        reservation = reservation
+          .catch(() => {})
+          .then(() => cancelPlaybackScreenshot(false))
+          .catch(() => {});
+      }
+    },
+  };
+}
+
+async function invokeWithPlaybackConnection<T>(
+  command: string,
+  args: Record<string, unknown>,
+): Promise<T> {
+  const connection = reservePlaybackConnection();
+  try {
+    await connection.ready;
+    return await invoke<T>(command, args);
+  } finally {
+    connection.release();
+  }
+}
+
 export async function captureSampleClip(
   result: Pick<ChannelResult, "index" | "name" | "url" | "stream_url">,
   source: string,
 ): Promise<SampleClip> {
-  return invoke("capture_sample_clip", {
+  return invokeWithPlaybackConnection("capture_sample_clip", {
     channelIndex: result.index,
     channelName: result.name,
     url: result.url,
@@ -506,7 +589,7 @@ export async function openChannelInPlayer(channel: {
   metadata_lines: string[];
   url: string;
 }): Promise<void> {
-  return invoke("open_channel_in_player", { channel });
+  return invokeWithPlaybackConnection("open_channel_in_player", { channel });
 }
 
 export async function getStreamingProxy(): Promise<StreamingProxy | null> {
@@ -525,7 +608,7 @@ export async function castToDevice(
   device: ChromecastDevice,
   request: CastMediaRequest,
 ): Promise<CastSession> {
-  return invoke("cast_to_device", { device, request });
+  return invokeWithPlaybackConnection("cast_to_device", { device, request });
 }
 
 export async function stopCast(): Promise<void> {

@@ -2,6 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp } from "lucide-react";
 import {
   type CSSProperties,
+  memo,
   type RefObject,
   useCallback,
   useDeferredValue,
@@ -17,27 +18,26 @@ import { resultAtIndex } from "../hooks/useScan.helpers";
 import { getLocale, localeDirection, t } from "../i18n";
 import { translateReason } from "../i18n/reasons";
 import { hasArchive } from "../lib/archive";
+import { archiveRequestIsCurrent, checkArchiveCast } from "../lib/archiveConnection";
 import { createArchiveProbeSequenceGuard, probeChannelArchive } from "../lib/archiveProbe";
 import { channelRowHeightPixels } from "../lib/channelLogoSize";
 import { getChannelErrorReason } from "../lib/channelResults";
 import { getChannelTableLayout } from "../lib/channelTableLayout";
+import type { DispatcharrChannelView, DispatcharrView } from "../lib/dispatcharr";
+import { isDispatcharrPreview } from "../lib/dispatcharrMeta";
+import type { ArchiveProbes, SortDirection, SortField, TableRowView } from "../lib/filters";
 import {
-  channelArchiveStream,
-  channelPrimary,
-  type DispatcharrChannelView,
-  type DispatcharrView,
-  expandDispatcharrSelection,
-  filterDispatcharrPrimaries,
-  getDispatcharrView,
-  isDispatcharrPreview,
-  withHiddenStreams,
-} from "../lib/dispatcharr";
-import { applyOrderChanges, planFix, undoChannels } from "../lib/dispatcharrEdits";
-import type { SortDirection, SortField } from "../lib/filters";
-import { filterResultsShared, sortResults } from "../lib/filters";
+  arrayRowView,
+  CATCHUP_VERDICT_FILTERS,
+  findRowIndex,
+  resolveDefaultTableRows,
+  sortResults,
+  sortResultsWithStaticCache,
+} from "../lib/filters";
 import { formatVideoBitrate, statusLabel } from "../lib/format";
+import { setLogoScrolling } from "../lib/logoCache";
 import { measureUiPerf } from "../lib/perf";
-import { isSingleConnectionPlaylist } from "../lib/playback";
+import { isSingleConnectionPlaylist } from "../lib/playbackMeta";
 import { isScanActive } from "../lib/scanState";
 import {
   isInputLikeTarget,
@@ -57,13 +57,13 @@ import {
   parseStoredColumnOrder,
   parseStoredColumnWidths,
 } from "../lib/tableColumns";
+import { captureTableSelection, tableSelectionKeys } from "../lib/tableSelection";
 import type { ChannelResult } from "../lib/types";
 import { useAppStore } from "../store";
 import { ChannelRow, type DispatcharrRowMeta, type StreamAction } from "./ChannelRow";
-import type { DispatcharrRowActions } from "./DispatcharrCells";
-import { DispatcharrToast } from "./DispatcharrToast";
+import type { DispatcharrTableFeatures } from "./DispatcharrTable";
 
-interface ChannelTableProps {
+export interface ChannelTableProps {
   onSelectChannel: (result: ChannelResult) => void;
   onOpenChannel?: (result: ChannelResult) => void;
   onOpenExternal?: (result: ChannelResult) => void;
@@ -173,51 +173,79 @@ function keepMenuInViewport(
 
 /** Result indices a table selection stands for: a channel row stands for all
  *  of its streams; a primary stream row (negative key) for just its stream. */
-function selectionIndices(view: DispatcharrView | null, keys: Iterable<number>): number[] {
+function selectionIndices(
+  view: DispatcharrView | null,
+  keys: Iterable<number>,
+  features?: DispatcharrTableFeatures,
+): number[] {
   const rows: number[] = [];
   const streams: number[] = [];
   for (const key of keys) {
     if (key < 0) streams.push(-key - 1);
     else rows.push(key);
   }
-  return Array.from(new Set([...expandDispatcharrSelection(view, rows), ...streams])).sort(
-    (a, b) => a - b,
-  );
+  return Array.from(
+    new Set([...(features?.expandDispatcharrSelection(view, rows) ?? rows), ...streams]),
+  ).sort((a, b) => a - b);
 }
 
-export function ChannelTable({
+const EMPTY_ARCHIVE_PROBES: ArchiveProbes = {};
+const EMPTY_ROW_VIEW: TableRowView = arrayRowView([]);
+const EMPTY_REVEAL_BAND = { start: 0, end: -1 };
+const LOGO_SCROLL_IDLE_MS = 200;
+
+function computeRevealBand(
+  scrollTop: number,
+  toolbarHeight: number,
+  rowHeight: number,
+  rowCount: number,
+): { start: number; end: number } {
+  if (scrollTop <= 0 || toolbarHeight <= 0 || rowHeight <= 0 || rowCount <= 0) {
+    return EMPTY_REVEAL_BAND;
+  }
+  const start = Math.max(0, Math.floor((scrollTop - toolbarHeight) / rowHeight));
+  const end = Math.min(rowCount - 1, Math.ceil(scrollTop / rowHeight) - 1);
+  return end < start ? EMPTY_REVEAL_BAND : { start, end };
+}
+
+export const ChannelTable = memo(function ChannelTable({
   onSelectChannel,
   onOpenChannel,
   onOpenExternal,
   onScanSelected,
-  isCasting = false,
+  isCasting: rawIsCasting,
   headerPortalRef,
   toolbarHeight,
-}: ChannelTableProps) {
-  const completedResults = useAppStore((s) => s.flatResults);
+  features,
+}: ChannelTableProps & { features?: DispatcharrTableFeatures }) {
+  const isCasting = rawIsCasting ?? false;
+  const resultChunks = useAppStore((s) => s.resultChunks);
+  const resultCount = useAppStore((s) => s.resultCount);
   const resultPositions = useAppStore((s) => s.resultPositions);
+  const playlist = useAppStore((s) => s.playlist);
   const duplicateIndices = useAppStore((s) => s.duplicateIndices);
   const groupFilter = useAppStore((s) => s.groupFilter);
   const statusFilter = useAppStore((s) => s.statusFilter);
   const scanState = useAppStore((s) => s.scanState);
   const archiveGuideTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
-  const archiveProbeRunning = useAppStore((s) =>
-    Object.values(s.archiveProbes).some((entry) => entry.running),
-  );
+  const archiveProbeRunning = useAppStore((s) => s.runningArchiveProbeCount > 0);
   const archiveProbes = useAppStore((s) => s.archiveProbes);
   const isMac = useAppStore((s) => s.isMac);
   const channelLogoSize = useAppStore((s) => s.settings.channel_logo_size);
   const isPlaying = useAppStore((s) => s.playIntentActive);
   const singleConnection = useAppStore((s) => isSingleConnectionPlaylist(s.playlist));
   const externalPlaybackActive = useAppStore((s) => s.externalPlaybackActive);
+  const externalLaunchPending = useAppStore((s) => s.externalLaunchPendingCount > 0);
   const sampleCaptureActive = useAppStore((s) => s.sampleCaptureActive);
   const separatePlaceholder = useAppStore((s) => s.settings.separate_placeholder_status);
   const onSelectionChange = useAppStore((s) => s.setSelectedChannelIndices);
+  const savedSelection = useAppStore((s) => s.selectedTableSelection);
+  const sourceGeneration = useAppStore((s) => s.playlistSourceGeneration);
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   const dispatcharrRowStates = useAppStore((s) => s.dispatcharrRowStates);
   const dispatcharrView = useMemo(
-    () => getDispatcharrView(completedResults, dispatcharrOrders),
-    [completedResults, dispatcharrOrders],
+    () => features?.getDispatcharrView(resultChunks, dispatcharrOrders) ?? null,
+    [features, resultChunks, dispatcharrOrders],
   );
   const dispatcharrViewRef = useRef(dispatcharrView);
   dispatcharrViewRef.current = dispatcharrView;
@@ -227,11 +255,28 @@ export function ChannelTable({
   const archiveTarget = useCallback(
     (key: number, result: ChannelResult): ChannelResult => {
       const channel = key >= 0 ? dispatcharrView?.byPrimaryIndex.get(key) : undefined;
-      return (channel && channelArchiveStream(channel)) || result;
+      return (channel && features?.cells.channelArchiveStream(channel)) || result;
     },
-    [dispatcharrView],
+    [dispatcharrView, features],
   );
-  const [expandedChannels, setExpandedChannels] = useState<ReadonlySet<number>>(() => new Set());
+  const [restoredSelection] = useState(() => {
+    const state = useAppStore.getState();
+    const saved = state.selectedTableSelection;
+    return saved?.sourceGeneration === state.playlistSourceGeneration ? saved.rows : null;
+  });
+  const selectionSourceRef = useRef(sourceGeneration);
+  const selectionViewRef = useRef(dispatcharrView);
+  const selectionExpansionPendingRef = useRef(false);
+  const [expandedChannels, setExpandedChannels] = useState<ReadonlySet<number>>(
+    () =>
+      new Set(
+        (restoredSelection ?? []).flatMap((row) => {
+          const channel =
+            row.kind === "stream" ? dispatcharrView?.byStreamIndex.get(row.index) : null;
+          return channel ? [channel.channelId] : [];
+        }),
+      ),
+  );
   const rawSearch = useAppStore((s) => s.search);
   const search = useDeferredValue(rawSearch);
   const parentRef = useRef<HTMLDivElement>(null);
@@ -248,7 +293,9 @@ export function ChannelTable({
     setFocusedRow(next);
   }, []);
   const [selectionAnchor, setSelectionAnchor] = useState<number | null>(null);
-  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(() => new Set());
+  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(() => {
+    return new Set(tableSelectionKeys(dispatcharrView, restoredSelection ?? []));
+  });
   const [contextMenuState, setContextMenuState] = useState<{
     x: number;
     y: number;
@@ -269,10 +316,7 @@ export function ChannelTable({
     key: ColumnKey;
     width: number;
   } | null>(null);
-  const [revealScrollState, setRevealScrollState] = useState({
-    scrollTop: 0,
-    scrollLeft: 0,
-  });
+  const [revealBand, setRevealBand] = useState(EMPTY_REVEAL_BAND);
   const [columnOrder, setColumnOrder] = useState<ColumnKey[]>(() =>
     parseStoredColumnOrder(
       localStorage.getItem(COLUMN_ORDER_STORAGE_KEY),
@@ -282,18 +326,24 @@ export function ChannelTable({
   const [columnWidths, setColumnWidths] = useState<Record<ColumnKey, number>>(() =>
     parseStoredColumnWidths(localStorage.getItem(COLUMN_WIDTH_STORAGE_KEY)),
   );
-  const filteredResultsRef = useRef<ChannelResult[]>([]);
+  const filteredResultsRef = useRef<TableRowView>(arrayRowView([]));
   const selectedIndicesRef = useRef(selectedIndices);
   const contextMenuOpenRef = useRef(contextMenuState !== null);
-  const uniquePlaylistCount = useMemo(
-    () =>
-      new Set(
-        completedResults
-          .map((result) => result.playlist.trim())
-          .filter((value) => value.length > 0),
-      ).size,
-    [completedResults],
-  );
+  const uniquePlaylistCount = useMemo(() => {
+    const channels = playlist?.channels;
+    if (!channels || channels.length === 0) return 0;
+    let first: string | null = null;
+    for (let i = 0; i < channels.length; i += 1) {
+      const value = channels[i].playlist.trim();
+      if (value.length === 0) continue;
+      if (first === null) {
+        first = value;
+      } else if (first !== value) {
+        return 2;
+      }
+    }
+    return first === null ? 0 : 1;
+  }, [playlist]);
   const defaultVisibleColumnOrder = useMemo(
     () =>
       uniquePlaylistCount > 1
@@ -410,81 +460,128 @@ export function ChannelTable({
     [columns, layoutWidths, effectiveNameWidth],
   );
 
-  const unsortedResults = useMemo(
-    () =>
-      measureUiPerf(
-        "table.filter",
-        () =>
-          dispatcharrView
-            ? filterDispatcharrPrimaries(
-                dispatcharrView,
-                search,
-                groupFilter,
-                statusFilter,
-                duplicateIndices,
-                separatePlaceholder,
-                archiveProbes,
-              )
-            : filterResultsShared(
-                completedResults,
-                search,
-                groupFilter,
-                statusFilter,
-                duplicateIndices,
-                separatePlaceholder,
-                archiveProbes,
-              ),
-        {
-          rows: completedResults.length,
-          search: search.length,
-          group: groupFilter,
-          status: statusFilter,
-        },
-      ),
-    [
-      completedResults,
-      dispatcharrView,
-      search,
-      groupFilter,
-      statusFilter,
-      duplicateIndices,
-      separatePlaceholder,
-      archiveProbes,
-    ],
-  );
-
   // Probe updates leave ordinary filters unchanged. Keep their sorted array
   // stable too, so the virtualizer does not rebuild its measurements.
   // Dispatcharr channels sort on the catch-up their row shows: their catch-up
   // stream's, not the primary's.
-  const sortRows = useCallback(
+  const sortDispatcharrRows = useCallback(
     (rows: ChannelResult[]) => {
-      if (!dispatcharrView || sortField !== "catchup") return sortResults(rows, sortField, sortDir);
+      if (!features || !dispatcharrView || sortField !== "catchup") {
+        return sortResultsWithStaticCache(rows, sortField, sortDir, null);
+      }
       const archives = rows.map((primary) => archiveTarget(primary.index, primary));
       return sortResults(archives, sortField, sortDir).map((row) =>
-        channelPrimary(dispatcharrView, row),
+        features.channelPrimary(dispatcharrView, row),
       );
     },
-    [dispatcharrView, sortField, sortDir, archiveTarget],
+    [features, dispatcharrView, sortField, sortDir, archiveTarget],
   );
-  const sortedResults = useMemo(
-    () =>
-      measureUiPerf("table.sort", () => sortRows(unsortedResults), {
-        rows: unsortedResults.length,
+
+  // Only depend on `archiveProbes` when the active filter reads probe verdicts
+  // (catch-up sort uses advertised depth, not probes); otherwise keep a stable
+  // empty object so probe batches never recreate the row view.
+  const relevantArchiveProbes =
+    statusFilter in CATCHUP_VERDICT_FILTERS ? archiveProbes : EMPTY_ARCHIVE_PROBES;
+
+  // Dispatcharr filtering & sorting are memoized independently of
+  // `expandedChannels` so expanding/collapsing a channel never re-filters or
+  // re-sorts the playlist.
+  const sortedDispatcharrPrimaries = useMemo(() => {
+    if (!features || !dispatcharrView) return null;
+    const unsorted = measureUiPerf(
+      "table.filter",
+      () =>
+        features.filterDispatcharrPrimaries(
+          dispatcharrView,
+          search,
+          groupFilter,
+          statusFilter,
+          duplicateIndices,
+          separatePlaceholder,
+          relevantArchiveProbes,
+        ),
+      {
+        rows: resultCount,
+        search: search.length,
+        group: groupFilter,
+        status: statusFilter,
+      },
+    );
+    return measureUiPerf("table.sort", () => sortDispatcharrRows(unsorted), {
+      rows: unsorted.length,
+      sort: `${sortField}:${sortDir}`,
+    });
+  }, [
+    features,
+    dispatcharrView,
+    resultCount,
+    search,
+    groupFilter,
+    statusFilter,
+    duplicateIndices,
+    separatePlaceholder,
+    relevantArchiveProbes,
+    sortField,
+    sortDir,
+    sortDispatcharrRows,
+  ]);
+
+  const nonDispatcharrRows = useMemo<TableRowView | null>(() => {
+    if (dispatcharrView) return null;
+    return measureUiPerf(
+      "table.filter-sort",
+      () =>
+        resolveDefaultTableRows(
+          resultChunks,
+          resultCount,
+          search,
+          groupFilter,
+          statusFilter,
+          sortField,
+          sortDir,
+          duplicateIndices,
+          separatePlaceholder,
+          relevantArchiveProbes,
+          playlist,
+        ),
+      {
+        rows: resultCount,
+        search: search.length,
+        group: groupFilter,
+        status: statusFilter,
         sort: `${sortField}:${sortDir}`,
-      }),
-    [unsortedResults, sortRows],
-  );
+      },
+    );
+  }, [
+    dispatcharrView,
+    resultChunks,
+    resultCount,
+    search,
+    groupFilter,
+    statusFilter,
+    sortField,
+    sortDir,
+    duplicateIndices,
+    separatePlaceholder,
+    relevantArchiveProbes,
+    playlist,
+  ]);
 
   // Dispatcharr sources show one row per channel (its primary stream), with
   // the streams of expanded channels listed beneath in failover order.
-  const { filteredResults, rowMeta } = useMemo(() => {
-    if (!dispatcharrView) {
-      return { filteredResults: sortedResults, rowMeta: null };
+  // Non-Dispatcharr unfiltered index-sorted views read directly from
+  // `resultChunks` via `TableRowView` with zero flat-array copying per flush.
+  const dispatcharrExpanded = useMemo<{
+    filteredResults: TableRowView;
+    rowMeta: DispatcharrRowMeta[];
+  } | null>(() => {
+    if (!dispatcharrView || !sortedDispatcharrPrimaries) {
+      return null;
     }
+
     const rows: ChannelResult[] = [];
     const meta: DispatcharrRowMeta[] = [];
-    for (const primary of sortedResults) {
+    for (const primary of sortedDispatcharrPrimaries) {
       const channel = dispatcharrView.byPrimaryIndex.get(primary.index);
       if (!channel) continue;
       const expanded = expandedChannels.has(channel.channelId);
@@ -497,36 +594,42 @@ export function ChannelTable({
         });
       }
     }
-    return { filteredResults: rows, rowMeta: meta };
-  }, [dispatcharrView, sortedResults, expandedChannels]);
+    return { filteredResults: arrayRowView(rows), rowMeta: meta };
+  }, [dispatcharrView, sortedDispatcharrPrimaries, expandedChannels]);
+
+  const filteredResults =
+    dispatcharrExpanded?.filteredResults ?? nonDispatcharrRows ?? EMPTY_ROW_VIEW;
+  const rowMeta = dispatcharrExpanded?.rowMeta ?? null;
+
+  filteredResultsRef.current = filteredResults;
+  const rowMetaRef = useRef(rowMeta);
+  rowMetaRef.current = rowMeta;
+  selectedIndicesRef.current = selectedIndices;
+  contextMenuOpenRef.current = contextMenuState !== null;
 
   const estimatedRowHeight = channelRowHeightPixels(channelLogoSize);
-  const getVirtualItemKey = useCallback(
-    (index: number) => {
-      const meta = rowMeta?.[index];
-      if (meta) {
-        return meta.kind === "channel"
-          ? `c${meta.channel.channelId}`
-          : `s${meta.channel.channelId}:${meta.entry.ref.streamId}`;
-      }
-      return filteredResults[index]?.index ?? index;
-    },
-    // TanStack Virtual memoizes its key map by callback identity. Filters and
-    // sorting can reorder rows without changing the item count, so the
-    // callback must change with the ordered results.
-    [filteredResults, rowMeta],
-  );
+  // Rows share uniform fixed height per channelLogoSize, so TanStack Virtual
+  // uses default positional index keys (never rebuilding its 50k measurement
+  // array on scan flushes or same-count filter/sort swaps), while React DOM
+  // wrappers derive stable row keys from the current row data.
+  const getRowReactKey = useCallback((index: number) => {
+    const meta = rowMetaRef.current?.[index];
+    if (meta) {
+      return meta.kind === "channel"
+        ? `c${meta.channel.channelId}`
+        : `s${meta.channel.channelId}:${meta.entry.ref.streamId}`;
+    }
+    return filteredResultsRef.current.at(index)?.index ?? index;
+  }, []);
 
   const virtualizer = useVirtualizer({
     count: filteredResults.length,
     getScrollElement: () => parentRef.current,
-    getItemKey: getVirtualItemKey,
     estimateSize: () => estimatedRowHeight,
-    // Rows rendered beyond each viewport edge. Keep this small — it's a row
-    // count, and every mounted row gets reconciled on each scan batch flush.
-    // The mac header-reveal band only needs a few rows above the viewport
-    // (it filters virtualItems to within toolbarHeight of the top edge).
-    overscan: 20,
+    // Rows rendered beyond each viewport edge. 8 rows (~270px) easily covers
+    // both fast trackpad flings and the macOS header-reveal band (~3 rows)
+    // while keeping mounted DOM nodes and per-flush reconciliation lean.
+    overscan: 8,
     isScrollingResetDelay: 300,
     useFlushSync: false,
   });
@@ -534,12 +637,6 @@ export function ChannelTable({
   useEffect(() => {
     virtualizer.measure();
   }, [channelLogoSize, virtualizer]);
-
-  filteredResultsRef.current = filteredResults;
-  const rowMetaRef = useRef(rowMeta);
-  rowMetaRef.current = rowMeta;
-  selectedIndicesRef.current = selectedIndices;
-  contextMenuOpenRef.current = contextMenuState !== null;
 
   /** Selection key of a table row: its result index, except a Dispatcharr
    *  channel's primary stream row, which shares the channel row's result and
@@ -549,12 +646,64 @@ export function ChannelTable({
     return meta?.kind === "stream" && meta.position === 0 ? -(result.index + 1) : result.index;
   }, []);
 
+  const publishedSelectionRef = useRef<{ indices: number[]; keys: number[] } | null>(null);
   const emitSelection = useCallback(
     (next: Set<number>) => {
-      onSelectionChange?.(selectionIndices(dispatcharrViewRef.current, next), next.size);
+      const indices = selectionIndices(dispatcharrViewRef.current, next, features);
+      const keys = Array.from(next);
+      const previous = publishedSelectionRef.current;
+      if (
+        previous?.keys.length === keys.length &&
+        previous.keys.every((key, i) => key === keys[i]) &&
+        previous.indices.length === indices.length &&
+        previous.indices.every((index, i) => index === indices[i])
+      )
+        return;
+      publishedSelectionRef.current = { indices, keys };
+      const logical = captureTableSelection(dispatcharrViewRef.current, next);
+      onSelectionChange?.(indices, next.size, logical);
     },
-    [onSelectionChange],
+    [features, onSelectionChange],
   );
+
+  useEffect(() => {
+    // Resolve saved identities before visibility checks reinterpret row keys
+    // after a primary change. A stream remains a stream, even when promoted.
+    const viewChanged = selectionViewRef.current !== dispatcharrView;
+    selectionViewRef.current = dispatcharrView;
+    if (selectionSourceRef.current !== sourceGeneration) {
+      selectionSourceRef.current = sourceGeneration;
+      setExpandedChannels(new Set());
+      setSelectionAnchor(null);
+    }
+    const logical =
+      savedSelection?.sourceGeneration === sourceGeneration ? savedSelection.rows : null;
+    if (!logical) {
+      publishedSelectionRef.current = null;
+      if (selectedIndicesRef.current.size > 0) {
+        selectedIndicesRef.current = new Set();
+        setSelectedIndices(selectedIndicesRef.current);
+      }
+      return;
+    }
+    if (viewChanged && dispatcharrView) {
+      const containingChannels = logical.flatMap((row) => {
+        const channel = row.kind === "stream" ? dispatcharrView.byStreamIndex.get(row.index) : null;
+        return channel && !expandedChannels.has(channel.channelId) ? [channel.channelId] : [];
+      });
+      if (containingChannels.length > 0) {
+        setExpandedChannels((previous) => new Set([...previous, ...containingChannels]));
+        selectionExpansionPendingRef.current = true;
+      }
+    }
+    const next = new Set(tableSelectionKeys(dispatcharrView, logical));
+    const previous = selectedIndicesRef.current;
+    if (next.size !== previous.size || Array.from(next).some((key) => !previous.has(key))) {
+      selectedIndicesRef.current = next;
+      setSelectedIndices(next);
+    }
+    emitSelection(next);
+  }, [dispatcharrView, emitSelection, savedSelection, sourceGeneration, expandedChannels]);
 
   const toggleChannelExpanded = useCallback((channelId: number) => {
     setExpandedChannels((previous) => {
@@ -567,40 +716,50 @@ export function ChannelTable({
   const fixPreferences = useFixPreferences();
   const fixPreferencesRef = useRef(fixPreferences);
   fixPreferencesRef.current = fixPreferences;
-  const handleFixChannel = useCallback((channel: DispatcharrChannelView) => {
-    const view = dispatcharrViewRef.current;
-    if (!view) return;
-    void applyOrderChanges(planFix(view, [channel.channelId], fixPreferencesRef.current).changes);
-  }, []);
+  const handleFixChannel = useCallback(
+    (channel: DispatcharrChannelView) => {
+      const view = dispatcharrViewRef.current;
+      if (!view || !features) return;
+      void features.applyOrderChanges(
+        features.planFix(view, [channel.channelId], fixPreferencesRef.current).changes,
+      );
+    },
+    [features],
+  );
 
   const handleFindStreams = useCallback((channel: DispatcharrChannelView) => {
     useAppStore.getState().setDispatcharrFind({ channelId: channel.channelId, queue: false });
   }, []);
 
-  const handleUndoChannel = useCallback((channel: DispatcharrChannelView) => {
-    void undoChannels([channel.channelId]);
-  }, []);
+  const handleUndoChannel = useCallback(
+    (channel: DispatcharrChannelView) => {
+      void features?.undoChannels([channel.channelId]);
+    },
+    [features],
+  );
 
-  const handleRetryChannel = useCallback((channel: DispatcharrChannelView) => {
-    const rowState = useAppStore.getState().dispatcharrRowStates[channel.channelId];
-    if (rowState?.kind === "failed") {
-      void applyOrderChanges([{ channelId: channel.channelId, ...rowState.retry }]);
-    }
-  }, []);
+  const handleRetryChannel = useCallback(
+    (channel: DispatcharrChannelView) => {
+      const rowState = useAppStore.getState().dispatcharrRowStates[channel.channelId];
+      if (rowState?.kind === "failed") {
+        void features?.applyOrderChanges([{ channelId: channel.channelId, ...rowState.retry }]);
+      }
+    },
+    [features],
+  );
 
   const handleStreamAction = useCallback(
     (channel: DispatcharrChannelView, position: number, action: StreamAction) => {
+      if (!features) return;
       const visible = channel.streams.map((entry) => entry.ref.streamId);
       const [streamId] = visible.splice(position, 1);
       if (action === "primary") visible.unshift(streamId);
       else if (action === "up") visible.splice(Math.max(0, position - 1), 0, streamId);
       else if (action === "down") visible.splice(position + 1, 0, streamId);
       // "remove" leaves it out; the backend refuses to empty a channel.
-      const to = withHiddenStreams(channel, visible);
-      if (to.length === 0) return;
-      void applyOrderChanges([{ channelId: channel.channelId, from: channel.order, to }]);
+      features.reorder(channel, visible);
     },
-    [],
+    [features],
   );
 
   // Drag a stream row within its channel to reorder. Pointer events, not HTML
@@ -612,13 +771,15 @@ export function ChannelTable({
     to: number | null;
   } | null>(null);
   const suppressClickRef = useRef(false);
-  const dispatcharrActionsRef = useRef<DispatcharrRowActions | undefined>(undefined);
+  const dispatcharrActionsRef = useRef<typeof dispatcharrActions | undefined>(undefined);
   const handleStreamPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || (event.target as HTMLElement).closest("button")) return;
     const rowElement = (event.target as HTMLElement).closest<HTMLElement>("[data-row-index]");
     const meta = rowElement ? rowMetaRef.current?.[Number(rowElement.dataset.rowIndex)] : undefined;
     const actions = dispatcharrActionsRef.current;
     if (meta?.kind !== "stream" || !actions?.canWrite || actions.disabled) return;
+    const reorder = actions.reorder;
+    if (!reorder) return;
     if (useAppStore.getState().dispatcharrRowStates[meta.channel.channelId]?.kind === "writing") {
       return;
     }
@@ -669,13 +830,7 @@ export function ChannelTable({
       const visible = channel.streams.map((entry) => entry.ref.streamId);
       const [streamId] = visible.splice(position, 1);
       visible.splice(target > position ? target - 1 : target, 0, streamId);
-      void applyOrderChanges([
-        {
-          channelId: channel.channelId,
-          from: channel.order,
-          to: withHiddenStreams(channel, visible),
-        },
-      ]);
+      reorder(channel, visible);
     };
     const handleUp = () => finish(true);
     const handleCancel = () => finish(false);
@@ -705,9 +860,24 @@ export function ChannelTable({
   );
 
   useEffect(() => {
+    // A presentation change may just have exposed individually selected rows.
+    // Wait for that expansion's rows before pruning against visibility.
+    if (selectionExpansionPendingRef.current) {
+      selectionExpansionPendingRef.current = false;
+      return;
+    }
     let visible: Set<number> | undefined;
     const isVisible = (key: number) => {
-      visible ??= new Set(filteredResults.map((r, row) => rowKey(row, r)));
+      if (filteredResults.isChunkBacked && !rowMetaRef.current) {
+        return key >= 0 && resultPositions.has(key);
+      }
+      if (!visible) {
+        visible = new Set<number>();
+        for (let row = 0; row < filteredResults.length; row += 1) {
+          const item = filteredResults.at(row);
+          if (item) visible.add(rowKey(row, item));
+        }
+      }
       return visible.has(key);
     };
 
@@ -739,7 +909,7 @@ export function ChannelTable({
     const next =
       filteredResults.length === 0 ? null : Math.min(previous ?? 0, filteredResults.length - 1);
     if (next !== previous) updateFocusedRow(next);
-  }, [filteredResults, updateFocusedRow, updateSelection, rowKey]);
+  }, [filteredResults, resultPositions, updateFocusedRow, updateSelection, rowKey]);
 
   useEffect(() => {
     if (!contextMenuState) {
@@ -868,7 +1038,8 @@ export function ChannelTable({
         return;
       }
 
-      const anchorRow = filteredResults.findIndex(
+      const anchorRow = findRowIndex(
+        filteredResults,
         (result, row) => rowKey(row, result) === selectionAnchor,
       );
       if (anchorRow < 0) {
@@ -880,7 +1051,8 @@ export function ChannelTable({
       const end = Math.max(anchorRow, clickedRow);
       const next = new Set<number>();
       for (let i = start; i <= end; i += 1) {
-        next.add(rowKey(i, filteredResults[i]));
+        const item = filteredResults.at(i);
+        if (item) next.add(rowKey(i, item));
       }
 
       setSelectedIndices(next);
@@ -901,12 +1073,19 @@ export function ChannelTable({
 
   const selectAllVisible = useCallback(() => {
     if (filteredResults.length === 0) return;
-    const next = new Set(filteredResults.map((result, row) => rowKey(row, result)));
+    const next = new Set<number>();
+    for (let row = 0; row < filteredResults.length; row += 1) {
+      const item = filteredResults.at(row);
+      if (item) next.add(rowKey(row, item));
+    }
+    const first = filteredResults.at(0);
     setSelectedIndices(next);
     emitSelection(next);
-    setSelectionAnchor(rowKey(0, filteredResults[0]));
-    updateFocusedRow(0);
-    onSelectChannel(filteredResults[0]);
+    if (first) {
+      setSelectionAnchor(rowKey(0, first));
+      updateFocusedRow(0);
+      onSelectChannel(first);
+    }
   }, [filteredResults, emitSelection, onSelectChannel, updateFocusedRow, rowKey]);
 
   const clearSelection = useCallback(() => {
@@ -1023,13 +1202,13 @@ export function ChannelTable({
       // All side effects (selection emit, playback/cast redirect, scroll) run
       // outside the focused-row state update — updaters must stay pure, and
       // StrictMode double-invocation here used to double-start playback.
-      const selectedRow = filteredResults.findIndex((result, row) =>
+      const selectedRow = findRowIndex(filteredResults, (result, row) =>
         selectedIndices.has(rowKey(row, result)),
       );
       const current = focusedRowRef.current ?? (selectedRow >= 0 ? selectedRow : 0);
       const next = Math.min(filteredResults.length - 1, Math.max(0, current + delta));
 
-      const result = filteredResults[next];
+      const result = filteredResults.at(next);
       if (result) {
         const key = rowKey(next, result);
         const selected = new Set<number>([key]);
@@ -1115,7 +1294,7 @@ export function ChannelTable({
         event.preventDefault();
         moveFocusBy(-1);
       } else if (event.key === "Enter" && focusedRowRef.current !== null) {
-        const result = filteredResults[focusedRowRef.current];
+        const result = filteredResults.at(focusedRowRef.current);
         if (result) onSelectChannel(result);
       }
     },
@@ -1219,7 +1398,7 @@ export function ChannelTable({
       if (!Number.isFinite(rowIndex)) {
         return null;
       }
-      const result = filteredResultsRef.current[rowIndex];
+      const result = filteredResultsRef.current.at(rowIndex);
       if (!result) {
         return null;
       }
@@ -1262,8 +1441,8 @@ export function ChannelTable({
   );
 
   const scanSelection = useMemo(
-    () => selectionIndices(dispatcharrView, selectedIndices),
-    [dispatcharrView, selectedIndices],
+    () => selectionIndices(dispatcharrView, selectedIndices, features),
+    [features, dispatcharrView, selectedIndices],
   );
 
   const handleScanSelected = useCallback(() => {
@@ -1282,24 +1461,30 @@ export function ChannelTable({
       return [contextMenuState.channel];
     }
     const indexSet = new Set(selectionIndices(null, selectedIndices));
-    return completedResults.filter((r) => indexSet.has(r.index)).sort((a, b) => a.index - b.index);
-  }, [selectedIndices, contextMenuState, completedResults]);
+    const source = { resultChunks, positions: resultPositions };
+    const selected: ChannelResult[] = [];
+    for (const idx of indexSet) {
+      const r = resultAtIndex(source, idx);
+      if (r) selected.push(r);
+    }
+    return selected.sort((a, b) => a.index - b.index);
+  }, [selectedIndices, contextMenuState, resultChunks, resultPositions]);
 
   const getSelectedArchives = useCallback((): ChannelResult[] => {
     if (selectedIndices.size <= 1 && contextMenuState) {
       return [contextMenuState.archive];
     }
-    const byIndex = new Map(completedResults.map((result) => [result.index, result]));
+    const source = { resultChunks, positions: resultPositions };
     // Keyed by index: a channel and its own catch-up stream can both be selected.
     const archives = new Map<number, ChannelResult>();
     for (const key of selectedIndices) {
-      const result = byIndex.get(key < 0 ? -key - 1 : key);
+      const result = resultAtIndex(source, key < 0 ? -key - 1 : key);
       if (!result) continue;
       const archive = archiveTarget(key, result);
       archives.set(archive.index, archive);
     }
     return Array.from(archives.values()).sort((a, b) => a.index - b.index);
-  }, [selectedIndices, contextMenuState, completedResults, archiveTarget]);
+  }, [selectedIndices, contextMenuState, resultChunks, resultPositions, archiveTarget]);
 
   const handleBrowseCatchup = useCallback(() => {
     const channel = contextMenuState?.archive;
@@ -1312,16 +1497,41 @@ export function ChannelTable({
     store.setViewMode("guide");
   }, [contextMenuState]);
 
-  const handleTestCatchup = useCallback(() => {
+  const catchupRequestRef = useRef(0);
+  useLayoutEffect(
+    () => () => {
+      catchupRequestRef.current += 1;
+    },
+    [],
+  );
+
+  const handleTestCatchup = useCallback(async () => {
+    const request = ++catchupRequestRef.current;
+    const isCurrent = () => request === catchupRequestRef.current;
+    const beforeCheck = useAppStore.getState();
+    setContextMenuState(null);
+    if (isSingleConnectionPlaylist(beforeCheck.playlist)) {
+      if (
+        !(await checkArchiveCast(beforeCheck, isCurrent)) ||
+        !isCurrent() ||
+        !archiveRequestIsCurrent(beforeCheck)
+      )
+        return;
+    }
     const initialState = useAppStore.getState();
     if (
       isScanActive(initialState.scanState) ||
+      initialState.archiveVerifyRun ||
       initialState.archiveGuideTestRunning ||
-      Object.values(initialState.archiveProbes).some((probe) => probe.running) ||
+      initialState.runningArchiveProbeCount > 0 ||
       (isSingleConnectionPlaylist(initialState.playlist) &&
-        (initialState.playIntentActive || isCastingRef.current || initialState.sampleCaptureActive))
+        (initialState.castActive ||
+          initialState.playIntentActive ||
+          isCastingRef.current ||
+          initialState.sampleCaptureActive ||
+          initialState.externalLaunchPendingCount > 0))
     ) {
-      setContextMenuState(null);
+      initialState.setMenuInfo(t("guide.menu.providerBusy"));
       return;
     }
     if (
@@ -1329,13 +1539,11 @@ export function ChannelTable({
       isSingleConnectionPlaylist(initialState.playlist) &&
       !window.confirm(t("table.contextMenu.testCatchupExternalPlayerConfirm"))
     ) {
-      setContextMenuState(null);
       return;
     }
     initialState.setExternalPlaybackActive(false);
     const targets = getSelectedArchives().filter(hasArchive);
     const playlist = initialState.playlist;
-    setContextMenuState(null);
     if (targets.length === 0) {
       return;
     }
@@ -1349,7 +1557,10 @@ export function ChannelTable({
         !state.archiveGuideTestRunning &&
         !(
           isSingleConnectionPlaylist(state.playlist) &&
-          (state.playIntentActive || isCastingRef.current)
+          (state.playIntentActive ||
+            state.castActive ||
+            isCastingRef.current ||
+            state.externalLaunchPendingCount > 0)
         ) &&
         !state.externalPlaybackActive
       );
@@ -1533,12 +1744,53 @@ export function ChannelTable({
   );
 
   const headerRef = useRef<HTMLDivElement>(null);
+  const mainLayerRef = useRef<HTMLDivElement>(null);
+  const revealLayerRef = useRef<HTMLDivElement>(null);
   const scrollSyncRafRef = useRef<number | null>(null);
-  const lastRevealScrollStateRef = useRef(revealScrollState);
+  const scrollOffsetRef = useRef({ scrollTop: 0, scrollLeft: 0 });
+  const lastRevealBandRef = useRef(revealBand);
+  const logoScrollDeferActiveRef = useRef(false);
+  const logoScrollIdleTimerRef = useRef<number | null>(null);
   const portalTarget = headerPortalRef?.current;
   const hasMacHeaderReveal = isMac && Boolean(portalTarget) && toolbarHeight > 0;
 
+  const releaseLogoScrollDefer = useCallback(() => {
+    if (logoScrollIdleTimerRef.current !== null) {
+      window.clearTimeout(logoScrollIdleTimerRef.current);
+      logoScrollIdleTimerRef.current = null;
+    }
+    if (logoScrollDeferActiveRef.current) {
+      logoScrollDeferActiveRef.current = false;
+      setLogoScrolling(false);
+    }
+  }, []);
+
+  const applyMacRevealTransforms = useCallback(
+    (scrollTop: number, scrollLeft: number) => {
+      if (mainLayerRef.current) {
+        mainLayerRef.current.style.transform = `translate3d(0, ${-scrollTop}px, 0)`;
+      }
+      if (revealLayerRef.current) {
+        // scrollLeft is negative in RTL, so negate rather than prefix "-".
+        revealLayerRef.current.style.transform = `translate3d(${-scrollLeft}px, ${toolbarHeight - scrollTop}px, 0)`;
+      }
+    },
+    [toolbarHeight],
+  );
+
   const handleTableScroll = useCallback(() => {
+    // Activate logo scroll deferral synchronously on the scroll event BEFORE
+    // TanStack Virtual mounts new ChannelLogo rows, so the very first scrolling
+    // commit defers fetches cleanly.
+    if (!logoScrollDeferActiveRef.current) {
+      logoScrollDeferActiveRef.current = true;
+      setLogoScrolling(true);
+    }
+    if (logoScrollIdleTimerRef.current !== null) {
+      window.clearTimeout(logoScrollIdleTimerRef.current);
+    }
+    logoScrollIdleTimerRef.current = window.setTimeout(releaseLogoScrollDefer, LOGO_SCROLL_IDLE_MS);
+
     if (scrollSyncRafRef.current !== null) {
       return;
     }
@@ -1560,37 +1812,53 @@ export function ChannelTable({
         return;
       }
 
-      const previous = lastRevealScrollStateRef.current;
+      const previous = scrollOffsetRef.current;
       if (previous.scrollTop === nextScrollTop && previous.scrollLeft === nextScrollLeft) {
         return;
       }
 
-      const nextRevealScrollState = {
-        scrollTop: nextScrollTop,
-        scrollLeft: nextScrollLeft,
-      };
-      lastRevealScrollStateRef.current = nextRevealScrollState;
-      setRevealScrollState(nextRevealScrollState);
+      scrollOffsetRef.current = { scrollTop: nextScrollTop, scrollLeft: nextScrollLeft };
+      applyMacRevealTransforms(nextScrollTop, nextScrollLeft);
+
+      const nextBand = computeRevealBand(
+        nextScrollTop,
+        toolbarHeight,
+        estimatedRowHeight,
+        filteredResultsRef.current.length,
+      );
+      const prevBand = lastRevealBandRef.current;
+      if (prevBand.start !== nextBand.start || prevBand.end !== nextBand.end) {
+        lastRevealBandRef.current = nextBand;
+        setRevealBand(nextBand);
+      }
     });
-  }, [hasMacHeaderReveal]);
+  }, [
+    applyMacRevealTransforms,
+    estimatedRowHeight,
+    hasMacHeaderReveal,
+    releaseLogoScrollDefer,
+    toolbarHeight,
+  ]);
 
   useEffect(
     () => () => {
       if (scrollSyncRafRef.current !== null) {
         window.cancelAnimationFrame(scrollSyncRafRef.current);
       }
+      releaseLogoScrollDefer();
     },
-    [],
+    [releaseLogoScrollDefer],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hasMacHeaderReveal) {
+      scrollOffsetRef.current = { scrollTop: 0, scrollLeft: 0 };
       if (
-        lastRevealScrollStateRef.current.scrollTop !== 0 ||
-        lastRevealScrollStateRef.current.scrollLeft !== 0
+        lastRevealBandRef.current.start !== EMPTY_REVEAL_BAND.start ||
+        lastRevealBandRef.current.end !== EMPTY_REVEAL_BAND.end
       ) {
-        lastRevealScrollStateRef.current = { scrollTop: 0, scrollLeft: 0 };
-        setRevealScrollState({ scrollTop: 0, scrollLeft: 0 });
+        lastRevealBandRef.current = EMPTY_REVEAL_BAND;
+        setRevealBand(EMPTY_REVEAL_BAND);
       }
       return;
     }
@@ -1600,36 +1868,46 @@ export function ChannelTable({
       return;
     }
 
-    const nextRevealScrollState = {
-      scrollTop: scrollElement.scrollTop,
-      scrollLeft: scrollElement.scrollLeft,
-    };
+    const nextScrollTop = scrollElement.scrollTop;
+    const nextScrollLeft = scrollElement.scrollLeft;
 
-    if (headerRef.current && headerRef.current.scrollLeft !== nextRevealScrollState.scrollLeft) {
-      headerRef.current.scrollLeft = nextRevealScrollState.scrollLeft;
+    if (headerRef.current && headerRef.current.scrollLeft !== nextScrollLeft) {
+      headerRef.current.scrollLeft = nextScrollLeft;
     }
 
-    lastRevealScrollStateRef.current = nextRevealScrollState;
-    setRevealScrollState((prev) =>
-      prev.scrollTop === nextRevealScrollState.scrollTop &&
-      prev.scrollLeft === nextRevealScrollState.scrollLeft
-        ? prev
-        : nextRevealScrollState,
+    scrollOffsetRef.current = { scrollTop: nextScrollTop, scrollLeft: nextScrollLeft };
+    applyMacRevealTransforms(nextScrollTop, nextScrollLeft);
+
+    const nextBand = computeRevealBand(
+      nextScrollTop,
+      toolbarHeight,
+      estimatedRowHeight,
+      filteredResults.length,
     );
-  }, [hasMacHeaderReveal, toolbarHeight]);
+    const prevBand = lastRevealBandRef.current;
+    if (prevBand.start !== nextBand.start || prevBand.end !== nextBand.end) {
+      lastRevealBandRef.current = nextBand;
+      setRevealBand(nextBand);
+    }
+  }, [
+    applyMacRevealTransforms,
+    estimatedRowHeight,
+    filteredResults.length,
+    hasMacHeaderReveal,
+    revealBand,
+    toolbarHeight,
+  ]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const isTableScrolling = virtualizer.isScrolling;
-  const revealVirtualItems = hasMacHeaderReveal
-    ? virtualItems.filter((virtualRow) => {
-        const rowStart = virtualRow.start;
-        const rowEnd = virtualRow.start + virtualRow.size;
-        return (
-          rowEnd - revealScrollState.scrollTop > -toolbarHeight &&
-          rowStart - revealScrollState.scrollTop < 0
-        );
-      })
-    : [];
+
+  const revealVirtualItems =
+    hasMacHeaderReveal && revealBand.end >= revealBand.start
+      ? virtualItems.filter(
+          (virtualRow) =>
+            virtualRow.index >= revealBand.start && virtualRow.index <= revealBand.end,
+        )
+      : [];
   const { scrollContainerTop } = getChannelTableLayout({
     hasPortaledHeader: Boolean(portalTarget),
   });
@@ -1643,6 +1921,7 @@ export function ChannelTable({
       // for a source that is loading).
       disabled: scanRunning || playlistLoading,
       canWrite: connected,
+      reorder: features?.reorder,
       onToggleExpand: toggleChannelExpanded,
       onFix: handleFixChannel,
       onUndo: handleUndoChannel,
@@ -1654,6 +1933,7 @@ export function ChannelTable({
       scanRunning,
       playlistLoading,
       connected,
+      features,
       toggleChannelExpanded,
       handleFixChannel,
       handleUndoChannel,
@@ -1669,28 +1949,23 @@ export function ChannelTable({
   const renderVirtualRows = useCallback(
     (items: typeof virtualItems, mode: "main" | "reveal") =>
       items.map((virtualRow) => {
-        const result = filteredResults[virtualRow.index];
+        const result = filteredResults.at(virtualRow.index);
         if (!result) {
           return null;
         }
         const meta = rowMeta?.[virtualRow.index];
-
-        const rowTop =
-          mode === "main"
-            ? hasMacHeaderReveal
-              ? virtualRow.start - revealScrollState.scrollTop
-              : virtualRow.start
-            : virtualRow.start - revealScrollState.scrollTop + toolbarHeight;
+        const itemKey = getRowReactKey(virtualRow.index);
 
         return (
           <div
-            key={mode === "main" ? virtualRow.key : `reveal-${virtualRow.key}`}
+            key={mode === "main" ? itemKey : `reveal-${itemKey}`}
             style={{
               position: "absolute",
-              top: `${rowTop}px`,
+              top: 0,
               insetInlineStart: 0,
               width: `${tableWidth}px`,
               height: `${virtualRow.size}px`,
+              transform: `translate3d(0, ${virtualRow.start}px, 0)`,
             }}
           >
             <ChannelRow
@@ -1706,6 +1981,7 @@ export function ChannelTable({
               columns={columns}
               gridTemplateColumns={gridTemplateColumns}
               tableWidth={tableWidth}
+              cells={features?.cells}
               dispatcharr={meta}
               dispatcharrRowState={
                 meta?.kind === "channel" ? dispatcharrRowStates[meta.channel.channelId] : undefined
@@ -1729,6 +2005,7 @@ export function ChannelTable({
       }),
     [
       channelLogoSize,
+      features,
       dispatcharrActions,
       dispatcharrRowStates,
       streamDrag,
@@ -1737,15 +2014,14 @@ export function ChannelTable({
       duplicateIndices,
       filteredResults,
       focusedRow,
+      getRowReactKey,
       gridTemplateColumns,
       handleRowClick,
       handleRowContextMenu,
       handleRowDoubleClick,
-      hasMacHeaderReveal,
-      revealScrollState.scrollTop,
+      rowKey,
       selectedIndices,
       tableWidth,
-      toolbarHeight,
     ],
   );
 
@@ -1837,7 +2113,7 @@ export function ChannelTable({
 
   return (
     <div className="flex flex-col flex-1 min-h-0 relative">
-      {dispatcharrView && <DispatcharrToast />}
+      {dispatcharrView && features && <features.DispatcharrToast />}
       {/* Column header — portaled into toolbar on macOS, or inline fallback */}
       {portalTarget ? createPortal(headerElement, portalTarget) : headerElement}
 
@@ -1851,13 +2127,13 @@ export function ChannelTable({
           }}
         >
           <div
+            ref={revealLayerRef}
             style={{
               position: "relative",
               width: `${tableWidth}px`,
               minWidth: `${tableWidth}px`,
               height: "100%",
-              // scrollLeft is negative in RTL, so negate rather than prefix "-".
-              transform: `translateX(${-revealScrollState.scrollLeft}px)`,
+              willChange: "transform",
             }}
           >
             {renderVirtualRows(revealVirtualItems, "reveal")}
@@ -1908,7 +2184,17 @@ export function ChannelTable({
                       overflow: "hidden",
                     }}
                   >
-                    {renderVirtualRows(virtualItems, "main")}
+                    <div
+                      ref={mainLayerRef}
+                      style={{
+                        position: "relative",
+                        width: "100%",
+                        height: "100%",
+                        willChange: "transform",
+                      }}
+                    >
+                      {renderVirtualRows(virtualItems, "main")}
+                    </div>
                   </div>
                 </div>
               ) : (
@@ -1935,10 +2221,7 @@ export function ChannelTable({
             {t(
               scanSelection.length > 0 &&
                 scanSelection.every((idx) => {
-                  const r = resultAtIndex(
-                    { flatResults: completedResults, positions: resultPositions },
-                    idx,
-                  );
+                  const r = resultAtIndex({ resultChunks, positions: resultPositions }, idx);
                   return r != null && r.status !== "pending" && r.status !== "checking";
                 })
                 ? "table.contextMenu.rescanSelected"
@@ -1957,18 +2240,26 @@ export function ChannelTable({
                     isScanActive(scanState) ||
                     archiveGuideTestRunning ||
                     archiveProbeRunning ||
-                    (singleConnection && (isPlaying || isCasting || sampleCaptureActive))
+                    (singleConnection &&
+                      (isPlaying || isCasting || sampleCaptureActive || externalLaunchPending))
                   }
                   title={
-                    externalPlaybackActive && singleConnection
-                      ? t("table.contextMenu.testCatchupExternalPlayerTitle")
-                      : undefined
+                    externalLaunchPending && singleConnection
+                      ? t("archive.card.stopPlaybackFirst")
+                      : externalPlaybackActive && singleConnection
+                        ? t("table.contextMenu.testCatchupExternalPlayerTitle")
+                        : undefined
                   }
                   className="w-full text-start px-3 py-2 text-[13px] hover:bg-btn-hover disabled:opacity-50 disabled:pointer-events-none"
                   type="button"
                 >
                   {t("table.contextMenu.testCatchup", { count: archiveCount })}
                 </button>
+                {externalLaunchPending && singleConnection && (
+                  <p className="px-3 pb-2 text-[11px] text-text-tertiary">
+                    {t("archive.card.stopPlaybackFirst")}
+                  </p>
+                )}
                 {hasArchive(contextMenuState.archive) && (
                   <button
                     onClick={handleBrowseCatchup}
@@ -2104,4 +2395,4 @@ export function ChannelTable({
       )}
     </div>
   );
-}
+});

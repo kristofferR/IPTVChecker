@@ -60,6 +60,7 @@ export default {
     dnsFailure: "Falha de DNS",
     tlsError: "Erro de SSL/TLS",
     invalidUrl: "URL inválida",
+    invalidProxy: "Configuração de proxy de saída inválida",
     redirectLoop: "Loop de redirecionamento",
     playlistRecursionLimit: "Limite de recursão da playlist excedido",
     manifestReadFailed: "Falha ao ler o corpo do manifesto",
@@ -487,6 +488,7 @@ export default {
       invalidSourceFilter: "Regex do filtro de origem inválida: {error}",
     },
     verify: {
+      scopeChanged: "Os fluxos dos canais mudaram. Confirme quais canais verificar.",
       label: "Verificar catch-up",
       title: "Verificar catch-up: real ou falso",
       button: "Verificar",
@@ -494,6 +496,8 @@ export default {
       busyVerifying: "Verificação em andamento; cancele-a na linha de progresso",
       busyScanning: "Aguarde o fim da varredura",
       busyOtherTest: "Outro teste de catch-up está em andamento",
+      busyDownloading: "Aguarde o download do catch-up terminar",
+      busyCapturing: "Aguarde a captura da amostra terminar",
       mode: "Modo",
       modeQuick: "Rápido · real ou falso",
       modeQuickCost: "1 requisição / canal",
@@ -1433,6 +1437,7 @@ export default {
       loadingGuide: "Carregando guia...",
       programmesLabel: "Programas de catch-up",
       watchFromHere: "Assistir daqui",
+      waitForPlaylistUpdate: "Aguarde a playlist terminar de atualizar",
       waitForScan: "Aguarde o fim da varredura",
       stopPlaybackFirst: "Pare a reprodução antes de testar o catch-up",
       confirmExternalPlayerClosed:

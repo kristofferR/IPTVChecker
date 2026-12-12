@@ -1,9 +1,27 @@
 import type { StateCreator } from "zustand";
-import { playbackTelemetry } from "../../lib/playbackTelemetry";
+import { clearPlaybackTelemetry } from "../../lib/playbackTelemetryBridge";
 import type { AppStore, PlaylistSlice } from "../types";
 
-export const createPlaylistSlice: StateCreator<AppStore, [], [], PlaylistSlice> = (set, get) => ({
+/** Invalidate source-bound work even when a fresh open reuses the same identity. */
+export function playlistSourcePatch(
+  state: Pick<PlaylistSlice, "playlist" | "playlistSourceGeneration">,
+  playlist: PlaylistSlice["playlist"],
+  freshOpen = false,
+) {
+  const previousIdentity = state.playlist?.source_identity ?? state.playlist?.file_path;
+  const nextIdentity = playlist?.source_identity ?? playlist?.file_path;
+  if (previousIdentity !== nextIdentity) clearPlaybackTelemetry();
+  else if (!freshOpen) return { playlist };
+  return {
+    playlist,
+    playlistSourceGeneration: state.playlistSourceGeneration + 1,
+    menuExportRequest: null,
+  };
+}
+
+export const createPlaylistSlice: StateCreator<AppStore, [], [], PlaylistSlice> = (set) => ({
   playlist: null,
+  playlistSourceGeneration: 0,
   cachedSourcePreview: null,
   playlistLoading: false,
   playlistLoadProgress: null,
@@ -13,13 +31,7 @@ export const createPlaylistSlice: StateCreator<AppStore, [], [], PlaylistSlice> 
   currentSourceDescriptor: null,
   lastAppliedSourceFilter: "",
 
-  setPlaylist: (playlist) => {
-    const previous = get().playlist;
-    const previousIdentity = previous?.source_identity ?? previous?.file_path;
-    const nextIdentity = playlist?.source_identity ?? playlist?.file_path;
-    if (previousIdentity !== nextIdentity) playbackTelemetry.clear();
-    set({ playlist });
-  },
+  setPlaylist: (playlist) => set((state) => playlistSourcePatch(state, playlist)),
   setCachedSourcePreview: (cachedSourcePreview) => set({ cachedSourcePreview }),
   setPlaylistLoading: (playlistLoading) => set({ playlistLoading }),
   setPlaylistLoadProgress: (playlistLoadProgress) => set({ playlistLoadProgress }),

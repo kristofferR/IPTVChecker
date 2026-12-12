@@ -13,7 +13,6 @@ import {
 } from "../lib/archiveVerification";
 import { channelLogoPixels, channelRowHeightPixels } from "../lib/channelLogoSize";
 import { getChannelErrorReason } from "../lib/channelResults";
-import { channelArchiveStream } from "../lib/dispatcharr";
 import { formatLatency, formatVideoBitrate } from "../lib/format";
 import { detectChannelProtocol } from "../lib/streamProtocol";
 import type { ColumnDefinition } from "../lib/tableColumns";
@@ -21,13 +20,8 @@ import type { ChannelLogoSize, ChannelResult } from "../lib/types";
 import { useAppStore } from "../store";
 import type { DispatcharrRowState } from "../store/types";
 import { ChannelLogo } from "./ChannelLogo";
-import {
-  ChannelHealth,
-  ChannelNameCell,
-  type DispatcharrRowActions,
-  type DispatcharrRowMeta,
-  StreamNameCell,
-} from "./DispatcharrCells";
+import type { DispatcharrRowActions, DispatcharrRowMeta } from "./DispatcharrCells";
+import type { DispatcharrTableFeatures } from "./DispatcharrTable";
 import { StatusBadge } from "./StatusBadge";
 
 function latencyTone(latencyMs: number): string {
@@ -53,6 +47,7 @@ interface ChannelRowProps {
   tableWidth: number;
   onRowDoubleClick?: (event: React.MouseEvent<HTMLDivElement>) => void;
   onRowContextMenu?: (event: React.MouseEvent<HTMLDivElement>) => void;
+  cells?: DispatcharrTableFeatures["cells"];
   /** Set for Dispatcharr sources: a channel row or one of its streams. */
   dispatcharr?: DispatcharrRowMeta;
   dispatcharrRowState?: DispatcharrRowState;
@@ -76,6 +71,7 @@ function ChannelRowImpl({
   tableWidth,
   onRowDoubleClick,
   onRowContextMenu,
+  cells,
   dispatcharr,
   dispatcharrRowState,
   dispatcharrActions,
@@ -97,10 +93,14 @@ function ChannelRowImpl({
   const streamProtocol = useMemo(() => detectChannelProtocol(result), [result]);
   // A channel row shows the archive Dispatcharr would play, not the primary's.
   const archiveResult =
-    (dispatcharr?.kind === "channel" && channelArchiveStream(dispatcharr.channel)) || result;
-  const probeEntry = useAppStore((s) => s.archiveProbes[archiveResult.index]);
+    (dispatcharr?.kind === "channel" && cells?.channelArchiveStream(dispatcharr.channel)) || result;
+  const probeEntry = useAppStore(
+    (s) => s.activeArchiveProbes[archiveResult.index] ?? s.archiveProbes[archiveResult.index],
+  );
 
   const renderDispatcharrCell = (column: ColumnDefinition, meta: DispatcharrRowMeta) => {
+    if (!cells) return undefined;
+    const { ChannelHealth, ChannelNameCell, StreamNameCell } = cells;
     const isChannel = meta.kind === "channel";
     switch (column.key) {
       case "index":
@@ -408,6 +408,7 @@ function equalChannelRowProps(
     previous.onRowClick === next.onRowClick &&
     previous.onRowDoubleClick === next.onRowDoubleClick &&
     previous.onRowContextMenu === next.onRowContextMenu &&
+    previous.cells === next.cells &&
     previous.dispatcharr === next.dispatcharr &&
     previous.dispatcharrRowState === next.dispatcharrRowState &&
     previous.dispatcharrActions === next.dispatcharrActions &&

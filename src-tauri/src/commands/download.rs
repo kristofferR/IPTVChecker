@@ -95,6 +95,8 @@ pub async fn download_archive(
         .register_archive_download(request.id.clone(), cancel.clone())
         .await;
     let result = async {
+        let reservation = state.reserve_backend_playback();
+        reservation.ready().await;
         let (ffmpeg_available, _) = ffmpeg::check_availability(&app).await;
         if !ffmpeg_available {
             return Err(AppError::FfmpegNotAvailable);

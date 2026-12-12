@@ -1,4 +1,11 @@
 import { describe, expect, it } from "bun:test";
+import { subscribeDispatcharrStatsPush } from "../src/hooks/useDispatcharrStatsPush";
+import {
+  applyResultUpdates,
+  buildResultCollections,
+  getResultChunks,
+  getResultCount,
+} from "../src/hooks/useScan.helpers";
 import {
   addedStreamRow,
   apiKeyFingerprint,
@@ -17,7 +24,8 @@ import {
   unlinkedStreams,
 } from "../src/lib/dispatcharr";
 import { planFix } from "../src/lib/dispatcharrEdits";
-import type { ChannelResult, PlaylistPreview } from "../src/lib/types";
+import type { ChannelResult, DispatcharrTarget, PlaylistPreview } from "../src/lib/types";
+import { useAppStore } from "../src/store";
 
 function extinf(
   channel: number,
@@ -139,6 +147,13 @@ describe("dispatcharr helpers", () => {
       channelStreams: null,
     });
     expect(parseDispatcharrIds('#EXTINF:-1 tvg-id="a",Plain')).toBeNull();
+  });
+
+  it("recovers optional metadata when a quote in another attribute is misread", () => {
+    const line =
+      '#EXTINF:-1 x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="101" ' +
+      'x-dispatcharr-note="bad x-dispatcharr-account-id="7",Feed';
+    expect(parseDispatcharrIds(line)).toMatchObject({ channelId: 10, streamId: 101, accountId: 7 });
   });
 
   it("builds one channel per Dispatcharr channel, in failover order", () => {
@@ -715,5 +730,289 @@ describe("dispatcharr helpers", () => {
     expect(empty && unlinkedStreams(results, empty)).toEqual([]);
     // Full scans cover the real stream only.
     expect(dispatcharrLinkedIndices(results, {})).toEqual([0]);
+  });
+
+  it("updates DispatcharrView incrementally across scan flushes including down-account transitions", () => {
+    const withAccount = (row: ChannelResult, accountId: number) => {
+      const title = row.extinf_line.lastIndexOf(",");
+      return {
+        ...row,
+        extinf_line: `${row.extinf_line.slice(0, title)} x-dispatcharr-account-id="${accountId}"${row.extinf_line.slice(title)}`,
+      };
+    };
+
+    const initial = [
+      ...channelRows(10, "News One", [
+        { id: 1, status: "pending" },
+        { id: 2, status: "pending" },
+      ]),
+      ...channelRows(20, "Sports", [{ id: 3, status: "pending" }], 2),
+      ...channelRows(30, "Movies", [{ id: 4, status: "pending" }], 3),
+      ...channelRows(40, "Kids", [{ id: 5, status: "pending" }], 4),
+      ...channelRows(50, "Docs", [{ id: 6, status: "pending" }], 5),
+    ].map((row, i) => withAccount(row, i === 1 ? 8 : 7));
+
+    const view1 = getDispatcharrView(initial, {});
+    if (!view1) throw new Error("missing view1");
+    expect(view1.downAccounts).toEqual([]);
+    expect(view1.byChannelId.get(10)?.primaryDead).toBe(false);
+
+    // Flush 1: 4 streams on account 7 fail (below min 5 threshold).
+    const flush1 = initial.slice();
+    for (const idx of [0, 2, 3, 4]) {
+      flush1[idx] = { ...flush1[idx], status: "dead", error_reason: "HTTP 502" };
+    }
+    const view2 = getDispatcharrView(flush1, {});
+    if (!view2) throw new Error("missing view2");
+    expect(view2.downAccounts).toEqual([]);
+    expect(view2.byChannelId.get(10)?.primaryDead).toBe(true);
+    // Previous view snapshot must stay untouched (immutable).
+    expect(view1.byChannelId.get(10)?.primaryDead).toBe(false);
+
+    // Flush 2: 5th stream on account 7 fails -> account 7 transitions to down,
+    // flipping earlier channels on account 7 from primaryDead to primaryProviderDown.
+    const flush2 = flush1.slice();
+    flush2[5] = { ...flush2[5], status: "dead", error_reason: "HTTP 502" };
+    const view3 = getDispatcharrView(flush2, {});
+    if (!view3) throw new Error("missing view3");
+    expect(view3.downAccounts).toHaveLength(1);
+    expect(view3.downAccounts[0].accountId).toBe(7);
+    expect(view3.byChannelId.get(10)?.primaryProviderDown).toBe(true);
+    expect(view3.byChannelId.get(10)?.primaryDead).toBe(false);
+    expect(view3.byStreamIndex.get(0)?.primaryProviderDown).toBe(true);
+
+    // Flush 3: 2 streams on account 7 recover -> drops below 90% failed threshold.
+    const flush3 = flush2.slice();
+    flush3[4] = { ...flush3[4], status: "alive", error_reason: null };
+    flush3[5] = { ...flush3[5], status: "alive", error_reason: null };
+    const view4 = getDispatcharrView(flush3, {});
+    if (!view4) throw new Error("missing view4");
+    expect(view4.downAccounts).toEqual([]);
+    expect(view4.byChannelId.get(10)?.primaryProviderDown).toBe(false);
+    expect(view4.byChannelId.get(10)?.primaryDead).toBe(true);
+  });
+
+  it("handles proxy playlist fast-path and fallback edge cases", () => {
+    const preview = (urls: string[]) =>
+      ({
+        channels: urls.map((url, index) => ({
+          ...makeResult(index, "#EXTINF:-1,Channel", "Channel"),
+          url,
+        })),
+      }) as unknown as PlaylistPreview;
+
+    expect(
+      dispatcharrServerOfProxyPlaylist(
+        preview([
+          "http://dvr.example:9191/proxy/ts/stream/abc-1",
+          "http://dvr.example:9191/proxy/hls/stream/def_2.m3u8",
+          "http://dvr.example:9191/proxy/ts/stream/ghi?token=1",
+        ]),
+      ),
+    ).toBe("http://dvr.example:9191");
+
+    // A bare endpoint marker changes where the server normalizer cuts the path.
+    for (const tail of ["api", "PrOxY", "output"]) {
+      expect(
+        dispatcharrServerOfProxyPlaylist(
+          preview([
+            "http://dvr.example:9191/proxy/ts/stream/1",
+            `http://dvr.example:9191/proxy/ts/stream/${tail}`,
+          ]),
+        ),
+      ).toBeNull();
+    }
+
+    // Dot-segment path traversal escapes /proxy/ts/stream/ -> rejected.
+    expect(
+      dispatcharrServerOfProxyPlaylist(
+        preview([
+          "http://dvr.example:9191/proxy/ts/stream/a",
+          "http://dvr.example:9191/proxy/ts/stream/../../../live/1.ts",
+        ]),
+      ),
+    ).toBeNull();
+  });
+
+  it("preserves large (>32-bit) account IDs in incremental chunked DispatcharrView updates", () => {
+    const LARGE_ACCOUNT_ID = 3_000_000_000;
+    const withLargeAccount = (row: ChannelResult, accountId: number) => {
+      const title = row.extinf_line.lastIndexOf(",");
+      return {
+        ...row,
+        extinf_line: `${row.extinf_line.slice(0, title)} x-dispatcharr-account-id="${accountId}"${row.extinf_line.slice(title)}`,
+      };
+    };
+
+    const initial = [
+      ...channelRows(10, "News One", [
+        { id: 1, status: "pending" },
+        { id: 2, status: "pending" },
+      ]),
+      ...channelRows(20, "Sports", [{ id: 3, status: "pending" }], 2),
+      ...channelRows(30, "Movies", [{ id: 4, status: "pending" }], 3),
+      ...channelRows(40, "Kids", [{ id: 5, status: "pending" }], 4),
+      ...channelRows(50, "Docs", [{ id: 6, status: "pending" }], 5),
+    ].map((row, i) => withLargeAccount(row, i === 1 ? 8 : LARGE_ACCOUNT_ID));
+
+    let collections = buildResultCollections(initial);
+    const view1 = getDispatcharrView(getResultChunks(collections), {});
+    expect(view1?.downAccounts).toEqual([]);
+
+    // Fail 5 streams on LARGE_ACCOUNT_ID incrementally via chunked updates.
+    collections = applyResultUpdates(
+      collections,
+      [0, 2, 3, 4].map((idx) => ({ ...initial[idx], status: "dead", error_reason: "HTTP 502" })),
+    );
+    const view2 = getDispatcharrView(getResultChunks(collections), {});
+    expect(view2?.downAccounts).toEqual([]);
+
+    collections = applyResultUpdates(collections, [
+      { ...initial[5], status: "dead", error_reason: "HTTP 502" },
+    ]);
+    const view3 = getDispatcharrView(getResultChunks(collections), {});
+    expect(view3?.downAccounts).toHaveLength(1);
+    expect(view3?.downAccounts[0].accountId).toBe(LARGE_ACCOUNT_ID);
+    expect(view3?.byChannelId.get(10)?.primaryProviderDown).toBe(true);
+
+    // Recover 2 streams so LARGE_ACCOUNT_ID drops out of downAccounts.
+    collections = applyResultUpdates(collections, [
+      { ...initial[4], status: "alive", error_reason: null },
+      { ...initial[5], status: "alive", error_reason: null },
+    ]);
+    const view4 = getDispatcharrView(getResultChunks(collections), {});
+    expect(view4?.downAccounts).toEqual([]);
+    expect(view4?.byChannelId.get(10)?.primaryProviderDown).toBe(false);
+    expect(view4?.byChannelId.get(10)?.primaryDead).toBe(true);
+  });
+
+  it("snapshots Dispatcharr rows at scan start even if dispatcharr_write_stats is enabled mid-scan", async () => {
+    const initialRows = channelRows(10, "News One", [
+      { id: 1, status: "pending" },
+      { id: 2, status: "pending" },
+    ]).map((row) => ({
+      ...row,
+      extinf_line: `${row.extinf_line.slice(0, row.extinf_line.lastIndexOf(","))} x-dispatcharr-server="http://dvr.example:9191"${row.extinf_line.slice(row.extinf_line.lastIndexOf(","))}`,
+    }));
+    const dispatcharrPreview = {
+      file_path: "dispatcharr://http://dvr.example:9191",
+      file_name: "Dispatcharr",
+      source_identity: "dispatcharr:http://dvr.example:9191",
+      dispatcharr_connection: "conn-1",
+      saved_playlist_id: null,
+      server_location: null,
+      single_provider: false,
+      xtream_max_connections: null,
+      xtream_account_info: null,
+      total_channels: initialRows.length,
+      live_count: initialRows.length,
+      movie_count: 0,
+      series_count: 0,
+      groups: ["Group"],
+      epg_sources: [],
+      epg_sources_by_playlist: {},
+      channels: initialRows,
+    } as unknown as PlaylistPreview;
+    const plainPreview = {
+      ...dispatcharrPreview,
+      file_path: "/tmp/plain.m3u8",
+      source_identity: "path:/tmp/plain.m3u8",
+      dispatcharr_connection: null,
+      channels: [
+        {
+          ...initialRows[0],
+          extinf_line: "#EXTINF:-1,Plain Channel",
+        },
+      ],
+    } as unknown as PlaylistPreview;
+
+    const pushes: Array<{ target: DispatcharrTarget; scannedIndices: number[] }> = [];
+    const initialStore = useAppStore.getState();
+    const initialSettings = initialStore.settings;
+    let collections = buildResultCollections(initialRows);
+    useAppStore.setState({
+      playlist: dispatcharrPreview,
+      scanState: "idle",
+      currentSourceDescriptor: {
+        kind: "dispatcharr",
+        server: "http://dvr.example:9191",
+        username: "admin",
+        password: null,
+        api_key: "test-key",
+        profile_id: null,
+        groups: [],
+        include_empty_channels: false,
+      },
+      settings: { ...initialSettings, dispatcharr_write_stats: false },
+      resultChunks: getResultChunks(collections),
+      resultCount: getResultCount(collections),
+      resultPositions: collections.positions,
+    });
+
+    const unsubscribe = subscribeDispatcharrStatsPush(async (target, scanned) => {
+      pushes.push({ target, scannedIndices: scanned.map((r) => r.index) });
+    });
+
+    try {
+      // 1. Start scan while dispatcharr_write_stats is OFF, enable it mid-scan, update row 0 only.
+      useAppStore.setState({ scanState: "scanning" });
+      useAppStore.setState((s) => ({
+        settings: { ...s.settings, dispatcharr_write_stats: true },
+      }));
+      collections = applyResultUpdates(collections, [{ ...initialRows[0], status: "alive" }]);
+      useAppStore.getState().applyScanFlush(
+        {
+          resultChunks: getResultChunks(collections),
+          resultCount: getResultCount(collections),
+          resultsVersion: collections.version,
+          resultPositions: collections.positions,
+          uiMetrics: collections.metrics,
+          statusCounts: collections.statusCounts,
+        },
+        null,
+      );
+      useAppStore.setState({ scanState: "complete" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0].scannedIndices).toEqual([0]);
+
+      // 2. Cancelled scan clears snapshot and does not push.
+      useAppStore.setState({ scanState: "scanning" });
+      useAppStore.setState({ scanState: "cancelled" });
+      useAppStore.setState({ scanState: "complete" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(pushes).toHaveLength(1);
+
+      // 3. Plain non-Dispatcharr playlist never pushes even with setting enabled.
+      useAppStore.setState({ playlist: plainPreview, scanState: "idle" });
+      useAppStore.setState({ scanState: "scanning" });
+      useAppStore.setState({ scanState: "complete" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(pushes).toHaveLength(1);
+    } finally {
+      unsubscribe();
+      useAppStore.setState({
+        playlist: initialStore.playlist,
+        scanState: initialStore.scanState,
+        currentSourceDescriptor: initialStore.currentSourceDescriptor,
+        settings: initialSettings,
+        resultChunks: initialStore.resultChunks,
+        resultCount: initialStore.resultCount,
+        resultsVersion: initialStore.resultsVersion,
+        resultPositions: initialStore.resultPositions,
+        uiMetrics: initialStore.uiMetrics,
+        statusCounts: initialStore.statusCounts,
+      });
+    }
+  });
+
+  it("recovers Dispatcharr IDs after malformed or unquoted extension attributes", () => {
+    const malformed =
+      '#EXTINF:-1 x-dispatcharr-note="bad x-dispatcharr-channel-id="10" x-dispatcharr-stream-id="101",Name';
+    expect(parseDispatcharrIds(malformed)).toMatchObject({ channelId: 10, streamId: 101 });
+
+    const unquotedPrefix = `${"#EXTINF:-1"} ${"x-dispatcharr-note=0 ".repeat(200)}x-dispatcharr-channel-id="12" x-dispatcharr-stream-id="202",Name`;
+    expect(parseDispatcharrIds(unquotedPrefix)).toMatchObject({ channelId: 12, streamId: 202 });
   });
 });

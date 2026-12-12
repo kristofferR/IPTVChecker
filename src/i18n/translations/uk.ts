@@ -65,6 +65,7 @@ export default {
     dnsFailure: "Помилка DNS",
     tlsError: "Помилка SSL/TLS",
     invalidUrl: "Недійсний URL",
+    invalidProxy: "Недійсна конфігурація проксі",
     redirectLoop: "Цикл переспрямувань",
     playlistRecursionLimit: "Перевищено ліміт вкладеності плейлистів",
     manifestReadFailed: "Не вдалося прочитати тіло маніфесту",
@@ -498,6 +499,7 @@ export default {
       invalidSourceFilter: "Недійсний регулярний вираз фільтра джерела: {error}",
     },
     verify: {
+      scopeChanged: "Потоки каналів змінилися. Підтвердьте, які канали перевірити.",
       label: "Перевірити архів",
       title: "Перевірка архіву: справжній чи фальшивий",
       button: "Перевірити",
@@ -505,6 +507,8 @@ export default {
       busyVerifying: "Триває перевірка; скасуйте її в рядку прогресу",
       busyScanning: "Дочекайтеся завершення сканування",
       busyOtherTest: "Триває інша перевірка архіву",
+      busyDownloading: "Дочекайтеся завершення завантаження архіву",
+      busyCapturing: "Дочекайтеся завершення запису фрагмента",
       mode: "Режим",
       modeQuick: "Швидкий · справжній чи фальшивий",
       modeQuickCost: "1 запит / канал",
@@ -1548,6 +1552,7 @@ export default {
       loadingGuide: "Завантаження телегіда…",
       programmesLabel: "Передачі в архіві",
       watchFromHere: "Дивитися звідси",
+      waitForPlaylistUpdate: "Дочекайтеся завершення оновлення плейлиста",
       waitForScan: "Дочекайтеся завершення сканування",
       stopPlaybackFirst: "Зупиніть відтворення перед перевіркою архіву",
       confirmExternalPlayerClosed:
