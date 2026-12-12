@@ -793,18 +793,6 @@ export default function App() {
   }, [chromecast]);
   const castSession = baseChromecast.session;
   const isCasting = isCastSessionActive(castSession);
-  const hadActiveCastRef = useRef(false);
-
-  useEffect(() => {
-    if (isCasting) {
-      hadActiveCastRef.current = true;
-      return;
-    }
-    if (hadActiveCastRef.current && streamPlayer.archiveSession) {
-      setArchiveSession(null);
-    }
-    hadActiveCastRef.current = false;
-  }, [isCasting, setArchiveSession, streamPlayer.archiveSession]);
 
   useEffect(() => {
     getStore().setCastActive(isCasting || castPendingCount > 0);
