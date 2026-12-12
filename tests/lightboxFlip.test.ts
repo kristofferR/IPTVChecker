@@ -6,6 +6,7 @@ import {
   LIGHTBOX_OPEN_MS,
   type RectLike,
   runLightboxFlip,
+  sidebarMediaRect,
 } from "../src/lib/lightboxFlip";
 
 interface FakeAnimation extends Partial<Animation> {
@@ -52,6 +53,17 @@ function createFakeElement(getRect: () => RectLike) {
 }
 
 describe("lightboxFlip", () => {
+  test("fits screenshots inside the sidebar without stretching the player frame", () => {
+    const frame = createFakeElement(() => ({ left: 10, top: 30, width: 320, height: 180 })).element;
+    const image = {
+      naturalWidth: 640,
+      naturalHeight: 480,
+      getBoundingClientRect: frame.getBoundingClientRect,
+    } as HTMLImageElement;
+    expect(sidebarMediaRect(frame, image)).toEqual({ left: 50, top: 30, width: 240, height: 180 });
+    expect(sidebarMediaRect(frame, null)).toEqual(frame.getBoundingClientRect());
+  });
+
   test("computes spatial FLIP delta from sidebar thumbnail rect to full lightbox rect", () => {
     const sidebar: RectLike = { left: 16, top: 80, width: 280, height: 157.5 };
     const lightbox: RectLike = { left: 220, top: 100, width: 1000, height: 562.5 };
@@ -207,12 +219,13 @@ describe("lightboxFlip", () => {
     ]);
   });
 
-  test("reverses an interrupted fallback fade from its current opacity", () => {
+  test("reverses a fallback fade from its current opacity and scale in both directions", () => {
     const lightboxRect: RectLike = { left: 220, top: 100, width: 1000, height: 562.5 };
     const { element, animations } = createFakeElement(() => lightboxRect);
     const originalGetComputedStyle = globalThis.getComputedStyle;
     globalThis.getComputedStyle = (() => ({
       opacity: "0.4",
+      transform: "matrix(0.97, 0, 0, 0.97, 0, 0)",
     })) as unknown as typeof getComputedStyle;
     try {
       const closing = runLightboxFlip({
@@ -223,14 +236,22 @@ describe("lightboxFlip", () => {
       });
       expect(animations[0].keyframes[0]).toEqual({ opacity: 1, transform: "none" });
 
-      runLightboxFlip({
+      const reopening = runLightboxFlip({
         element,
         direction: "open",
         sidebarRect: null,
         previousAnimation: closing,
       });
       expect(animations[0].cancelled).toBe(true);
-      expect(animations[1].keyframes[0]).toEqual({ opacity: 0.4, transform: "scale(0.95)" });
+      const currentFrame = { opacity: 0.4, transform: "matrix(0.97, 0, 0, 0.97, 0, 0)" };
+      expect(animations[1].keyframes[0]).toEqual(currentFrame);
+      runLightboxFlip({
+        element,
+        direction: "close",
+        sidebarRect: null,
+        previousAnimation: reopening,
+      });
+      expect(animations[2].keyframes[0]).toEqual(currentFrame);
     } finally {
       globalThis.getComputedStyle = originalGetComputedStyle;
     }

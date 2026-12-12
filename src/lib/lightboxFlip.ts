@@ -18,6 +18,26 @@ const LIGHTBOX_OPEN_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
 const LIGHTBOX_CLOSE_EASING = "cubic-bezier(0.32, 0, 0.2, 1)";
 const IDENTITY_TRANSFORM = "translate3d(0px, 0px, 0) scale(1, 1)";
 
+/** Measure the centered object-fit: contain content, excluding any letterboxing. */
+export function sidebarMediaRect(
+  frame: HTMLElement | null,
+  image: HTMLImageElement | null,
+): RectLike | null {
+  if (!image) return frame?.getBoundingClientRect() ?? null;
+  const { naturalWidth, naturalHeight } = image;
+  if (!naturalWidth || !naturalHeight) return null;
+  const rect = image.getBoundingClientRect();
+  const scale = Math.min(rect.width / naturalWidth, rect.height / naturalHeight);
+  const width = naturalWidth * scale;
+  const height = naturalHeight * scale;
+  return {
+    left: rect.left + (rect.width - width) / 2,
+    top: rect.top + (rect.height - height) / 2,
+    width,
+    height,
+  };
+}
+
 export function computeFlipTransform(from: RectLike, to: RectLike): FlipTransform | null {
   if (
     !Number.isFinite(from.left) ||
@@ -69,20 +89,17 @@ export function prefersReducedMotion(): boolean {
   }
 }
 
-/**
- * The opacity an interrupted fade had reached, so a reversed transition
- * continues from it instead of jumping to fully hidden or fully shown. Null
- * when the animation did not animate opacity.
- */
-function animatedOpacity(element: HTMLElement, animation: Animation | null): number | null {
+/** Snapshot a fade before cancel() restores the element's underlying style. */
+function animatedFade(element: HTMLElement, animation: Animation | null) {
   const effect = animation?.effect;
   if (!effect || !("getKeyframes" in effect)) return null;
   if (!(effect as KeyframeEffect).getKeyframes().some((frame) => frame.opacity != null)) {
     return null;
   }
   if (typeof getComputedStyle !== "function") return null;
-  const opacity = Number.parseFloat(getComputedStyle(element).opacity);
-  return Number.isFinite(opacity) ? opacity : null;
+  const { opacity, transform } = getComputedStyle(element);
+  const value = Number.parseFloat(opacity);
+  return Number.isFinite(value) ? { opacity: value, transform } : null;
 }
 
 export interface RunLightboxFlipOptions {
@@ -114,7 +131,7 @@ export function runLightboxFlip(options: RunLightboxFlipOptions): Animation | nu
   } = options;
 
   const midFlightRect = previousAnimation ? element.getBoundingClientRect() : null;
-  const midFlightOpacity = animatedOpacity(element, previousAnimation);
+  const fade = animatedFade(element, previousAnimation);
   previousAnimation?.cancel();
 
   if (typeof element.animate !== "function") {
@@ -154,27 +171,28 @@ export function runLightboxFlip(options: RunLightboxFlipOptions): Animation | nu
     const endTransform =
       direction === "open" ? IDENTITY_TRANSFORM : formatFlipTransform(sidebarFlip);
     element.style.transformOrigin = "top left";
-    keyframes =
-      midFlightOpacity !== null
-        ? [
-            { transform: startTransform, opacity: midFlightOpacity },
-            { transform: endTransform, opacity: 1 },
-          ]
-        : [{ transform: startTransform }, { transform: endTransform }];
+    keyframes = fade
+      ? [
+          { transform: startTransform, opacity: fade.opacity },
+          { transform: endTransform, opacity: 1 },
+        ]
+      : [{ transform: startTransform }, { transform: endTransform }];
   } else {
     element.style.transformOrigin = "center center";
+    const hiddenTransform = reducedMotion ? "none" : "scale(0.95)";
+    const startTransform = reducedMotion ? "none" : fade?.transform;
     keyframes =
       direction === "open"
         ? [
             {
-              opacity: midFlightOpacity ?? 0,
-              transform: reducedMotion ? "none" : "scale(0.95)",
+              opacity: fade?.opacity ?? 0,
+              transform: startTransform ?? hiddenTransform,
             },
             { opacity: 1, transform: "none" },
           ]
         : [
-            { opacity: midFlightOpacity ?? 1, transform: "none" },
-            { opacity: 0, transform: reducedMotion ? "none" : "scale(0.95)" },
+            { opacity: fade?.opacity ?? 1, transform: startTransform ?? "none" },
+            { opacity: 0, transform: hiddenTransform },
           ];
   }
 

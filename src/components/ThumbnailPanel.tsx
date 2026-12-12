@@ -24,7 +24,12 @@ import {
   selectedArchiveStream,
 } from "../lib/dispatcharr";
 import { formatAudioInfo, formatVideoBitrate, formatVideoInfo, statusLabel } from "../lib/format";
-import { LIGHTBOX_CLOSE_MS, type RectLike, runLightboxFlip } from "../lib/lightboxFlip";
+import {
+  LIGHTBOX_CLOSE_MS,
+  type RectLike,
+  runLightboxFlip,
+  sidebarMediaRect,
+} from "../lib/lightboxFlip";
 import { isScanActive, type ScanState } from "../lib/scanState";
 import { setPlayerFullscreen } from "../lib/tauri";
 import { getThumbnailDisplayState } from "../lib/thumbnailState";
@@ -127,6 +132,7 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
 
   const sidebarPlayerRef = useRef<HTMLDivElement>(null);
   const sidebarMediaRef = useRef<HTMLDivElement>(null);
+  const sidebarScreenshotRef = useRef<HTMLImageElement>(null);
   const lightboxPlayerRef = useRef<HTMLDivElement>(null);
   const lightboxMediaRef = useRef<HTMLDivElement>(null);
   const mediaAnimRef = useRef<Animation | null>(null);
@@ -196,10 +202,10 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
     if (lightboxOpen) {
       clearCloseTimer();
       if (!lightboxRendered) {
-        const rect = sidebarMediaRef.current?.getBoundingClientRect();
-        pendingOpenRectRef.current = rect
-          ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
-          : null;
+        pendingOpenRectRef.current = sidebarMediaRect(
+          sidebarMediaRef.current,
+          sidebarScreenshotRef.current,
+        );
         setLightboxRendered(true);
       }
     } else if (theaterMode) {
@@ -222,12 +228,7 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
       const mediaEl = lightboxMediaRef.current;
       const sidebarRect =
         pendingOpenRectRef.current ??
-        (() => {
-          const rect = sidebarMediaRef.current?.getBoundingClientRect();
-          return rect
-            ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
-            : null;
-        })();
+        sidebarMediaRect(sidebarMediaRef.current, sidebarScreenshotRef.current);
       pendingOpenRectRef.current = null;
 
       if (mediaEl) {
@@ -279,15 +280,7 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
     };
 
     const mediaEl = lightboxMediaRef.current;
-    const rawSidebarRect = sidebarMediaRef.current?.getBoundingClientRect();
-    const sidebarRect = rawSidebarRect
-      ? {
-          left: rawSidebarRect.left,
-          top: rawSidebarRect.top,
-          width: rawSidebarRect.width,
-          height: rawSidebarRect.height,
-        }
-      : null;
+    const sidebarRect = sidebarMediaRect(sidebarMediaRef.current, sidebarScreenshotRef.current);
 
     if (mediaEl) {
       mediaAnimRef.current = runLightboxFlip({
@@ -479,6 +472,7 @@ export function ThumbnailPanel(props: ThumbnailPanelProps) {
               className={`${mediaFrameClass} bg-black cursor-zoom-in group`}
             >
               <img
+                ref={isPlaying ? null : sidebarScreenshotRef}
                 src={screenshotUrl}
                 alt={result.name}
                 className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.015]"
