@@ -88,6 +88,14 @@ pub(crate) struct SharedUrlResult {
 }
 
 impl SharedUrlResult {
+    fn apply_profile(&mut self, bitrate_kbps: Option<u64>, frozen_video: bool) {
+        // An empty sample must not erase a bitrate reported by ffprobe.
+        if let Some(kbps) = bitrate_kbps {
+            self.video_bitrate = Some(format!("{kbps} kbps"));
+        }
+        self.frozen_video = frozen_video && !self.audio_only;
+    }
+
     pub(crate) fn dead(
         stream_url: Option<String>,
         latency_ms: Option<u64>,
@@ -591,10 +599,7 @@ async fn probe_over_one_connection(
                 shared.audio_bitrate = audio.bitrate_kbps.map(|b| format!("{}", b));
                 shared.audio_channel_layout = audio.channel_layout;
             }
-            if let Some(kbps) = diag.profiled_bitrate_kbps {
-                shared.video_bitrate = Some(format!("{kbps} kbps"));
-            }
-            shared.frozen_video = diag.frozen_video && !shared.audio_only;
+            shared.apply_profile(diag.profiled_bitrate_kbps, diag.frozen_video);
             format_bitrate_kbps = diag.format_bitrate_kbps;
             shared.sample_clip = diag.sample_clip;
             shared.channel_log.diagnostics_output = Some(
@@ -619,10 +624,7 @@ async fn probe_over_one_connection(
                 )
                 .await
             {
-                if let Some(kbps) = profile.bitrate_kbps {
-                    shared.video_bitrate = Some(format!("{kbps} kbps"));
-                }
-                shared.frozen_video = profile.frozen_video && !shared.audio_only;
+                shared.apply_profile(profile.bitrate_kbps, profile.frozen_video);
             }
 
             let png_fallback_result = if diag.screenshot_path.is_none()
@@ -781,7 +783,9 @@ async fn probe_in_parallel(
     };
 
     let run_bitrate = ffprobe_ok && profile_bitrate_flag && ffmpeg_ok;
-    let use_combined_ffmpeg = ffmpeg_ok && (run_bitrate || sample_clip_secs.is_some());
+    // Only media capture may overlap ffprobe. A bitrate-only pass must wait
+    // for the probe and its retries to release the provider connection.
+    let use_combined_ffmpeg = sample_clip_secs.is_some() || (want_screenshot && run_bitrate);
     let combined_diag_timeout = resolve_combined_diag_timeout(
         run_bitrate,
         want_screenshot,
@@ -790,7 +794,7 @@ async fn probe_in_parallel(
     );
     let run_combined_once = || async {
         if cancel.is_cancelled() {
-            return Err(AppError::Cancelled);
+            return Some(Err(AppError::Cancelled));
         }
         let clip_guard = match sample_clip_secs {
             Some(_) => Some(clip_write_lock.lock().await),
@@ -798,6 +802,9 @@ async fn probe_in_parallel(
         };
         let effective_clip_secs = sample_clip_secs
             .filter(|_| screenshots_dir.is_some_and(|dir| ctx.has_space_for_clip(dir)));
+        if !want_screenshot && effective_clip_secs.is_none() {
+            return None;
+        }
         let result = ffmpeg::run_combined_diagnostics(
             host,
             target_url,
@@ -814,7 +821,7 @@ async fn probe_in_parallel(
         )
         .await;
         drop(clip_guard);
-        result
+        Some(result)
     };
 
     let (first_probe, screenshot_result, mut combined_media) = if use_combined_ffmpeg {
@@ -822,7 +829,7 @@ async fn probe_in_parallel(
         // ffmpeg pass running alongside ffprobe, eliminating 1-2 extra
         // upstream connections and overlapping bitrate sampling with probing.
         let (first_probe, combined_res) = tokio::join!(probe_once(), run_combined_once());
-        (first_probe, Ok(None), Some(combined_res))
+        (first_probe, Ok(None), combined_res)
     } else {
         let screenshot_fut = async {
             if !want_screenshot || cancel.is_cancelled() {
@@ -914,53 +921,20 @@ async fn probe_in_parallel(
                 "Retrying combined ffmpeg diagnostics sequentially after ffprobe for {}",
                 stream_proxy::redact_url(target_url)
             );
-            combined_media = Some(run_combined_once().await);
+            combined_media = run_combined_once().await;
         }
     }
 
+    let mut profile_separately = run_bitrate && combined_media.is_none();
     if let Some(combined_result) = combined_media {
         match combined_result {
             Ok(diag) => {
                 if run_bitrate {
-                    if diag.bitrate_aborted_early
+                    profile_separately = diag.bitrate_aborted_early
                         && (diag.track_presence.has_audio
                             || diag.track_presence.has_video
-                            || probe_found_tracks)
-                        && !cancel.is_cancelled()
-                    {
-                        match ffmpeg::profile_bitrate(
-                            host,
-                            target_url,
-                            Some(channel_url),
-                            user_agent,
-                            ffmpeg_bitrate_timeout_secs,
-                            cancel,
-                        )
-                        .await
-                        {
-                            Ok(profile) => {
-                                shared.video_bitrate = Some(profile.bitrate_kbps.map_or_else(
-                                    || "N/A".to_string(),
-                                    |kbps| format!("{kbps} kbps"),
-                                ));
-                                shared.frozen_video = profile.frozen_video && !shared.audio_only;
-                            }
-                            Err(AppError::Cancelled) => {}
-                            Err(err) => {
-                                log::warn!(
-                                    "Standalone bitrate fallback failed for {}: {}",
-                                    stream_proxy::redact_url(target_url),
-                                    err
-                                );
-                            }
-                        }
-                    } else {
-                        shared.video_bitrate = Some(
-                            diag.profiled_bitrate_kbps
-                                .map_or_else(|| "N/A".to_string(), |kbps| format!("{kbps} kbps")),
-                        );
-                        shared.frozen_video = diag.frozen_video && !shared.audio_only;
-                    }
+                            || probe_found_tracks);
+                    shared.apply_profile(diag.profiled_bitrate_kbps, diag.frozen_video);
                 }
                 if format_bitrate_kbps.is_none() {
                     format_bitrate_kbps = diag.format_bitrate_kbps;
@@ -1040,6 +1014,28 @@ async fn probe_in_parallel(
     }
 
     drop(diagnostics_permit);
+    if profile_separately && !cancel.is_cancelled() {
+        match ffmpeg::profile_bitrate(
+            host,
+            target_url,
+            Some(channel_url),
+            user_agent,
+            ffmpeg_bitrate_timeout_secs,
+            cancel,
+        )
+        .await
+        {
+            Ok(profile) => {
+                shared.apply_profile(profile.bitrate_kbps, profile.frozen_video);
+            }
+            Err(AppError::Cancelled) => {}
+            Err(err) => log::warn!(
+                "Bitrate profiling failed for {}: {}",
+                stream_proxy::redact_url(target_url),
+                err
+            ),
+        }
+    }
     format_bitrate_kbps
 }
 
@@ -4609,6 +4605,16 @@ mod tests {
     }
 
     #[test]
+    fn empty_profile_keeps_the_probed_video_bitrate() {
+        let mut shared = make_shared_result();
+        shared.video_bitrate = Some("3200 kbps".to_string());
+        shared.apply_profile(None, false);
+        assert_eq!(shared.video_bitrate.as_deref(), Some("3200 kbps"));
+        shared.apply_profile(Some(2100), false);
+        assert_eq!(shared.video_bitrate.as_deref(), Some("2100 kbps"));
+    }
+
+    #[test]
     fn low_bitrate_flags_only_measured_alive_video_below_minimum() {
         let with_bitrate = |bitrate: &str| SharedUrlResult {
             video_bitrate: Some(bitrate.to_string()),
@@ -5250,12 +5256,23 @@ mod tests {
 
     #[tokio::test]
     async fn probe_in_parallel_retries_combined_ffmpeg_after_single_connection_rejection() {
+        check_single_slot_diagnostics(true).await;
+    }
+
+    #[tokio::test]
+    async fn bitrate_only_waits_for_ffprobe_without_retries() {
+        check_single_slot_diagnostics(false).await;
+    }
+
+    async fn check_single_slot_diagnostics(want_screenshot: bool) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let dir =
-            std::env::temp_dir().join(format!("iptv-single-conn-retry-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "iptv-single-conn-retry-{want_screenshot}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let host =
@@ -5323,7 +5340,7 @@ mod tests {
                     let req = String::from_utf8_lossy(&raw);
                     if req.contains(COMBINED_FFMPEG_UA) {
                         let attempt = ffmpeg_reqs.fetch_add(1, Ordering::AcqRel);
-                        if attempt == 0 {
+                        if want_screenshot && attempt == 0 {
                             let _ = socket
                                 .write_all(
                                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -5333,6 +5350,13 @@ mod tests {
                         }
                     } else {
                         ffprobe_reqs.fetch_add(1, Ordering::AcqRel);
+                        if !want_screenshot {
+                            // Reject the probe if profiling starts while it holds the slot.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            if ffmpeg_reqs.load(Ordering::Acquire) != 0 {
+                                return;
+                            }
+                        }
                     }
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -5357,7 +5381,7 @@ mod tests {
             client: &client,
             dns_resolver: None,
             timeout: 5.0,
-            retries: 1,
+            retries: 0,
             retry_backoff: RetryBackoff::None,
             extended_timeout: None,
             user_agent: COMBINED_FFMPEG_UA,
@@ -5383,7 +5407,7 @@ mod tests {
             channel_url: &url,
             target_url: &url,
             dispatcharr_single_pass: false,
-            want_screenshot: true,
+            want_screenshot,
             sample_clip_secs: None,
             screenshots_dir: Some(&shots_dir),
             screenshot_file_name: "single-slot-test",
@@ -5399,21 +5423,20 @@ mod tests {
         );
         assert_eq!(
             ffmpeg_requests.load(Ordering::Acquire),
-            2,
-            "expected first combined ffmpeg pass to be rejected with 503 and sequential retry to run"
+            if want_screenshot { 2 } else { 1 }
         );
         assert!(
             shared.codec.is_some(),
             "ffprobe metadata should be populated"
         );
         assert!(
-            shared.screenshot_path.is_some(),
-            "sequential retry should capture screenshot after 503 rejection, got error: {:?}",
+            shared.screenshot_path.is_some() == want_screenshot,
+            "unexpected screenshot outcome: {:?}",
             shared.screenshot_error_reason
         );
         assert!(
             shared.video_bitrate.as_deref().is_some_and(|v| v != "N/A"),
-            "sequential retry should recover bitrate profile, got: {:?}",
+            "expected a measured bitrate, got: {:?}",
             shared.video_bitrate
         );
 

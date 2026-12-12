@@ -535,7 +535,6 @@ impl NoProxyEntry {
 
     fn matches_ip(&self, ip: std::net::IpAddr) -> bool {
         match (self, ip) {
-            (Self::Wildcard, _) => true,
             (Self::Ip(entry), addr) => *entry == addr,
             (Self::Ipv4Net(net, mask), std::net::IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *net,
             (Self::Ipv6Net(net, mask), std::net::IpAddr::V6(v6)) => {
@@ -4116,21 +4115,21 @@ segment.ts
             Some("http://127.0.0.1:8080/")
         );
 
-        // Wildcard NO_PROXY forces every hop direct.
-        let all_bypass =
+        // Like reqwest's system matcher, "*" bypasses domains only.
+        let wildcard =
             SystemProxyRules::from_parts(None, None, Some("socks5h://127.0.0.1:1080"), Some("*"));
         assert_eq!(
-            all_bypass
-                .proxy_for(&Url::parse("http://8.8.8.8/live.ts").unwrap())
+            wildcard
+                .proxy_for(&Url::parse("https://stream.example.invalid/live.ts").unwrap())
                 .unwrap(),
             None
         );
-        assert_eq!(
-            all_bypass
-                .proxy_for(&Url::parse("https://8.8.8.8/live.ts").unwrap())
-                .unwrap(),
-            None
-        );
+        for url in ["http://192.0.2.1/live.ts", "https://[2001:db8::1]/live.ts"] {
+            assert_eq!(
+                wildcard.proxy_for(&Url::parse(url).unwrap()).unwrap(),
+                Some("socks5h://127.0.0.1:1080")
+            );
+        }
 
         // Invalid HTTPS_PROXY must fail closed instead of falling back to ALL_PROXY
         // or connecting directly, while NO_PROXY and unconfigured schemes stay direct.

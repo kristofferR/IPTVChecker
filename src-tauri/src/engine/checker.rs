@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION, REFERER, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION, USER_AGENT};
 use url::Url;
 
 use crate::error::AppError;
@@ -807,26 +807,12 @@ async fn read_stream(
     }
 }
 
-/// Compute a same-origin `Referer` for an HTTP redirect hop, stripping
-/// credentials and fragments so sensitive values are never forwarded across origins.
-fn same_origin_redirect_referer(from: &Url, to: &Url) -> Option<HeaderValue> {
-    if from.origin() != to.origin() {
-        return None;
-    }
-    let mut clean = from.clone();
-    let _ = clean.set_username("");
-    let _ = clean.set_password(None);
-    clean.set_fragment(None);
-    HeaderValue::from_str(clean.as_str()).ok()
-}
-
 /// Recursively verify a stream URL, following HLS playlists up to MAX_PLAYLIST_DEPTH.
 #[allow(clippy::too_many_arguments)]
 async fn verify(
     client: &reqwest::Client,
     dns_resolver: Option<&CachingDnsResolver>,
     target_url: &str,
-    referer: Option<&HeaderValue>,
     timeout_secs: f64,
     deadline: Instant,
     playlist_depth: u32,
@@ -879,13 +865,10 @@ async fn verify(
         metrics.redirect_chain.push(target_url.to_string());
     }
 
-    let mut request = client
+    let request = client
         .get(target_url)
         .header(USER_AGENT, user_agent.clone())
         .timeout(effective_timeout);
-    if let Some(referer) = referer {
-        request = request.header(REFERER, referer.clone());
-    }
 
     let request_started_at = Instant::now();
     let resp = match request.send().await {
@@ -917,7 +900,7 @@ async fn verify(
     }
 
     if (300..=399).contains(&status_code) {
-        let (next_url, next_referer) = {
+        let next_url = {
             let location = match resp
                 .headers()
                 .get(LOCATION)
@@ -936,10 +919,7 @@ async fn verify(
             };
 
             match resp.url().join(location) {
-                Ok(url) => {
-                    let next_referer = same_origin_redirect_referer(resp.url(), &url);
-                    (String::from(url), next_referer)
-                }
+                Ok(url) => String::from(url),
                 Err(_) => {
                     drain_tiny_body_for_keepalive(resp).await;
                     return Ok(VerifyResult::Dead {
@@ -968,7 +948,6 @@ async fn verify(
             client,
             dns_resolver,
             &next_url,
-            next_referer.as_ref(),
             timeout_secs,
             deadline,
             playlist_depth,
@@ -1081,7 +1060,6 @@ async fn verify(
                 client,
                 dns_resolver,
                 &next_url,
-                None,
                 timeout_secs,
                 deadline,
                 playlist_depth + 1,
@@ -1579,7 +1557,6 @@ pub(crate) async fn check_channel_status_with_dns_cache(
                         &client,
                         dns_resolver.as_ref(),
                         &url,
-                        None,
                         current_timeout,
                         deadline,
                         0,
@@ -2806,10 +2783,17 @@ high.m3u8
                         .next()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/");
+                    if req
+                        .lines()
+                        .any(|line| line.to_ascii_lowercase().starts_with("referer:"))
+                    {
+                        // Redirects must not forward the previous stream URL.
+                        return;
+                    }
                     match path {
-                        "/r1" | "/r2" | "/r3" => {
+                        "/r1?token=test" | "/r2" | "/r3" => {
                             let next = match path {
-                                "/r1" => "/r2",
+                                "/r1?token=test" => "/r2",
                                 "/r2" => "/r3",
                                 _ => "/final",
                             };
@@ -2841,7 +2825,7 @@ high.m3u8
         // burning 300ms on stalled redirect bodies and timing out.
         let outcome = check_channel_status_with_debug(
             &test_client(),
-            &format!("http://{addr}/r1"),
+            &format!("http://{addr}/r1?token=test"),
             0.3,
             0,
             RetryBackoff::None,
@@ -2853,135 +2837,5 @@ high.m3u8
         .unwrap();
         assert_eq!(outcome.status, ChannelStatus::Alive);
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn redirects_send_same_origin_referer_and_omit_cross_origin_referer() {
-        // Server A requires a same-origin Referer on /protected.ts and redirects
-        // /cross to Server B.
-        let body = Arc::new(vec![0x47u8; MIN_DATA_THRESHOLD as usize]);
-        let seen_cross_referer = Arc::new(std::sync::Mutex::new(None::<String>));
-        let seen_cross_referer_b = Arc::clone(&seen_cross_referer);
-        let body_b = Arc::clone(&body);
-        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr_b = listener_b.local_addr().unwrap();
-        let server_b = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener_b.accept().await {
-                let body = Arc::clone(&body_b);
-                let seen = Arc::clone(&seen_cross_referer_b);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let referer = req.lines().find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.trim()
-                            .eq_ignore_ascii_case("referer")
-                            .then(|| v.trim().to_string())
-                    });
-                    *seen.lock().unwrap() = referer;
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = socket.write_all(head.as_bytes()).await;
-                    let _ = socket.write_all(&body).await;
-                });
-            }
-        });
-
-        let body_a = Arc::clone(&body);
-        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr_a = listener_a.local_addr().unwrap();
-        let server_a = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener_a.accept().await {
-                let body = Arc::clone(&body_a);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("/");
-                    let referer = req.lines().find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.trim()
-                            .eq_ignore_ascii_case("referer")
-                            .then(|| v.trim().to_string())
-                    });
-                    if path == "/same" {
-                        let _ = socket
-                            .write_all(
-                                b"HTTP/1.1 302 Found\r\nLocation: /protected.ts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            )
-                            .await;
-                    } else if path == "/protected.ts" {
-                        let expected = format!("http://{addr_a}/same");
-                        if referer.as_deref() == Some(expected.as_str()) {
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = socket.write_all(head.as_bytes()).await;
-                            let _ = socket.write_all(&body).await;
-                        } else {
-                            let _ = socket
-                                .write_all(
-                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                )
-                                .await;
-                        }
-                    } else if path == "/cross" {
-                        let resp = format!(
-                            "HTTP/1.1 302 Found\r\nLocation: http://{addr_b}/stream.ts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                    }
-                });
-            }
-        });
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let same_origin = check_channel_status_with_debug(
-            &test_client(),
-            &format!("http://user:secret@{addr_a}/same"),
-            2.0,
-            0,
-            RetryBackoff::None,
-            None,
-            "IPTVCheckerTests/1.0",
-            &cancel,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            same_origin.status,
-            ChannelStatus::Alive,
-            "same-origin redirect must send stripped Referer"
-        );
-
-        let cross_origin = check_channel_status_with_debug(
-            &test_client(),
-            &format!("http://user:secret@{addr_a}/cross"),
-            2.0,
-            0,
-            RetryBackoff::None,
-            None,
-            "IPTVCheckerTests/1.0",
-            &cancel,
-        )
-        .await
-        .unwrap();
-        assert_eq!(cross_origin.status, ChannelStatus::Alive);
-        assert_eq!(
-            *seen_cross_referer.lock().unwrap(),
-            None,
-            "cross-origin redirect must never forward Referer"
-        );
-
-        server_a.abort();
-        server_b.abort();
     }
 }

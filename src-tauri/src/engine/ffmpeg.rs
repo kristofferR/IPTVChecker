@@ -2165,7 +2165,9 @@ pub async fn profile_bitrate(
     // Parse Statistics lines regardless of exit code (HLS opens many HTTP
     // connections, each printing its own "Statistics: N bytes read" line;
     // parse_bytes_read sums them and converts to kbps over the sample).
-    let Some(bitrate_kbps) = parse_bytes_read(&stderr, sample_secs) else {
+    let Some(bitrate_kbps) = parse_bytes_read(&stderr, sample_secs)
+        .filter(|_| !timed_out || profiling_window_elapsed(&stderr, sample_secs))
+    else {
         let tail: String = stderr
             .lines()
             .rev()
@@ -2178,7 +2180,7 @@ pub async fn profile_bitrate(
             .join(" | ");
         if timed_out {
             log::warn!(
-                "Bitrate profiling timed out after {:.0}s with no Statistics line. stderr tail: {tail}",
+                "Bitrate profiling timed out after {:.0}s without a complete sample. stderr tail: {tail}",
                 timeout_duration.as_secs_f64()
             );
             return Err(AppError::Other(format!(
@@ -2217,9 +2219,7 @@ pub struct CombinedDiagnostics {
     pub screenshot_error_reason: Option<String>,
     pub sample_clip: Option<SampleClip>,
     pub profiled_bitrate_kbps: Option<u64>,
-    /// True when an artifact output (screenshot or clip) caused ffmpeg to exit
-    /// non-zero before the bitrate sample completed, so callers can fall back
-    /// to standalone `profile_bitrate`.
+    /// The profiling window ended early. Callers may retry without artifacts.
     pub bitrate_aborted_early: bool,
     /// The picture stayed still through the profiling sample.
     pub frozen_video: bool,
@@ -2788,16 +2788,15 @@ fn profiling_completed_in_combined(
     exit_code: Option<i32>,
     has_artifact_output: bool,
 ) -> bool {
-    if !has_artifact_output || timed_out {
+    // A timeout measures wall time, not media time. Even a stalled input
+    // can print byte statistics when ffmpeg shuts down.
+    if !timed_out && (!has_artifact_output || (exit_code == Some(0) && read_secs <= sample_secs)) {
         return true;
     }
-    // When a sample clip does not extend `read_secs` beyond `sample_secs`,
-    // a clean exit 0 uses the exact same divisor as standalone `profile_bitrate`.
-    // When `read_secs > sample_secs`, a short finite stream ending cleanly
-    // before `read_secs` would underestimate bitrate and must fall back.
-    if exit_code == Some(0) && read_secs <= sample_secs {
-        return true;
-    }
+    profiling_window_elapsed(stderr, read_secs)
+}
+
+fn profiling_window_elapsed(stderr: &str, read_secs: u64) -> bool {
     let min_expected = (read_secs as f64 - 0.5).max(1.0);
     parse_ffmpeg_progress_secs(stderr).is_some_and(|secs| secs >= min_expected)
 }
@@ -3864,6 +3863,22 @@ frame=  100 fps= 25 q=-0.0 size=N/A time=00:00:04.00 bitrate=N/A speed=1.0x
             read_secs,
             false,
             Some(1),
+            true,
+        ));
+        assert!(!super::profiling_completed_in_combined(
+            aborted_clip_stderr,
+            sample_secs,
+            read_secs,
+            true,
+            None,
+            true,
+        ));
+        assert!(super::profiling_completed_in_combined(
+            completed_live_stderr,
+            sample_secs,
+            read_secs,
+            true,
+            None,
             true,
         ));
     }
