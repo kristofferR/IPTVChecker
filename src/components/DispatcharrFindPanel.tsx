@@ -357,8 +357,11 @@ export function DispatcharrFindPanel() {
             current.setMenuInfo(t("cast.sessionError"));
             return;
           }
+          if (status.kind === "active") {
+            current.setMenuInfo(t("dispatcharr.find.stopPlaybackFirst"));
+            return;
+          }
           if (
-            status.kind === "active" ||
             isScanActive(current.scanState) ||
             current.playIntentActive ||
             current.castActive ||

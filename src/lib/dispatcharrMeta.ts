@@ -1,5 +1,6 @@
 import type { ResultChunks } from "../hooks/useScan.helpers";
 import type { MessageKey } from "../i18n";
+import { getExtinfHeader } from "./extinf";
 import type {
   AppSettings,
   ChannelResult,
@@ -221,7 +222,10 @@ export function dispatcharrServerOfProxyPlaylist(preview: PlaylistPreview | null
 const DISPATCHARR_ATTR_RE = /(?:^|\s)x-dispatcharr-[a-z-]+="/;
 
 export function hasDispatcharrExtinf(extinfLine: string): boolean {
-  return extinfLine.includes(DISPATCHARR_ATTR_PREFIX) && DISPATCHARR_ATTR_RE.test(extinfLine);
+  return (
+    extinfLine.includes(DISPATCHARR_ATTR_PREFIX) &&
+    DISPATCHARR_ATTR_RE.test(getExtinfHeader(extinfLine))
+  );
 }
 
 /** First value of an `x-dispatcharr-*` attribute, unescaped like the full parser. */
@@ -513,11 +517,27 @@ export function finalizeScanLaunch<TState extends FinalizeScanLaunchState>(optio
       : null;
 
   const linkedSet = linked ? new Set(linked) : null;
+  const visibleSelected = new Set<number>();
+  if (options.explicitSelection.length > 0) {
+    for (const chunk of finalState.resultChunks) {
+      for (const row of chunk) {
+        if (
+          (!finalState.settings.hide_vod_content || row.content_type === "live") &&
+          (finalState.groupFilter === "all" || row.group === finalState.groupFilter)
+        ) {
+          visibleSelected.add(row.index);
+        }
+      }
+    }
+    if (!options.explicitSelection.some((index) => visibleSelected.has(index))) {
+      return { kind: "stale" };
+    }
+  }
   const effectiveSelection =
     options.explicitSelection.length > 0
-      ? linkedSet
-        ? options.explicitSelection.filter((index) => linkedSet.has(index))
-        : options.explicitSelection
+      ? options.explicitSelection.filter(
+          (index) => visibleSelected.has(index) && (!linkedSet || linkedSet.has(index)),
+        )
       : (linked ?? []);
 
   if (linked && linked.length === 0 && options.explicitSelection.length === 0) {

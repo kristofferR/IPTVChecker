@@ -16,6 +16,7 @@ import {
   type FixPreferences,
   isDispatcharrStatusFilter,
 } from "./dispatcharrMeta";
+import { getExtinfHeader } from "./extinf";
 import {
   type ArchiveProbes,
   CATCHUP_VERDICT_FILTERS,
@@ -176,8 +177,9 @@ function extinfAttribute(extinfLine: string, key: string): string | null {
 
 /** Find candidates can belong to limited accounts absent from the loaded rows. */
 export function hasDispatcharrConnectionLimit(extinfLine: string): boolean {
-  const accountId = parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-account-id"));
-  const limit = parseStrictInt(extinfAttribute(extinfLine, "x-dispatcharr-max-streams"));
+  const header = getExtinfHeader(extinfLine);
+  const accountId = parseStrictInt(extinfAttribute(header, "x-dispatcharr-account-id"));
+  const limit = parseStrictInt(extinfAttribute(header, "x-dispatcharr-max-streams"));
   return accountId !== null && limit !== null && limit > 0;
 }
 

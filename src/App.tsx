@@ -552,6 +552,7 @@ export default function App() {
   const rowArchiveProbeActive = useAppStore((s) => s.runningArchiveProbeCount > 0);
   const guideArchiveTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
   const verifyCatchupScanStartedRef = useRef(false);
+  const postScanVerifyRequestRef = useRef<{ generation: number; scanToken: number } | null>(null);
   const [postScanVerifyFailure, setPostScanVerifyFailure] = useState<{
     kind: "load" | "blocked";
     expectedGeneration: number;
@@ -574,28 +575,45 @@ export default function App() {
 
   const startPostScanVerification = useCallback(
     (expectedGeneration: number, expectedScanToken: number, attempts = 0) => {
+      const pending = postScanVerifyRequestRef.current;
+      if (pending?.generation === expectedGeneration && pending.scanToken === expectedScanToken)
+        return;
+      const request = { generation: expectedGeneration, scanToken: expectedScanToken };
+      postScanVerifyRequestRef.current = request;
       setPostScanVerifyFailure(null);
-      void runVerifyAllArchives(expectedGeneration, expectedScanToken).then((outcome) => {
-        if (!outcome.ok) {
-          const latest = getStore();
-          if (
-            latest.archiveProbeGeneration === expectedGeneration &&
-            latest.scanRunToken === expectedScanToken &&
-            !isScanActive(latest.scanState)
-          ) {
-            setPostScanVerifyFailure({
-              kind: outcome.kind,
-              expectedGeneration,
-              expectedScanToken,
-              attempts,
-              message: errorToString(outcome.error),
-            });
+      void runVerifyAllArchives(expectedGeneration, expectedScanToken)
+        .then((outcome) => {
+          if (!outcome.ok) {
+            const latest = getStore();
+            if (
+              latest.archiveProbeGeneration === expectedGeneration &&
+              latest.scanRunToken === expectedScanToken &&
+              !isScanActive(latest.scanState)
+            ) {
+              setPostScanVerifyFailure({
+                kind: outcome.kind,
+                expectedGeneration,
+                expectedScanToken,
+                attempts,
+                message: errorToString(outcome.error),
+              });
+            }
           }
-        }
-      });
+        })
+        .finally(() => {
+          if (postScanVerifyRequestRef.current === request) postScanVerifyRequestRef.current = null;
+        });
     },
     [],
   );
+
+  const handleVerifyAllCompleted = useCallback((generation: number, scanToken: number) => {
+    setPostScanVerifyFailure((failure) =>
+      failure?.expectedGeneration === generation && failure.expectedScanToken === scanToken
+        ? null
+        : failure,
+    );
+  }, []);
 
   // Opt-in "Scan + Verify Catch-up": run the verification pass once the scan
   // finishes; a cancelled or reset scan drops the request. Also re-check when
@@ -1234,6 +1252,9 @@ export default function App() {
       if (!applyResult.ok) {
         return false;
       }
+      if (applyResult.reapplied && selection.length > 0) {
+        return false;
+      }
 
       const appliedState = getStore();
       if (appliedState.runningArchiveProbeCount > 0) {
@@ -1253,7 +1274,7 @@ export default function App() {
       ) {
         return false;
       }
-      const explicitSelection = applyResult.reapplied ? [] : selection;
+      const explicitSelection = selection;
       // Scans of a Dispatcharr source skip streams unlinked this session.
       let dispatcharrMod: Pick<DispatcharrModule, "dispatcharrLinkedIndices"> | null = null;
       if (hasDispatcharrSource(postProbeState.playlist, postProbeState.resultChunks)) {
@@ -1826,6 +1847,8 @@ export default function App() {
         if (status.kind === "active") throw new Error(t("app.sample.stopCasting"));
         if (status.kind === "unknown") throw status.error;
       }
+      const captureTarget = selectResultByIndex(getStore(), result.index);
+      if (!captureTarget || captureTarget.url !== result.url) return;
       const {
         playlist: playlistAtStart,
         playIntentActive,
@@ -1862,7 +1885,7 @@ export default function App() {
       }
       const sourceKey = (playlist: typeof playlistAtStart) =>
         playlist ? (playlist.source_identity ?? playlist.file_path) : null;
-      const clip = await runSampleCaptureScoped(result, sourceKey(playlistAtStart) ?? "");
+      const clip = await runSampleCaptureScoped(captureTarget, sourceKey(playlistAtStart) ?? "");
       const state = getStore();
       // Indices restart per playlist, so a capture that outlives its playlist
       // must not land on an unrelated channel. Compare the source, not the
@@ -2251,6 +2274,7 @@ export default function App() {
                     widthPx: reportSidebarWidth,
                     onResizeStart: handleReportSidebarDragStart,
                     onClose: handleCloseReport,
+                    onVerifyAllCompleted: handleVerifyAllCompleted,
                   }}
                 />
               )

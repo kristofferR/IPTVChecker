@@ -1497,11 +1497,26 @@ export const ChannelTable = memo(function ChannelTable({
     store.setViewMode("guide");
   }, [contextMenuState]);
 
+  const catchupRequestRef = useRef(0);
+  useLayoutEffect(
+    () => () => {
+      catchupRequestRef.current += 1;
+    },
+    [],
+  );
+
   const handleTestCatchup = useCallback(async () => {
+    const request = ++catchupRequestRef.current;
+    const isCurrent = () => request === catchupRequestRef.current;
     const beforeCheck = useAppStore.getState();
     setContextMenuState(null);
     if (isSingleConnectionPlaylist(beforeCheck.playlist)) {
-      if (!(await checkArchiveCast(beforeCheck)) || !archiveRequestIsCurrent(beforeCheck)) return;
+      if (
+        !(await checkArchiveCast(beforeCheck, isCurrent)) ||
+        !isCurrent() ||
+        !archiveRequestIsCurrent(beforeCheck)
+      )
+        return;
     }
     const initialState = useAppStore.getState();
     if (

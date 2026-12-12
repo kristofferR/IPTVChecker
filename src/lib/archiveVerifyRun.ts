@@ -70,19 +70,35 @@ export function isArchiveVerificationBlockingPlayback(): boolean {
 }
 
 /** Verify every catch-up channel in the loaded playlist. */
-export function verifyAllArchives(
+export async function verifyAllArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
   expectedGeneration?: number,
   expectedScanToken?: number,
 ): Promise<ArchiveVerifyOutcome> {
   const state = useAppStore.getState();
   if (expectedGeneration !== undefined && state.archiveProbeGeneration !== expectedGeneration) {
-    return Promise.resolve("stale");
+    return "stale";
   }
   if (expectedScanToken !== undefined && state.scanRunToken !== expectedScanToken) {
-    return Promise.resolve("stale");
+    return "stale";
   }
-  return verifyArchives(state.resultChunks, mode, expectedGeneration, expectedScanToken);
+  const outcome = await verifyArchives(
+    state.resultChunks,
+    mode,
+    expectedGeneration,
+    expectedScanToken,
+  );
+  const current = useAppStore.getState();
+  if (
+    outcome === "stale" &&
+    current.playlist !== state.playlist &&
+    current.playlistSourceGeneration === state.playlistSourceGeneration &&
+    current.archiveProbeGeneration === state.archiveProbeGeneration &&
+    current.scanRunToken === state.scanRunToken
+  ) {
+    return "changed";
+  }
+  return outcome;
 }
 
 /** What keeps a verification run from starting right now. */
@@ -110,6 +126,7 @@ export function archiveVerifyBlocker(state = useAppStore.getState()): ArchiveVer
 
 export function archiveVerifyBlockedReason(outcome: ArchiveVerifyOutcome): string | null {
   if (outcome === "castError") return t("cast.sessionError");
+  if (outcome === "changed") return t("toolbar.verify.scopeChanged");
   if (typeof outcome === "string") return null;
   switch (outcome.reason) {
     case "verifying":
@@ -131,12 +148,14 @@ export function archiveVerifyBlockedReason(outcome: ArchiveVerifyOutcome): strin
 
 /**
  * How a verification request ended: it ran (possibly with nothing to verify),
- * its playlist or scan was replaced, the provider was busy, cast status was
+ * it was cancelled, its playlist or scan was replaced, its targets changed, the provider was busy, cast status was
  * unavailable, or the user kept an external player open.
  */
 export type ArchiveVerifyOutcome =
   | "ran"
+  | "cancelled"
   | "stale"
+  | "changed"
   | "castError"
   | "declined"
   | { kind: "blocked"; reason: NonNullable<ReturnType<typeof archiveVerifyBlocker>> };
@@ -350,5 +369,5 @@ export async function verifyArchives(
       bulkAbortController = null;
     }
   }
-  return "ran";
+  return run.done < run.total ? "cancelled" : "ran";
 }

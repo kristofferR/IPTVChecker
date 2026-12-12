@@ -34,6 +34,12 @@ function findUnquotedComma(text: string): number {
   return -1;
 }
 
+/** Excludes the channel title, respecting quoted commas and escaped quotes. */
+export function getExtinfHeader(extinfLine: string): string {
+  const end = findUnquotedComma(extinfLine);
+  return end < 0 ? extinfLine : extinfLine.slice(0, end);
+}
+
 function isWordCharCode(code: number): boolean {
   return (
     (code >= 48 && code <= 57) ||
@@ -104,8 +110,7 @@ export function getExtinfAttribute(extinfLine: string, attribute: string): strin
     }
   }
 
-  const headerEnd = findUnquotedComma(extinfLine);
-  const header = headerEnd >= 0 ? extinfLine.slice(0, headerEnd) : extinfLine;
+  const header = getExtinfHeader(extinfLine);
   const match = getExtinfAttributePattern(attribute).exec(header);
   if (!match) return null;
 
