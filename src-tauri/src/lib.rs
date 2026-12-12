@@ -1220,6 +1220,9 @@ pub fn run() {
                 clear_menu_window_state(_window.label());
                 _window
                     .state::<Arc<AppState>>()
+                    .release_playback_capture_block(_window.label());
+                _window
+                    .state::<Arc<AppState>>()
                     .local_playback
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

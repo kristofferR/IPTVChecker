@@ -27,6 +27,7 @@ import {
   isHlsManifestRejection,
   isHlsMediaRejection,
   isHttpFailure,
+  isSingleConnectionPlaylist,
   isUnsupportedAudioCodec,
   MAX_PLAYBACK_RECOVERY_ATTEMPTS,
   type PlaybackRecoveryIssue,
@@ -59,6 +60,7 @@ import { createRuntimeMonitor, type MpegtsPlayer } from "../lib/runtimeMonitor";
 import {
   getStreamingProxy,
   getStreamingProxyKey,
+  reservePlaybackConnection,
   startLocalPlayback,
   stopLocalPlayback,
 } from "../lib/tauri";
@@ -453,7 +455,6 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
     }
     videoElement.pause();
     videoElement.removeAttribute("src");
-    videoElement.removeAttribute("crossorigin");
     videoElement.load();
   }, [clearLoadingTimer, cleanupRuntimeMonitor, cleanupMetadataListeners, videoElement]);
 
@@ -671,7 +672,6 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
       signal: AbortSignal,
       timeoutMs = PLAYBACK_ROUTE_TIMEOUT_MS,
       audioOnly = false,
-      appOwnedProxy = false,
     ): Promise<boolean> => {
       return new Promise((resolve) => {
         if (signal.aborted) {
@@ -760,14 +760,6 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
         // WebKit can drop every interlaced frame when its audio clock starts
         // first. Preroll video silently, then restore the user's audio settings.
         nativeVideoPrerollRef.current = !audioOnly;
-        // Only set anonymous CORS for URLs served by our own local proxy
-        // (which always sends Access-Control-Allow-Origin: *); user-imported
-        // localhost streams keep default no-CORS behavior.
-        if (appOwnedProxy) {
-          videoElement.crossOrigin = "anonymous";
-        } else {
-          videoElement.removeAttribute("crossorigin");
-        }
         videoElement.src = url;
         applyVolume();
         videoElement.load();
@@ -788,13 +780,7 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
         if (signal.aborted) return false;
         const localUrl = await startLocalPlayback(url, requestId);
         if (signal.aborted) return false;
-        playing = await tryNativePlayback(
-          localUrl,
-          signal,
-          PLAYBACK_ROUTE_TIMEOUT_MS,
-          audioOnly,
-          true,
-        );
+        playing = await tryNativePlayback(localUrl, signal, PLAYBACK_ROUTE_TIMEOUT_MS, audioOnly);
         return playing;
       } catch (error) {
         lastErrorRef.current = error instanceof Error ? error.message : "Archive remux failed";
@@ -1163,6 +1149,18 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
         }
         finalizePlaybackFailure(result, reason, true);
       };
+
+      if (isSingleConnectionPlaylist(useAppStore.getState().playlist)) {
+        const connection = reservePlaybackConnection();
+        abortController.signal.addEventListener("abort", connection.release, { once: true });
+        try {
+          await connection.ready;
+        } catch {
+          failCurrentAttempt("Unable to play stream");
+          return;
+        }
+        if (!isCurrentPlayback()) return;
+      }
 
       // Records an HTTP error for the channel's own URL. A client error is
       // final: every remaining route would request the same URL again.

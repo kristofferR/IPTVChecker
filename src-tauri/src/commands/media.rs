@@ -2,8 +2,8 @@
 //! (screenshots and sample clips) from the selected-channel sidebar.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,7 +35,6 @@ static PREVIEW_TOKEN: LazyLock<String> = LazyLock::new(cast_proxy::generate_toke
 /// keeps it under the same retention and low-space eviction as scan runs.
 const MANUAL_CAPTURE_DIR: &str = "manual-samples";
 const DISPATCHARR_TEARDOWN_RETRIES: u32 = 3;
-static NEXT_TEMP_SCREENSHOT_ID: AtomicU64 = AtomicU64::new(0);
 const CAPTURE_URL_SCHEMES: &[&str] = &[
     "http", "https", "rtmp", "rtmps", "rtsp", "rtsps", "rtp", "udp",
 ];
@@ -231,42 +230,25 @@ fn validate_screenshot_payload(
     Ok((ext, bytes))
 }
 
-fn write_playback_screenshot_file(
-    output_dir: &Path,
-    stem: &str,
-    ext: &str,
-    bytes: &[u8],
-    prune_alternate: bool,
-) -> Result<PathBuf, AppError> {
-    let final_path = output_dir.join(format!("{stem}.{ext}"));
-    let temp_id = NEXT_TEMP_SCREENSHOT_ID.fetch_add(1, Ordering::Relaxed);
-    let temp_path = output_dir.join(format!(".{stem}.{}.{temp_id}.tmp", std::process::id()));
-
-    if let Err(error) = std::fs::write(&temp_path, bytes) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(AppError::Other(format!(
-            "Failed to write playback screenshot: {}",
-            error
-        )));
+fn write_playback_screenshot_file(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    // The caller publishes this unique path only after the write completes.
+    // Never truncate or remove an existing file, including a symlink.
+    let mut file = std::fs::File::create_new(path)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error.into());
     }
+    Ok(())
+}
 
-    if let Err(error) = std::fs::rename(&temp_path, &final_path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(AppError::Other(format!(
-            "Failed to finalize playback screenshot: {}",
-            error
-        )));
-    }
-
-    if prune_alternate {
-        let alt_ext = if ext == "webp" { "png" } else { "webp" };
-        let alt_path = output_dir.join(format!("{stem}.{alt_ext}"));
-        if alt_path.exists() {
-            let _ = std::fs::remove_file(alt_path);
-        }
-    }
-
-    Ok(final_path)
+fn playback_screenshot_stem(source: &str, index: usize, name: &str) -> String {
+    format!(
+        "{}-{:016x}-{}",
+        source_key(source),
+        rand::random::<u64>(),
+        ffmpeg::build_screenshot_file_name(index, name)
+    )
 }
 
 /// Save a frame captured from the in-app `<video>` player into the media
@@ -295,18 +277,13 @@ pub async fn save_playback_screenshot(
         return Err(AppError::Other("Screenshots are disabled".to_string()));
     }
 
-    let custom_dir_is_none = custom_dir.is_none();
     let cache_root = media_cache_root(&app);
-    let stem = format!(
-        "{}-{}",
-        source_key(&source),
-        ffmpeg::build_screenshot_file_name(channel_index, &channel_name)
-    );
-
+    let stem = playback_screenshot_stem(&source, channel_index, &channel_name);
     let (output_dir, saved_path) = tokio::task::spawn_blocking(move || {
         let dir =
             prepare_manual_capture_dir(&cache_root, custom_dir.as_deref(), low_space_threshold_gb)?;
-        let path = write_playback_screenshot_file(&dir, &stem, ext, &bytes, custom_dir_is_none)?;
+        let path = dir.join(format!("{stem}.{ext}"));
+        write_playback_screenshot_file(&path, &bytes)?;
         Ok::<(PathBuf, PathBuf), AppError>((dir, path))
     })
     .await
@@ -316,26 +293,26 @@ pub async fn save_playback_screenshot(
     Ok(saved_path.to_string_lossy().to_string())
 }
 
-/// Cancel any in-flight fallback playback screenshot capture immediately.
+/// With no reservation change, cancel only this window's capture.
 #[tauri::command]
-pub async fn cancel_playback_screenshot(app: tauri::AppHandle) -> Result<(), AppError> {
-    let state = app.state::<Arc<AppState>>();
-    let previous = state
-        .playback_screenshot_cancel
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some((_, token)) = previous {
-        token.cancel();
+pub async fn cancel_playback_screenshot(window: tauri::Window, blocked: Option<bool>) {
+    let state = window.state::<Arc<AppState>>();
+    match blocked {
+        Some(false) => state.release_playback_capture_block(window.label()),
+        _ => {
+            state
+                .interrupt_playback_capture(window.label(), blocked == Some(true))
+                .await
+        }
     }
-    Ok(())
 }
 
-/// Fallback ffmpeg screenshot capture for channels whose in-app player could
-/// not read back a `<canvas>` frame (e.g. direct cross-origin native HLS).
+/// None means a foreground operation or another window interrupted the capture.
+/// Other failures are terminal for this play and can be retried on a later play.
 #[tauri::command]
 pub async fn capture_playback_screenshot(
     app: tauri::AppHandle,
+    window: tauri::Window,
     channel_index: usize,
     channel_name: String,
     url: String,
@@ -345,46 +322,11 @@ pub async fn capture_playback_screenshot(
     ensure_capture_url(&url)?;
     let stream_url = stream_url.filter(|value| ensure_capture_url(value).is_ok());
 
-    // Register cancellation before any setup `.await` so a cancellation sent
-    // while reading settings or checking ffmpeg availability cancels this run
-    // before it can open a provider connection.
-    let state = app.state::<Arc<AppState>>().inner().clone();
-    let seq = state
-        .playback_screenshot_seq
-        .fetch_add(1, Ordering::Relaxed)
-        + 1;
-    let cancel = CancellationToken::new();
-    {
-        let mut slot = state
-            .playback_screenshot_cancel
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, prev)) = slot.replace((seq, cancel.clone())) {
-            prev.cancel();
-        }
-    }
-
-    struct CancelSlotGuard {
-        state: Arc<AppState>,
-        seq: u64,
-    }
-    impl Drop for CancelSlotGuard {
-        fn drop(&mut self) {
-            let mut slot = self
-                .state
-                .playback_screenshot_cancel
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.as_ref().is_some_and(|(id, _)| *id == self.seq) {
-                *slot = None;
-            }
-        }
-    }
-    let _guard = CancelSlotGuard {
-        state: state.clone(),
-        seq,
+    let state = app.state::<Arc<AppState>>();
+    let Some(capture) = state.try_playback_capture(window.label()).await else {
+        return Ok(None);
     };
-
+    let cancel = &capture.cancel;
     let (skip_screenshots, user_agent, screenshot_format, custom_dir, low_space_threshold_gb) = {
         let settings = state.settings.lock().await;
         (
@@ -395,16 +337,21 @@ pub async fn capture_playback_screenshot(
             settings.low_space_threshold_gb,
         )
     };
-    if cancel.is_cancelled() || skip_screenshots {
+    if skip_screenshots {
+        return Err(AppError::State("Screenshots are disabled".to_string()));
+    }
+    if cancel.is_cancelled() {
         return Ok(None);
     }
 
     let (ffmpeg_available, _) = ffmpeg::check_availability(&app).await;
-    if cancel.is_cancelled() || !ffmpeg_available {
+    if !ffmpeg_available {
+        return Err(AppError::FfmpegNotAvailable);
+    }
+    if cancel.is_cancelled() {
         return Ok(None);
     }
 
-    let custom_dir_is_none = custom_dir.is_none();
     let cache_root = media_cache_root(&app);
     let output_dir = tokio::task::spawn_blocking(move || {
         prepare_manual_capture_dir(&cache_root, custom_dir.as_deref(), low_space_threshold_gb)
@@ -418,49 +365,27 @@ pub async fn capture_playback_screenshot(
     }
     register_media_root(&app, &output_dir);
 
-    let file_name = format!(
-        "{}-{}",
-        source_key(&source),
-        ffmpeg::build_screenshot_file_name(channel_index, &channel_name)
-    );
+    let file_name = playback_screenshot_stem(&source, channel_index, &channel_name);
     let target_url = ffmpeg_target_url(&url, stream_url.as_deref());
     let output_dir_str = output_dir.to_string_lossy().to_string();
 
     match ffmpeg::capture_screenshot(
         &app,
         &target_url,
-        Some(&url),
+        // A .ts route hint would make the proxy reopen the original endpoint
+        // even when native playback succeeded on the converted HLS manifest.
+        None,
         &output_dir_str,
         &file_name,
         &user_agent,
         screenshot_format,
-        &cancel,
+        cancel,
     )
     .await
     {
-        Ok(saved_path) => {
-            if custom_dir_is_none {
-                let alt_ext = if saved_path.ends_with(".webp") {
-                    "png"
-                } else {
-                    "webp"
-                };
-                let alt_path = output_dir.join(format!("{file_name}.{alt_ext}"));
-                if alt_path.exists() {
-                    let _ = std::fs::remove_file(alt_path);
-                }
-            }
-            Ok(Some(saved_path))
-        }
+        Ok(saved_path) => Ok(Some(saved_path)),
         Err(AppError::Cancelled) => Ok(None),
-        Err(error) => {
-            log::debug!(
-                "Fallback playback screenshot skipped for channel {}: {}",
-                channel_index,
-                error
-            );
-            Ok(None)
-        }
+        Err(error) => Err(error),
     }
 }
 
@@ -712,8 +637,8 @@ pub async fn try_serve_preview_request(
 mod tests {
     use super::{
         PreviewRequest, artifact_byte_span, ensure_capture_url, parse_preview_request,
-        remove_other_channel_clips, source_key, validate_screenshot_payload,
-        write_playback_screenshot_file,
+        playback_screenshot_stem, remove_other_channel_clips, source_key,
+        validate_screenshot_payload, write_playback_screenshot_file,
     };
 
     #[test]
@@ -839,27 +764,36 @@ mod tests {
     }
 
     #[test]
-    fn write_playback_screenshot_replaces_alternate_extension_when_pruning() {
-        let dir = std::env::temp_dir().join(format!(
-            "iptv-playback-screenshot-test-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("fixture dir");
-        let old_png = dir.join("abc12345-0-Sample.png");
-        std::fs::write(&old_png, b"\x89PNG\r\n\x1a\nold").expect("old png");
+    fn repeated_playback_captures_leave_earlier_images_intact() {
+        let dir = std::env::temp_dir().join(format!("iptv-playback-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let save = |ext: &str, bytes: &[u8]| {
+            let stem = playback_screenshot_stem("source", 0, "Sample");
+            let path = dir.join(format!("{stem}.{ext}"));
+            write_playback_screenshot_file(&path, bytes).unwrap();
+            path
+        };
+        let first = save("png", b"first");
+        let second = save("png", b"second");
+        save("webp", b"third");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert_eq!(std::fs::read(second).unwrap(), b"second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
-        let saved = write_playback_screenshot_file(
-            &dir,
-            "abc12345-0-Sample",
-            "webp",
-            b"RIFF\x00\x00\x00\x00WEBPnew",
-            true,
-        )
-        .expect("saved webp");
-
-        assert_eq!(saved, dir.join("abc12345-0-Sample.webp"));
-        assert!(saved.exists());
-        assert!(!old_png.exists());
-        std::fs::remove_dir_all(&dir).expect("cleanup");
+    #[cfg(unix)]
+    #[test]
+    fn playback_write_refuses_existing_symlink() {
+        let dir = std::env::temp_dir().join(format!("iptv-link-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let link = dir.join("frame.png");
+        let target = dir.join("original");
+        std::fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_playback_screenshot_file(&link, b"replacement").is_err());
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(target).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
