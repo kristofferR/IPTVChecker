@@ -60,6 +60,7 @@ export default {
     dnsFailure: "خطای DNS",
     tlsError: "خطای SSL/TLS",
     invalidUrl: "URL نامعتبر",
+    invalidProxy: "پیکربندی پروکسی بالادستی نامعتبر است",
     redirectLoop: "حلقه تغییر مسیر",
     playlistRecursionLimit: "از حد تودرتویی فهرست پخش فراتر رفت",
     manifestReadFailed: "خواندن بدنه مانیفست ناموفق بود",

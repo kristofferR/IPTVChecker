@@ -6,10 +6,10 @@
 //! The score has three components, combined as
 //! `0.25 * ping + 0.40 * content + 0.35 * quality`, each on a 0..10 scale.
 
-use std::collections::HashSet;
-
 use crate::models::channel::{ChannelResult, ChannelStatus};
 use crate::models::scan::PlaylistScore;
+
+const GROUP_DIVERSITY_TARGET: usize = 20;
 
 fn clamp_01(value: f64) -> f64 {
     value.clamp(0.0, 1.0)
@@ -23,18 +23,37 @@ fn round_to_tenth(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 
-fn median_u64(values: &[u64]) -> Option<f64> {
-    if values.is_empty() {
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn median_u64_in_place(values: &mut [u64]) -> Option<f64> {
+    let len = values.len();
+    if len == 0 {
         return None;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let mid = sorted.len() / 2;
-    if sorted.len() % 2 == 1 {
-        Some(sorted[mid] as f64)
+    let mid = len / 2;
+    let (left, &mut upper, _) = values.select_nth_unstable(mid);
+    if len % 2 == 1 {
+        Some(upper as f64)
     } else {
-        Some((sorted[mid - 1] as f64 + sorted[mid] as f64) / 2.0)
+        let lower = left.iter().copied().max().unwrap_or(upper);
+        Some((lower as f64 + upper as f64) / 2.0)
     }
+}
+
+#[cfg(test)]
+fn median_u64(values: &[u64]) -> Option<f64> {
+    let mut copy = values.to_vec();
+    median_u64_in_place(&mut copy)
 }
 
 fn is_hd_or_uhd(result: &ChannelResult) -> bool {
@@ -44,14 +63,19 @@ fn is_hd_or_uhd(result: &ChannelResult) -> bool {
     {
         return true;
     }
-    if let Some(resolution) = result.resolution.as_ref() {
-        let normalized = resolution.to_ascii_lowercase();
-        return normalized.contains("720")
-            || normalized.contains("1080")
-            || normalized.contains("1440")
-            || normalized.contains("2160")
-            || normalized.contains("4k")
-            || normalized.contains("uhd");
+    if let Some(resolution) = result.resolution.as_deref() {
+        return match resolution {
+            "720p" | "1080p" | "1440p" | "2160p" | "4K" | "4k" | "UHD" | "uhd" => true,
+            "SD" | "sd" | "576p" | "480p" | "360p" | "240p" => false,
+            _ => {
+                resolution.contains("720")
+                    || resolution.contains("1080")
+                    || resolution.contains("1440")
+                    || resolution.contains("2160")
+                    || contains_ascii_ignore_case(resolution, "4k")
+                    || contains_ascii_ignore_case(resolution, "uhd")
+            }
+        };
     }
     false
 }
@@ -60,20 +84,43 @@ fn codec_tier_score(codec: Option<&str>) -> f64 {
     let Some(codec) = codec else {
         return 0.4;
     };
-    let normalized = codec.to_ascii_lowercase();
-    if normalized.contains("hevc") || normalized.contains("h265") || normalized.contains("h.265") {
+    match codec {
+        "h264" | "H264" | "h.264" | "H.264" | "avc" | "AVC" => return 0.8,
+        "hevc" | "HEVC" | "h265" | "H265" | "h.265" | "H.265" | "av1" | "AV1" => return 1.0,
+        "mpeg2video" | "mpeg4" | "vp9" | "VP9" => return 0.6,
+        _ => {}
+    }
+    if contains_ascii_ignore_case(codec, "hevc")
+        || contains_ascii_ignore_case(codec, "h265")
+        || contains_ascii_ignore_case(codec, "h.265")
+    {
         return 1.0;
     }
-    if normalized.contains("av1") {
+    if contains_ascii_ignore_case(codec, "av1") {
         return 1.0;
     }
-    if normalized.contains("h264") || normalized.contains("h.264") || normalized.contains("avc") {
+    if contains_ascii_ignore_case(codec, "h264")
+        || contains_ascii_ignore_case(codec, "h.264")
+        || contains_ascii_ignore_case(codec, "avc")
+    {
         return 0.8;
     }
-    if normalized.contains("mpeg") || normalized.contains("vp9") {
+    if contains_ascii_ignore_case(codec, "mpeg") || contains_ascii_ignore_case(codec, "vp9") {
         return 0.6;
     }
     0.5
+}
+
+#[inline]
+fn has_non_empty_text(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if !bytes[0].is_ascii_whitespace() && bytes[0].is_ascii() {
+        return true;
+    }
+    !value.trim().is_empty()
 }
 
 pub fn compute_playlist_score(
@@ -84,18 +131,51 @@ pub fn compute_playlist_score(
         return None;
     }
 
-    let alive_results = results
-        .iter()
-        .filter(|result| result.status == ChannelStatus::Alive)
-        .collect::<Vec<_>>();
-    let alive_count = alive_results.len();
+    let mut alive_count = 0usize;
+    let mut latencies = Vec::with_capacity(results.len());
+    let mut unique_groups: Vec<&str> = Vec::with_capacity(GROUP_DIVERSITY_TARGET);
+    let mut epg_covered = 0usize;
+    let mut hd_count = 0usize;
+    let mut codec_score_sum = 0.0f64;
+    let mut fps_known = 0usize;
+    let mut fps_good = 0usize;
+
+    for result in results {
+        if unique_groups.len() < GROUP_DIVERSITY_TARGET {
+            let group = result.group.trim();
+            if !group.is_empty()
+                && !unique_groups
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(group))
+            {
+                unique_groups.push(group);
+            }
+        }
+
+        if result.tvg_id.as_deref().is_some_and(has_non_empty_text) {
+            epg_covered += 1;
+        }
+
+        if result.status == ChannelStatus::Alive {
+            alive_count += 1;
+            if let Some(latency) = result.latency_ms {
+                latencies.push(latency);
+            }
+            if is_hd_or_uhd(result) {
+                hd_count += 1;
+            }
+            codec_score_sum += codec_tier_score(result.codec.as_deref());
+            if let Some(fps) = result.fps {
+                fps_known += 1;
+                if fps >= 25 {
+                    fps_good += 1;
+                }
+            }
+        }
+    }
 
     let ping_score = {
-        let latencies = alive_results
-            .iter()
-            .filter_map(|result| result.latency_ms)
-            .collect::<Vec<_>>();
-        let p50 = median_u64(&latencies);
+        let p50 = median_u64_in_place(&mut latencies);
         let raw = if let Some(p50) = p50 {
             // 100ms ~= excellent (10), 1200ms ~= poor (0)
             (1200.0 - p50) / 1100.0 * 10.0
@@ -107,57 +187,22 @@ pub fn compute_playlist_score(
 
     let content_score = {
         let alive_ratio = alive_count as f64 / total_channels as f64;
-        let unique_groups = results
-            .iter()
-            .map(|result| result.group.trim().to_ascii_lowercase())
-            .filter(|group| !group.is_empty())
-            .collect::<HashSet<_>>()
-            .len();
-        let diversity_ratio = clamp_01(unique_groups as f64 / 20.0);
-        let epg_covered = results
-            .iter()
-            .filter(|result| {
-                result
-                    .tvg_id
-                    .as_deref()
-                    .map(str::trim)
-                    .map(|value| !value.is_empty())
-                    .unwrap_or(false)
-            })
-            .count();
+        let diversity_ratio = clamp_01(unique_groups.len() as f64 / GROUP_DIVERSITY_TARGET as f64);
         let epg_ratio = epg_covered as f64 / total_channels as f64;
 
         clamp_score_10((alive_ratio * 0.6 + diversity_ratio * 0.2 + epg_ratio * 0.2) * 10.0)
     };
 
     let quality_score = {
-        if alive_results.is_empty() {
+        if alive_count == 0 {
             0.0
         } else {
-            let hd_ratio = alive_results
-                .iter()
-                .filter(|result| is_hd_or_uhd(result))
-                .count() as f64
-                / alive_results.len() as f64;
-
-            let codec_avg = alive_results
-                .iter()
-                .map(|result| codec_tier_score(result.codec.as_deref()))
-                .sum::<f64>()
-                / alive_results.len() as f64;
-
-            let fps_known = alive_results
-                .iter()
-                .filter(|result| result.fps.is_some())
-                .count();
+            let hd_ratio = hd_count as f64 / alive_count as f64;
+            let codec_avg = codec_score_sum / alive_count as f64;
             let fps_ratio = if fps_known == 0 {
                 0.0
             } else {
-                alive_results
-                    .iter()
-                    .filter(|result| result.fps.unwrap_or_default() >= 25)
-                    .count() as f64
-                    / fps_known as f64
+                fps_good as f64 / fps_known as f64
             };
 
             clamp_score_10((hd_ratio * 0.5 + codec_avg * 0.3 + fps_ratio * 0.2) * 10.0)
@@ -306,5 +351,127 @@ mod tests {
         assert_eq!(median_u64(&[10, 20]), Some(15.0));
         // Input order must not matter.
         assert_eq!(median_u64(&[30, 10, 20]), Some(20.0));
+    }
+
+    #[test]
+    fn optimized_playlist_score_matches_reference_across_edge_cases() {
+        fn reference_score(
+            results: &[ChannelResult],
+            total_channels: usize,
+        ) -> Option<PlaylistScore> {
+            if total_channels == 0 {
+                return None;
+            }
+            let alive: Vec<&ChannelResult> = results
+                .iter()
+                .filter(|r| r.status == ChannelStatus::Alive)
+                .collect();
+            let mut latencies: Vec<u64> = alive.iter().filter_map(|r| r.latency_ms).collect();
+            latencies.sort_unstable();
+            let p50 = if latencies.is_empty() {
+                None
+            } else if latencies.len() % 2 == 1 {
+                Some(latencies[latencies.len() / 2] as f64)
+            } else {
+                let mid = latencies.len() / 2;
+                Some((latencies[mid - 1] as f64 + latencies[mid] as f64) / 2.0)
+            };
+            let ping = clamp_score_10(p50.map_or(0.0, |v| (1200.0 - v) / 1100.0 * 10.0));
+            let unique_groups: std::collections::HashSet<String> = results
+                .iter()
+                .map(|r| r.group.trim().to_ascii_lowercase())
+                .filter(|g| !g.is_empty())
+                .collect();
+            let epg_covered = results
+                .iter()
+                .filter(|r| r.tvg_id.as_deref().is_some_and(|v| !v.trim().is_empty()))
+                .count();
+            let content = clamp_score_10(
+                ((alive.len() as f64 / total_channels as f64) * 0.6
+                    + clamp_01(unique_groups.len() as f64 / GROUP_DIVERSITY_TARGET as f64) * 0.2
+                    + (epg_covered as f64 / total_channels as f64) * 0.2)
+                    * 10.0,
+            );
+            let quality = if alive.is_empty() {
+                0.0
+            } else {
+                let hd =
+                    alive.iter().filter(|r| is_hd_or_uhd(r)).count() as f64 / alive.len() as f64;
+                let codec_avg = alive
+                    .iter()
+                    .map(|r| codec_tier_score(r.codec.as_deref()))
+                    .sum::<f64>()
+                    / alive.len() as f64;
+                let fps_known = alive.iter().filter(|r| r.fps.is_some()).count();
+                let fps_good = alive
+                    .iter()
+                    .filter(|r| r.fps.is_some_and(|f| f >= 25))
+                    .count();
+                let fps_ratio = if fps_known == 0 {
+                    0.0
+                } else {
+                    fps_good as f64 / fps_known as f64
+                };
+                clamp_score_10((hd * 0.5 + codec_avg * 0.3 + fps_ratio * 0.2) * 10.0)
+            };
+            let overall = clamp_score_10(ping * 0.25 + content * 0.40 + quality * 0.35);
+            Some(PlaylistScore {
+                overall: round_to_tenth(overall),
+                ping: round_to_tenth(ping),
+                content: round_to_tenth(content),
+                quality: round_to_tenth(quality),
+            })
+        }
+
+        let codecs = [
+            Some("h264"),
+            Some("HEVC"),
+            Some("AV1"),
+            Some("mpeg2video"),
+            Some("vp9"),
+            Some("H.264 (High)"),
+            Some("unknown"),
+            None,
+        ];
+        let mut results = Vec::new();
+        for i in 0usize..64 {
+            let status = if i.is_multiple_of(4) {
+                ChannelStatus::Dead
+            } else {
+                ChannelStatus::Alive
+            };
+            let group = match i % 27 {
+                0 => "  ".to_string(),
+                1 => "SPORTS".to_string(),
+                2 => "sports".to_string(),
+                n => format!("Group {n}"),
+            };
+            let mut r = result(i, status, &group);
+            r.latency_ms = (!i.is_multiple_of(5)).then_some(80 + ((i * 53) % 950) as u64);
+            r.tvg_id = match i % 3 {
+                0 => Some("epg-id".to_string()),
+                1 => Some("   ".to_string()),
+                _ => None,
+            };
+            r.codec = codecs[i % codecs.len()].map(str::to_string);
+            if i.is_multiple_of(3) {
+                r.width = Some(1920);
+                r.height = Some(1080);
+            } else {
+                r.resolution = Some(if i.is_multiple_of(2) { "UHD" } else { "480p" }.to_string());
+            }
+            r.fps = (i % 4 != 1).then_some(if i.is_multiple_of(2) { 50 } else { 20 });
+            results.push(r);
+        }
+
+        for count in [1usize, 19, 25, results.len()] {
+            let slice = &results[..count];
+            let actual = compute_playlist_score(slice, count).unwrap();
+            let expected = reference_score(slice, count).unwrap();
+            assert_eq!(actual.overall, expected.overall);
+            assert_eq!(actual.ping, expected.ping);
+            assert_eq!(actual.content, expected.content);
+            assert_eq!(actual.quality, expected.quality);
+        }
     }
 }

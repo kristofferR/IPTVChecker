@@ -60,6 +60,7 @@ export default {
     dnsFailure: "DNS hatası",
     tlsError: "SSL/TLS hatası",
     invalidUrl: "Geçersiz URL",
+    invalidProxy: "Geçersiz üst akış proxy yapılandırması",
     redirectLoop: "Yönlendirme döngüsü",
     playlistRecursionLimit: "Oynatma listesi iç içe geçme sınırı aşıldı",
     manifestReadFailed: "Manifest gövdesi okunamadı",

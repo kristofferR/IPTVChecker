@@ -409,6 +409,7 @@ pub async fn dispatcharr_probe_streams(
                     let ctx = SharedCheckContext {
                         host: app,
                         client,
+                        dns_resolver: None,
                         timeout: settings.timeout,
                         retries: settings.retries,
                         retry_backoff: settings.retry_backoff,
