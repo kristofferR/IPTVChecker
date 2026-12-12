@@ -11,6 +11,7 @@ pub mod error;
 pub mod i18n;
 #[cfg(target_os = "linux")]
 pub mod linux;
+mod log_forward;
 pub mod models;
 pub mod state;
 pub mod urlnorm;
@@ -601,9 +602,10 @@ pub fn run() {
                         },
                     ),
                 )
+                // Not `TargetKind::Webview`: it clones the AppHandle per record
+                // off the main thread, which corrupts the heap on Linux.
                 .target(
-                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview)
-                        .filter(|metadata| metadata.level() <= log::Level::Debug),
+                    log_forward::target().filter(|metadata| metadata.level() <= log::Level::Debug),
                 )
                 .build(),
         )
@@ -924,6 +926,7 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            log_forward::start(app.handle());
             let app_handle = app.handle().clone();
             app.listen_any("menu-ready", move |event| {
                 match serde_json::from_str::<String>(event.payload()) {
