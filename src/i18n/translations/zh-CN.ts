@@ -60,6 +60,7 @@ export default {
     dnsFailure: "DNS 解析失败",
     tlsError: "SSL/TLS 错误",
     invalidUrl: "无效的 URL",
+    invalidProxy: "上游代理配置无效",
     redirectLoop: "重定向循环",
     playlistRecursionLimit: "超出播放列表嵌套上限",
     manifestReadFailed: "无法读取清单内容",

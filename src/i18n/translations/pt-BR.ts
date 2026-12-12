@@ -60,6 +60,7 @@ export default {
     dnsFailure: "Falha de DNS",
     tlsError: "Erro de SSL/TLS",
     invalidUrl: "URL inválida",
+    invalidProxy: "Configuração de proxy de saída inválida",
     redirectLoop: "Loop de redirecionamento",
     playlistRecursionLimit: "Limite de recursão da playlist excedido",
     manifestReadFailed: "Falha ao ler o corpo do manifesto",
