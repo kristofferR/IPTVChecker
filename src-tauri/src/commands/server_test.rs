@@ -9,7 +9,10 @@ use crate::engine::ffmpeg;
 use crate::engine::remote_cache::{
     PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT, PLAYLIST_DOWNLOAD_USER_AGENT,
 };
-use crate::engine::stream_proxy::{SafeFetchError, fetch_with_hop_validation};
+use crate::engine::stream_proxy::{
+    SafeFetchError, SystemProxyRules, build_validated_reqwest_proxy,
+    fetch_with_hop_validation_routed,
+};
 use crate::engine::xtream::{
     XTREAM_JSON_API_TIMEOUT, XTREAM_PLAYER_API_TIMEOUT, build_xtream_player_api_action_url,
     build_xtream_player_api_url, build_xtream_stream_url, extract_xtream_account_info,
@@ -37,24 +40,365 @@ const SERVER_TEST_MAX_SCREENSHOTS: usize = 2;
 const SERVER_TEST_PROBE_CHANNELS: usize = 2;
 const SERVER_TEST_MAX_CONCURRENT_SERVERS: usize = 4;
 
-fn build_server_test_client(
-    timeout: Duration,
+const SERVER_TEST_MAX_CACHED_PROXY_CLIENTS: usize = 8;
+
+#[derive(Clone)]
+struct ServerTestClients {
     accept_invalid_certs: bool,
-) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .danger_accept_invalid_certs(accept_invalid_certs)
-        .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT)
-        .build()
+    direct: reqwest::Client,
+    explicit_proxies: Arc<std::sync::Mutex<Vec<(String, reqwest::Client)>>>,
 }
 
-async fn server_test_get(
-    client: &reqwest::Client,
+impl ServerTestClients {
+    fn build(accept_invalid_certs: bool) -> Result<Self, AppError> {
+        let direct = build_shared_server_test_client(accept_invalid_certs, None).map_err(|e| {
+            AppError::Other(format!("Failed to build HTTP client: {}", e.into_message()))
+        })?;
+        Ok(Self {
+            accept_invalid_certs,
+            direct,
+            explicit_proxies: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
+    }
+
+    fn client_for_hop(&self, proxy_url: Option<&str>) -> Result<reqwest::Client, SafeFetchError> {
+        let Some(proxy_url) = proxy_url else {
+            return Ok(self.direct.clone());
+        };
+        let mut guard = self
+            .explicit_proxies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, client)) = guard.iter().find(|(cached, _)| cached == proxy_url) {
+            return Ok(client.clone());
+        }
+        let client = build_shared_server_test_client(self.accept_invalid_certs, Some(proxy_url))?;
+        if guard.len() >= SERVER_TEST_MAX_CACHED_PROXY_CLIENTS {
+            guard.remove(0);
+        }
+        guard.push((proxy_url.to_string(), client.clone()));
+        Ok(client)
+    }
+}
+
+fn build_shared_server_test_client(
+    accept_invalid_certs: bool,
+    explicit_proxy_url: Option<&str>,
+) -> Result<reqwest::Client, SafeFetchError> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(PLAYLIST_DOWNLOAD_CONNECT_TIMEOUT)
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .user_agent(PLAYLIST_DOWNLOAD_USER_AGENT);
+    if let Some(proxy_url) = explicit_proxy_url {
+        builder = builder.proxy(build_validated_reqwest_proxy(proxy_url)?);
+    } else {
+        builder = builder.dns_resolver(std::sync::Arc::new(
+            crate::engine::stream_proxy::PublicOnlyDnsResolver,
+        ));
+    }
+    builder.build().map_err(SafeFetchError::Request)
+}
+
+async fn server_test_get_with_rules(
+    clients: &ServerTestClients,
     url: &str,
+    timeout: Duration,
+    proxy_rules: &SystemProxyRules,
 ) -> Result<reqwest::Response, SafeFetchError> {
-    fetch_with_hop_validation(url, false, |target| client.get(target)).await
+    fetch_with_hop_validation_routed(url, false, proxy_rules, false, |target, proxy_url| {
+        let client = clients.client_for_hop(proxy_url)?;
+        Ok(client.get(target).timeout(timeout))
+    })
+    .await
+}
+
+#[cfg(test)]
+async fn server_test_get(
+    clients: &ServerTestClients,
+    url: &str,
+    proxy_rules: &SystemProxyRules,
+) -> Result<reqwest::Response, SafeFetchError> {
+    server_test_get_with_rules(clients, url, SERVER_TEST_STREAM_TIMEOUT, proxy_rules).await
+}
+
+async fn server_test_get_with_timeout(
+    clients: &ServerTestClients,
+    url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response, SafeFetchError> {
+    let proxy_rules = SystemProxyRules::from_system();
+    server_test_get_with_rules(clients, url, timeout, &proxy_rules).await
+}
+
+fn deserialize_stream_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StreamIdVisitor;
+    impl<'de> serde::de::Visitor<'de> for StreamIdVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a stream_id string or number")
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(serde_json::Number::from_f64(v).map(|n| n.to_string()))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(StreamIdVisitor)
+}
+
+fn deserialize_has_non_empty_icon<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct HasIconVisitor;
+    impl<'de> serde::de::Visitor<'de> for HasIconVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional stream_icon string")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(!v.is_empty())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(!v.is_empty())
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(false)
+        }
+    }
+
+    deserializer.deserialize_any(HasIconVisitor)
+}
+
+struct StreamIdField(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for StreamIdField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_stream_id(deserializer).map(Self)
+    }
+}
+
+struct HasIconField(bool);
+
+impl<'de> serde::Deserialize<'de> for HasIconField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_has_non_empty_icon(deserializer).map(Self)
+    }
+}
+
+#[derive(Default)]
+struct XtreamLiveStreamSummary {
+    stream_id: Option<String>,
+    has_icon: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for XtreamLiveStreamSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            StreamId,
+            StreamIcon,
+            #[serde(other)]
+            Ignore,
+        }
+
+        struct RowVisitor;
+        impl<'de> serde::de::Visitor<'de> for RowVisitor {
+            type Value = XtreamLiveStreamSummary;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an Xtream live stream JSON entry")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut row = XtreamLiveStreamSummary::default();
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::StreamId => {
+                            row.stream_id = map.next_value::<StreamIdField>()?.0;
+                        }
+                        Field::StreamIcon => {
+                            row.has_icon = map.next_value::<HasIconField>()?.0;
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(row)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(XtreamLiveStreamSummary::default())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(XtreamLiveStreamSummary::default())
+            }
+        }
+
+        deserializer.deserialize_any(RowVisitor)
+    }
+}
+
+fn parse_xtream_stream_ids(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), AppError> {
+    let streams: Vec<XtreamLiveStreamSummary> = serde_json::from_slice(bytes)
+        .map_err(|e| AppError::Parse(format!("Failed to parse live streams JSON: {}", e)))?;
+
+    let mut with_icon = Vec::new();
+    let mut without_icon = Vec::new();
+    for entry in streams {
+        let Some(id) = entry.stream_id else {
+            continue;
+        };
+        if entry.has_icon {
+            with_icon.push(id);
+        } else {
+            without_icon.push(id);
+        }
+    }
+    Ok((with_icon, without_icon))
 }
 
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
@@ -120,16 +464,13 @@ fn emit_server_test_progress(app: &tauri::AppHandle, message: &str) {
 }
 
 async fn fetch_xtream_stream_ids(
+    client: &ServerTestClients,
     server: &Url,
     username: &str,
     password: &str,
-    accept_invalid_certs: bool,
 ) -> Result<Vec<String>, AppError> {
     let streams_url =
         build_xtream_player_api_action_url(server, username, password, "get_live_streams");
-
-    let client = build_server_test_client(XTREAM_JSON_API_TIMEOUT, accept_invalid_certs)
-        .map_err(|e| AppError::Other(format!("Failed to build HTTP client: {}", e)))?;
 
     // Retry once on body-read failures (chunked transfer can drop mid-stream)
     let mut last_error = None;
@@ -139,7 +480,13 @@ async fn fetch_xtream_stream_ids(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        let response = match server_test_get(&client, streams_url.as_str()).await {
+        let response = match server_test_get_with_timeout(
+            client,
+            streams_url.as_str(),
+            XTREAM_JSON_API_TIMEOUT,
+        )
+        .await
+        {
             Ok(resp) => resp,
             Err(error) => {
                 last_error = Some(format!(
@@ -178,28 +525,8 @@ async fn fetch_xtream_stream_ids(
             }
         };
 
-        let streams: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
-            .map_err(|e| AppError::Parse(format!("Failed to parse live streams JSON: {}", e)))?;
-
         // Partition into channels with icons (more likely real video) vs without
-        let mut with_icon = Vec::new();
-        let mut without_icon = Vec::new();
-        for entry in &streams {
-            let id = match entry.get("stream_id") {
-                Some(serde_json::Value::Number(n)) => n.to_string(),
-                Some(serde_json::Value::String(s)) => s.clone(),
-                _ => continue,
-            };
-            let has_icon = entry
-                .get("stream_icon")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty());
-            if has_icon {
-                with_icon.push(id);
-            } else {
-                without_icon.push(id);
-            }
-        }
+        let (mut with_icon, mut without_icon) = parse_xtream_stream_ids(&bytes)?;
         // Shuffle each group, then prioritize channels with icons
         with_icon.shuffle(&mut rand::rng());
         without_icon.shuffle(&mut rand::rng());
@@ -216,15 +543,15 @@ async fn fetch_xtream_stream_ids(
 
 async fn discover_working_channels(
     app: &tauri::AppHandle,
+    client: &ServerTestClients,
     server: &Url,
     username: &str,
     password: &str,
-    accept_invalid_certs: bool,
 ) -> Result<Vec<String>, AppError> {
     use crate::engine::checker::is_placeholder_url;
 
     emit_server_test_progress(app, "Fetching channel list...");
-    let ids = fetch_xtream_stream_ids(server, username, password, accept_invalid_certs).await?;
+    let ids = fetch_xtream_stream_ids(client, server, username, password).await?;
     if ids.is_empty() {
         return Err(AppError::Other(
             "Server returned no live streams".to_string(),
@@ -232,9 +559,6 @@ async fn discover_working_channels(
     }
 
     // ids are pre-shuffled with icon-having channels first (more likely real video)
-
-    let client = build_server_test_client(SERVER_TEST_DISCOVERY_HTTP_TIMEOUT, accept_invalid_certs)
-        .map_err(|e| AppError::Other(format!("Failed to build HTTP client: {}", e)))?;
 
     let mut working = Vec::new();
     let limit = ids.len().min(SERVER_TEST_MAX_CHANNEL_CANDIDATES);
@@ -254,7 +578,9 @@ async fn discover_working_channels(
 
         // HTTP-only check: verify the stream responds with 200 and isn't a placeholder.
         // No ffprobe here — quality probing happens per-server in Phase 3.
-        match server_test_get(&client, &stream_url).await {
+        match server_test_get_with_timeout(client, &stream_url, SERVER_TEST_DISCOVERY_HTTP_TIMEOUT)
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 let final_url = resp.url().to_string();
                 if is_placeholder_url(&final_url) {
@@ -279,9 +605,9 @@ async fn discover_working_channels(
     Ok(working)
 }
 
-fn read_file_as_base64_data_uri(path: &std::path::Path) -> Option<String> {
+async fn read_file_as_base64_data_uri(path: &std::path::Path) -> Option<String> {
     use base64::Engine;
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = tokio::fs::read(path).await.ok()?;
     let mime = match path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -299,22 +625,17 @@ fn read_file_as_base64_data_uri(path: &std::path::Path) -> Option<String> {
 
 async fn probe_server_channels(
     app: &tauri::AppHandle,
+    client: &ServerTestClients,
     server: &Url,
     username: &str,
     password: &str,
     stream_ids: &[String],
     screenshot_dir: &std::path::Path,
-    accept_invalid_certs: bool,
 ) -> Vec<XtreamChannelProbe> {
     let cancel = CancellationToken::new();
-    let client = build_server_test_client(SERVER_TEST_STREAM_TIMEOUT, accept_invalid_certs);
-
-    let client = match client {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
 
     let server_host = server.host_str().unwrap_or("unknown");
+    let screenshot_dir_str = screenshot_dir.to_string_lossy().to_string();
     let mut probes = Vec::new();
     let mut screenshots_taken: usize = 0;
 
@@ -323,7 +644,8 @@ async fn probe_server_channels(
 
         // Measure TTFB + get resolved URL
         let started = Instant::now();
-        let http_result = server_test_get(&client, &stream_url).await;
+        let http_result =
+            server_test_get_with_timeout(client, &stream_url, SERVER_TEST_STREAM_TIMEOUT).await;
 
         let (latency_ms, resolved_url) = match http_result {
             Ok(resp) if resp.status().is_success() => {
@@ -360,7 +682,8 @@ async fn probe_server_channels(
             (None, None, None)
         };
 
-        // Capture screenshot (limited to avoid excessive time)
+        // Capture screenshot (limited to avoid excessive time) with full 15s
+        // screenshot timeout and WebP->PNG fallback.
         let screenshot = if let Some(probe_url) =
             probe_url.filter(|_| screenshots_taken < SERVER_TEST_MAX_SCREENSHOTS)
         {
@@ -369,7 +692,7 @@ async fn probe_server_channels(
                 app,
                 probe_url,
                 None,
-                &screenshot_dir.to_string_lossy(),
+                &screenshot_dir_str,
                 &file_name,
                 PLAYLIST_DOWNLOAD_USER_AGENT,
                 crate::models::settings::ScreenshotFormat::Webp,
@@ -379,7 +702,7 @@ async fn probe_server_channels(
             {
                 Ok(path) => {
                     screenshots_taken += 1;
-                    read_file_as_base64_data_uri(std::path::Path::new(&path))
+                    read_file_as_base64_data_uri(std::path::Path::new(&path)).await
                 }
                 Err(e) => {
                     log::debug!(
@@ -410,21 +733,16 @@ async fn probe_server_channels(
 }
 
 async fn test_single_server_api(
+    client: &ServerTestClients,
     server: &Url,
     username: &str,
     password: &str,
-    accept_invalid_certs: bool,
 ) -> (Option<u64>, Option<XtreamAccountInfo>, Option<String>) {
     let api_url = build_xtream_player_api_url(server, username, password);
-    let client = build_server_test_client(XTREAM_PLAYER_API_TIMEOUT, accept_invalid_certs);
-
-    let client = match client {
-        Ok(c) => c,
-        Err(e) => return (None, None, Some(e.to_string())),
-    };
 
     let started = Instant::now();
-    let response = server_test_get(&client, api_url.as_str()).await;
+    let response =
+        server_test_get_with_timeout(client, api_url.as_str(), XTREAM_PLAYER_API_TIMEOUT).await;
 
     match response {
         Ok(resp) => {
@@ -526,6 +844,12 @@ async fn test_xtream_servers_inner(
         })
         .collect::<Result<Vec<_>, AppError>>()?;
 
+    // Build shared HTTP clients across Phases 1–3 (direct `.no_proxy()` +
+    // `PublicOnlyDnsResolver` for direct hops, plus optional system-proxy
+    // client for proxy-matched hops); per-request timeouts are applied on each
+    // RequestBuilder.
+    let shared_client = ServerTestClients::build(accept_invalid_certs)?;
+
     // Phase 1: API test (parallel)
     emit_server_test_progress(
         app,
@@ -533,11 +857,11 @@ async fn test_xtream_servers_inner(
     );
 
     let api_results = stream::iter(normalized.into_iter().map(|(raw, url)| {
+        let client = shared_client.clone();
         let u = username.clone();
         let p = password.clone();
         async move {
-            let (api_latency, account, error) =
-                test_single_server_api(&url, &u, &p, accept_invalid_certs).await;
+            let (api_latency, account, error) = test_single_server_api(&client, &url, &u, &p).await;
             (raw, url, api_latency, account, error)
         }
     }))
@@ -597,9 +921,7 @@ async fn test_xtream_servers_inner(
 
     let mut working_channels = None;
     for server in &successful_servers {
-        match discover_working_channels(app, server, &username, &password, accept_invalid_certs)
-            .await
-        {
+        match discover_working_channels(app, &shared_client, server, &username, &password).await {
             Ok(channels) => {
                 working_channels = Some(channels);
                 break;
@@ -656,6 +978,7 @@ async fn test_xtream_servers_inner(
     let mut results = stream::iter(api_results.into_iter().map(
         |(raw, url, api_latency, account, api_error)| {
             let app = app.clone();
+            let client = shared_client.clone();
             let u = username.clone();
             let p = password.clone();
             let channels: Vec<String> = working_channels
@@ -678,16 +1001,8 @@ async fn test_xtream_servers_inner(
                     };
                 }
 
-                let probes = probe_server_channels(
-                    &app,
-                    &url,
-                    &u,
-                    &p,
-                    &channels,
-                    &ss_dir,
-                    accept_invalid_certs,
-                )
-                .await;
+                let probes =
+                    probe_server_channels(&app, &client, &url, &u, &p, &channels, &ss_dir).await;
                 let latencies: Vec<u64> = probes.iter().filter_map(|p| p.latency_ms).collect();
                 let avg_latency = if latencies.is_empty() {
                     None
@@ -769,8 +1084,8 @@ async fn test_xtream_servers_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        SERVER_TEST_MAX_CONCURRENT_SERVERS, SERVER_TEST_STREAM_TIMEOUT, XtreamChannelProbe,
-        build_server_test_client, probe_concurrency, server_test_get, stream_probe_succeeded,
+        SERVER_TEST_MAX_CONCURRENT_SERVERS, ServerTestClients, XtreamChannelProbe,
+        probe_concurrency, server_test_get, stream_probe_succeeded,
     };
 
     fn empty_probe() -> XtreamChannelProbe {
@@ -813,15 +1128,150 @@ mod tests {
 
     #[tokio::test]
     async fn server_test_rejects_private_network_targets() {
-        let client = build_server_test_client(SERVER_TEST_STREAM_TIMEOUT, false)
-            .expect("client should build");
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let clients = ServerTestClients::build(false).expect("shared clients should build");
+        let direct_rules = crate::engine::stream_proxy::SystemProxyRules::default();
         let url =
             url::Url::parse("http://169.254.169.254/latest/meta-data/").expect("URL should parse");
 
-        let error = server_test_get(&client, url.as_str())
+        let error = server_test_get(&clients, url.as_str(), &direct_rules)
             .await
             .expect_err("metadata endpoint should be blocked");
-
         assert!(error.into_message().contains("private or local"));
+
+        let direct_err =
+            server_test_get(&clients, "http://localhost:9/player_api.php", &direct_rules)
+                .await
+                .expect_err("direct shared client must block localhost");
+        assert!(direct_err.into_message().contains("private or local"));
+
+        // Spin up two mock HTTP proxies on loopback to verify live proxy
+        // reconfiguration on the SAME ServerTestClients instance without stale
+        // proxy caching, while NO_PROXY and HTTPS hops stay direct & DNS-guarded.
+        let spawn_mock_proxy = |body: &'static str| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = socket.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (addr, handle)
+        };
+        let (proxy_a, server_a) = spawn_mock_proxy("proxy-a").await;
+        let (proxy_b, server_b) = spawn_mock_proxy("proxy-b").await;
+
+        let rules_a = crate::engine::stream_proxy::SystemProxyRules::from_parts(
+            Some(&format!("http://{proxy_a}")),
+            None,
+            None,
+            Some("direct.invalid"),
+        );
+        let resp_a = server_test_get(&clients, "http://8.8.8.8/player_api.php", &rules_a)
+            .await
+            .expect("request via proxy A should succeed");
+        assert_eq!(resp_a.text().await.unwrap(), "proxy-a");
+
+        // Switch proxy to proxy B on the same ServerTestClients instance.
+        let rules_b = crate::engine::stream_proxy::SystemProxyRules::from_parts(
+            Some(&format!("http://{proxy_b}")),
+            None,
+            None,
+            Some("direct.invalid"),
+        );
+        let resp_b = server_test_get(&clients, "http://8.8.8.8/player_api.php", &rules_b)
+            .await
+            .expect("request via updated proxy B should succeed immediately");
+        assert_eq!(resp_b.text().await.unwrap(), "proxy-b");
+
+        // NO_PROXY and scheme-mismatch hops still hit direct PublicOnlyDnsResolver.
+        let no_proxy_err =
+            server_test_get(&clients, "http://direct.invalid/player_api.php", &rules_b)
+                .await
+                .expect_err("NO_PROXY hop must resolve directly and fail closed");
+        assert!(matches!(
+            no_proxy_err,
+            crate::engine::stream_proxy::SafeFetchError::Unresolved
+        ));
+        let https_err =
+            server_test_get(&clients, "https://missing.invalid/player_api.php", &rules_b)
+                .await
+                .expect_err("HTTPS hop without HTTPS_PROXY must resolve directly and fail closed");
+        assert!(matches!(
+            https_err,
+            crate::engine::stream_proxy::SafeFetchError::Unresolved
+        ));
+
+        // Removing proxy falls back to direct PublicOnlyDnsResolver immediately.
+        let removed_err = server_test_get(
+            &clients,
+            "http://missing.invalid/player_api.php",
+            &direct_rules,
+        )
+        .await
+        .expect_err("removing proxy must fall back to direct client");
+        assert!(matches!(
+            removed_err,
+            crate::engine::stream_proxy::SafeFetchError::Unresolved
+        ));
+
+        // Invalid proxy URLs that reqwest::Proxy::all would otherwise silently
+        // discard must fail closed (never build an unguarded direct client).
+        for bad_proxy in [
+            "ftp://127.0.0.1:21",
+            "ws://127.0.0.1:8080",
+            "socks5://bad^host:1080",
+            "socks5:///no-host",
+        ] {
+            let bad_err = clients
+                .client_for_hop(Some(bad_proxy))
+                .expect_err("discarded proxy URL must fail closed");
+            assert!(matches!(
+                bad_err,
+                crate::engine::stream_proxy::SafeFetchError::InvalidProxy
+            ));
+        }
+
+        server_a.abort();
+        server_b.abort();
+    }
+
+    #[test]
+    fn parse_xtream_stream_ids_handles_numbers_strings_icons_and_extra_fields() {
+        let json = br#"[
+            null,
+            123,
+            "non-object",
+            [],
+            {"stream_id": 101, "stream_icon": "https://cdn.example.invalid/101.png", "extra": {"nested": [1, 2, 3]}},
+            {"stream_id": 42.0, "stream_icon": ""},
+            {"stream_id": "202", "stream_icon": ""},
+            {"stream_id": 303, "stream_icon": null},
+            {"stream_id": 1, "stream_id": 304, "stream_icon": "https://cdn.example.invalid/304.png"},
+            {"stream_id": null, "stream_icon": "https://cdn.example.invalid/skip.png"},
+            {"name": "missing id", "stream_icon": "https://cdn.example.invalid/skip2.png"},
+            {"stream_id": "404", "stream_icon": "https://cdn.example.invalid/404.png"}
+        ]"#;
+        let (with_icon, without_icon) =
+            super::parse_xtream_stream_ids(json).expect("valid xtream payload");
+        assert_eq!(
+            with_icon,
+            vec!["101".to_string(), "304".to_string(), "404".to_string()]
+        );
+        assert_eq!(
+            without_icon,
+            vec!["42.0".to_string(), "202".to_string(), "303".to_string()]
+        );
     }
 }

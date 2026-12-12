@@ -67,6 +67,7 @@ export default {
     dnsFailure: "فشل DNS",
     tlsError: "خطأ SSL/TLS",
     invalidUrl: "URL غير صالح",
+    invalidProxy: "إعدادات وكيل المصدر غير صالحة",
     redirectLoop: "حلقة إعادة توجيه",
     playlistRecursionLimit: "تم تجاوز حد التداخل في قائمة التشغيل",
     manifestReadFailed: "فشلت قراءة محتوى ملف البيان",

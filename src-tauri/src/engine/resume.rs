@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -6,6 +7,10 @@ use crate::error::AppError;
 use crate::models::channel::ChannelResult;
 use crate::models::scan_log::{ChannelAttemptDebugLog, ChannelDebugLog};
 
+const CHECKPOINT_IO_BUFFER_BYTES: usize = 64 * 1024;
+const PARALLEL_LOAD_THRESHOLD_BYTES: u64 = 512 * 1024;
+const PARALLEL_LOAD_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_PARALLEL_LOAD_WORKERS: usize = 3;
 const REDACTED_QUERY_VALUE: &str = "REDACTED";
 const REDACTED_PATH_SEGMENT: &str = "REDACTED";
 static URL_IN_TEXT_RE: LazyLock<regex::Regex> =
@@ -14,6 +19,18 @@ static CATCHUP_SOURCE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?i)(catchup-source\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s,]+))"#)
         .expect("valid catch-up source regex")
 });
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
 
 pub(crate) fn sanitize_url_for_persistence(url: &str) -> String {
     let trimmed = url.trim();
@@ -47,19 +64,23 @@ pub(crate) fn sanitize_url_for_persistence(url: &str) -> String {
         parsed.set_path(&path);
     }
 
-    let query_keys: Vec<String> = parsed
-        .query_pairs()
-        .map(|(key, _)| key.to_string())
-        .collect();
-    parsed.set_query(None);
-    if !query_keys.is_empty() {
-        let mut serializer = parsed.query_pairs_mut();
-        for key in query_keys {
+    if let Some(raw_query) = parsed.query() {
+        let mut serializer =
+            url::form_urlencoded::Serializer::new(String::with_capacity(raw_query.len()));
+        let mut has_pairs = false;
+        for (key, _) in url::form_urlencoded::parse(raw_query.as_bytes()) {
             serializer.append_pair(&key, REDACTED_QUERY_VALUE);
+            has_pairs = true;
+        }
+        if has_pairs {
+            let redacted = serializer.finish();
+            parsed.set_query(Some(&redacted));
+        } else {
+            parsed.set_query(None);
         }
     }
 
-    parsed.to_string()
+    parsed.into()
 }
 
 fn strip_url_authority_userinfo(url: &str) -> String {
@@ -84,14 +105,17 @@ fn strip_url_authority_userinfo(url: &str) -> String {
 }
 
 fn redact_provider_path_credentials(path: &str) -> Option<String> {
-    let mut segments: Vec<String> = path.split('/').map(str::to_string).collect();
+    if !contains_ascii_ignore_case(path, "timeshift") {
+        return None;
+    }
+    let mut segments: Vec<&str> = path.split('/').collect();
     let credential_positions = segments.iter().enumerate().find_map(|(index, segment)| {
         if !segment.eq_ignore_ascii_case("timeshift") || segments.len() < index + 6 {
             return None;
         }
 
-        let duration = &segments[index + 3];
-        let start = &segments[index + 4];
+        let duration = segments[index + 3];
+        let start = segments[index + 4];
         let stream_id = segments[index + 5].split('.').next().unwrap_or_default();
         let valid_duration = duration == "${duration}"
             || duration.eq_ignore_ascii_case("$%7Bduration%7D")
@@ -114,12 +138,15 @@ fn redact_provider_path_credentials(path: &str) -> Option<String> {
     });
 
     let (username, password) = credential_positions?;
-    segments[username] = REDACTED_PATH_SEGMENT.to_string();
-    segments[password] = REDACTED_PATH_SEGMENT.to_string();
+    segments[username] = REDACTED_PATH_SEGMENT;
+    segments[password] = REDACTED_PATH_SEGMENT;
     Some(segments.join("/"))
 }
 
 pub(crate) fn sanitize_extinf_for_persistence(extinf_line: &str) -> String {
+    if extinf_line.is_ascii() && !contains_ascii_ignore_case(extinf_line, "catchup-source") {
+        return extinf_line.to_string();
+    }
     CATCHUP_SOURCE_RE
         .replace_all(extinf_line, |captures: &regex::Captures<'_>| {
             let value = captures
@@ -145,18 +172,46 @@ pub(crate) fn sanitize_extinf_for_persistence(extinf_line: &str) -> String {
         .into_owned()
 }
 
-fn sanitize_log_entry(entry: &str) -> String {
-    entry
-        .split_whitespace()
-        .map(|token| {
-            if token.starts_with("http://") || token.starts_with("https://") {
-                sanitize_url_for_persistence(token)
+fn sanitize_extinf_in_place(extinf_line: &mut String) {
+    if !extinf_line.is_ascii() || contains_ascii_ignore_case(extinf_line, "catchup-source") {
+        *extinf_line = sanitize_extinf_for_persistence(extinf_line);
+    }
+}
+
+fn write_sanitized_log_entry<W: Write>(
+    writer: &mut W,
+    entry: &str,
+    cached_url: Option<(&str, &str)>,
+) -> std::io::Result<()> {
+    let mut first = true;
+    for token in entry.split_whitespace() {
+        if !first {
+            writer.write_all(b" ")?;
+        }
+        first = false;
+        if token.starts_with("http://") || token.starts_with("https://") {
+            if let Some((raw, sanitized)) = cached_url
+                && token == raw
+            {
+                writer.write_all(sanitized.as_bytes())?;
             } else {
-                token.to_string()
+                let sanitized = sanitize_url_for_persistence(token);
+                writer.write_all(sanitized.as_bytes())?;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        } else {
+            writer.write_all(token.as_bytes())?;
+        }
+    }
+    writer.write_all(b"\n")
+}
+
+fn sanitize_log_entry(entry: &str) -> String {
+    let mut out = Vec::with_capacity(entry.len() + 1);
+    let _ = write_sanitized_log_entry(&mut out, entry, None);
+    if out.last() == Some(&b'\n') {
+        out.pop();
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -185,92 +240,77 @@ struct PersistedCheckpointEntry {
     channel_log: Option<ChannelDebugLog>,
 }
 
-// Both variants wrap a ChannelResult, so they are inherently ~1 KB and the size
-// difference between them is just the optional log. Boxing to satisfy
-// `large_enum_variant` would add an allocation per checkpoint line for a value
-// that is destructured immediately after deserializing.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(untagged)]
-enum PersistedCheckpointLine {
-    Entry(PersistedCheckpointEntry),
-    LegacyResult(ChannelResult),
+fn sanitize_url_cached(url: &str, primary_raw: &str, primary_sanitized: &str) -> String {
+    if url == primary_raw {
+        primary_sanitized.to_string()
+    } else {
+        sanitize_url_for_persistence(url)
+    }
 }
 
-fn sanitize_embedded_urls(value: &str) -> String {
-    URL_IN_TEXT_RE
-        .replace_all(value, |captures: &regex::Captures<'_>| {
+fn sanitize_embedded_urls_in_place(value: &mut Option<String>) {
+    let Some(text) = value.as_mut() else {
+        return;
+    };
+    if !text.contains("://") {
+        return;
+    }
+    if let std::borrow::Cow::Owned(replaced) = URL_IN_TEXT_RE
+        .replace_all(text, |captures: &regex::Captures<'_>| {
             sanitize_url_for_persistence(&captures[0])
         })
-        .into_owned()
-}
-
-fn sanitize_attempt_log_for_persistence(
-    attempt: &ChannelAttemptDebugLog,
-) -> ChannelAttemptDebugLog {
-    let mut sanitized = attempt.clone();
-    sanitized.redirect_chain = sanitized
-        .redirect_chain
-        .iter()
-        .map(|url| sanitize_url_for_persistence(url))
-        .collect();
-    sanitized.reason = sanitized.reason.as_deref().map(sanitize_embedded_urls);
-    sanitized
-}
-
-fn sanitize_channel_log_for_persistence(channel_log: &ChannelDebugLog) -> ChannelDebugLog {
-    let mut sanitized = channel_log.clone();
-    sanitized.channel_url = sanitize_url_for_persistence(&sanitized.channel_url);
-    sanitized.redirect_chain = sanitized
-        .redirect_chain
-        .iter()
-        .map(|url| sanitize_url_for_persistence(url))
-        .collect();
-    sanitized.final_reason = sanitized
-        .final_reason
-        .as_deref()
-        .map(sanitize_embedded_urls);
-    sanitized.screenshot_error_reason = sanitized
-        .screenshot_error_reason
-        .as_deref()
-        .map(sanitize_embedded_urls);
-    sanitized.probe_error_reason = sanitized
-        .probe_error_reason
-        .as_deref()
-        .map(sanitize_embedded_urls);
-    sanitized.diagnostics_output = sanitized
-        .diagnostics_output
-        .as_deref()
-        .map(sanitize_embedded_urls);
-    sanitized.attempts = sanitized
-        .attempts
-        .iter()
-        .map(sanitize_attempt_log_for_persistence)
-        .collect();
-    sanitized
-}
-
-fn sanitize_checkpoint_entry_for_persistence(
-    entry: &CheckpointWriteEntryWithLog,
-) -> PersistedCheckpointEntry {
-    PersistedCheckpointEntry {
-        result: sanitize_result_for_persistence(&entry.result),
-        channel_log: Some(sanitize_channel_log_for_persistence(&entry.channel_log)),
+    {
+        *text = replaced;
     }
+}
+
+fn sanitize_attempt_log_in_place(
+    attempt: &mut ChannelAttemptDebugLog,
+    primary_raw: &str,
+    primary_sanitized: &str,
+) {
+    for url in &mut attempt.redirect_chain {
+        *url = sanitize_url_cached(url, primary_raw, primary_sanitized);
+    }
+    sanitize_embedded_urls_in_place(&mut attempt.reason);
+}
+
+fn sanitize_channel_log_in_place(
+    channel_log: &mut ChannelDebugLog,
+    primary_raw: &str,
+    primary_sanitized: &str,
+) {
+    channel_log.channel_url =
+        sanitize_url_cached(&channel_log.channel_url, primary_raw, primary_sanitized);
+    for url in &mut channel_log.redirect_chain {
+        *url = sanitize_url_cached(url, primary_raw, primary_sanitized);
+    }
+    sanitize_embedded_urls_in_place(&mut channel_log.final_reason);
+    sanitize_embedded_urls_in_place(&mut channel_log.screenshot_error_reason);
+    sanitize_embedded_urls_in_place(&mut channel_log.probe_error_reason);
+    sanitize_embedded_urls_in_place(&mut channel_log.diagnostics_output);
+    for attempt in &mut channel_log.attempts {
+        sanitize_attempt_log_in_place(attempt, primary_raw, primary_sanitized);
+    }
+}
+
+fn sanitize_result_in_place(result: &mut ChannelResult) -> (String, String) {
+    let primary_raw = std::mem::take(&mut result.url);
+    let primary_sanitized = sanitize_url_for_persistence(&primary_raw);
+    result.url = primary_sanitized.clone();
+    if let Some(stream_url) = result.stream_url.as_mut() {
+        *stream_url = sanitize_url_cached(stream_url, &primary_raw, &primary_sanitized);
+    }
+    if let Some(catchup_source) = result.catchup_source.as_mut() {
+        *catchup_source = sanitize_url_cached(catchup_source, &primary_raw, &primary_sanitized);
+    }
+    sanitize_extinf_in_place(&mut result.extinf_line);
+    (primary_raw, primary_sanitized)
 }
 
 fn sanitize_result_for_persistence(result: &ChannelResult) -> ChannelResult {
     let mut sanitized = result.clone();
-    sanitized.url = sanitize_url_for_persistence(&sanitized.url);
-    sanitized.stream_url = sanitized
-        .stream_url
-        .as_deref()
-        .map(sanitize_url_for_persistence);
-    sanitized.catchup_source = sanitized
-        .catchup_source
-        .as_deref()
-        .map(sanitize_url_for_persistence);
-    sanitized.extinf_line = sanitize_extinf_for_persistence(&sanitized.extinf_line);
+    let _ = sanitize_result_in_place(&mut sanitized);
     sanitized
 }
 
@@ -278,25 +318,28 @@ fn sanitize_result_for_persistence(result: &ChannelResult) -> ChannelResult {
 /// Returns (set of channel URLs, last_index).
 pub fn load_processed_channels(log_file: &str) -> (HashSet<String>, usize) {
     let path = Path::new(log_file);
-    if !path.exists() {
+    let Ok(file) = std::fs::File::open(path) else {
         return (HashSet::new(), 0);
-    }
-
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return (HashSet::new(), 0),
     };
 
+    let mut reader = BufReader::with_capacity(CHECKPOINT_IO_BUFFER_BYTES, file);
+    let mut line = String::new();
     let mut processed = HashSet::new();
     let mut last_index: usize = 0;
 
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return (HashSet::new(), 0),
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
         // Extract URL: last whitespace-separated token starting with http:// or https://
-        if let Some(url) = line
+        if let Some(url) = trimmed
             .split_whitespace()
             .rev()
             .find(|t| t.starts_with("http://") || t.starts_with("https://"))
@@ -304,7 +347,7 @@ pub fn load_processed_channels(log_file: &str) -> (HashSet<String>, usize) {
             processed.insert(url.to_string());
         }
         // Extract index for last_index tracking
-        if let Some((index_part, _)) = line.split_once(" - ") {
+        if let Some((index_part, _)) = trimmed.split_once(" - ") {
             let index_str = index_part.split_whitespace().next().unwrap_or("");
             if let Ok(idx) = index_str.parse::<usize>() {
                 last_index = last_index.max(idx);
@@ -317,8 +360,6 @@ pub fn load_processed_channels(log_file: &str) -> (HashSet<String>, usize) {
 
 /// Write a single log entry to the checkpoint file.
 pub fn write_log_entry(log_file: &str, entry: &str) -> Result<(), AppError> {
-    use std::io::Write;
-
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -343,60 +384,304 @@ fn build_resumed_channel_log(result: &ChannelResult) -> ChannelDebugLog {
     }
 }
 
-/// Load checkpointed resume entries and keep the latest entry per index.
-pub fn load_checkpoint_entries(checkpoint_file: &str) -> Vec<CheckpointResumeEntry> {
-    let path = Path::new(checkpoint_file);
-    if !path.exists() {
-        return Vec::new();
+fn parse_checkpoint_line(line: &[u8]) -> Option<CheckpointResumeEntry> {
+    let start = line.iter().position(|b| !b.is_ascii_whitespace())?;
+    let end = line
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |idx| idx + 1);
+    let trimmed = &line[start..end];
+    if trimmed.is_empty() {
+        return None;
     }
 
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(err) => {
-            log::warn!("Failed to read checkpoint file {checkpoint_file}: {err}");
-            return Vec::new();
+    if trimmed.starts_with(b"{\"result\":") {
+        if let Ok(entry) = serde_json::from_slice::<PersistedCheckpointEntry>(trimmed) {
+            let channel_log = entry
+                .channel_log
+                .or_else(|| Some(build_resumed_channel_log(&entry.result)));
+            return Some(CheckpointResumeEntry {
+                result: entry.result,
+                channel_log,
+            });
         }
-    };
+        if let Ok(result) = serde_json::from_slice::<ChannelResult>(trimmed) {
+            return Some(CheckpointResumeEntry {
+                channel_log: Some(build_resumed_channel_log(&result)),
+                result,
+            });
+        }
+    } else {
+        if let Ok(result) = serde_json::from_slice::<ChannelResult>(trimmed) {
+            return Some(CheckpointResumeEntry {
+                channel_log: Some(build_resumed_channel_log(&result)),
+                result,
+            });
+        }
+        if let Ok(entry) = serde_json::from_slice::<PersistedCheckpointEntry>(trimmed) {
+            let channel_log = entry
+                .channel_log
+                .or_else(|| Some(build_resumed_channel_log(&entry.result)));
+            return Some(CheckpointResumeEntry {
+                result: entry.result,
+                channel_log,
+            });
+        }
+    }
+    None
+}
 
-    let mut by_index: BTreeMap<usize, CheckpointResumeEntry> = BTreeMap::new();
+fn is_blank_ascii(line: &[u8]) -> bool {
+    line.iter().all(|b| b.is_ascii_whitespace())
+}
+
+fn load_checkpoint_entries_sequential(
+    file: std::fs::File,
+    checkpoint_file: &str,
+) -> Vec<CheckpointResumeEntry> {
+    let mut reader = BufReader::with_capacity(CHECKPOINT_IO_BUFFER_BYTES, file);
+    let mut line = Vec::with_capacity(8192);
+    let mut entries = Vec::<CheckpointResumeEntry>::new();
+    let mut slot_by_index = HashMap::<usize, usize>::new();
+    let mut is_sorted = true;
+    let mut prev_index: Option<usize> = None;
     let mut malformed = 0u32;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => {
+                log::warn!("Failed to read checkpoint file {checkpoint_file}: {err}");
+                break;
+            }
+        }
+        if is_blank_ascii(&line) {
             continue;
         }
-        match serde_json::from_str::<PersistedCheckpointLine>(line) {
-            Ok(PersistedCheckpointLine::Entry(entry)) => {
-                let channel_log = entry
-                    .channel_log
-                    .or_else(|| Some(build_resumed_channel_log(&entry.result)));
-                by_index.insert(
-                    entry.result.index,
-                    CheckpointResumeEntry {
-                        result: entry.result,
-                        channel_log,
-                    },
-                );
+        if let Some(entry) = parse_checkpoint_line(&line) {
+            let idx = entry.result.index;
+            if let Some(&slot) = slot_by_index.get(&idx) {
+                entries[slot] = entry;
+            } else {
+                if let Some(prev) = prev_index
+                    && idx < prev
+                {
+                    is_sorted = false;
+                }
+                prev_index = Some(idx);
+                let slot = entries.len();
+                slot_by_index.insert(idx, slot);
+                entries.push(entry);
             }
-            Ok(PersistedCheckpointLine::LegacyResult(result)) => {
-                by_index.insert(
-                    result.index,
-                    CheckpointResumeEntry {
-                        channel_log: Some(build_resumed_channel_log(&result)),
-                        result,
-                    },
-                );
-            }
-            Err(_) => {
-                malformed += 1;
-            }
+        } else {
+            malformed += 1;
         }
     }
     if malformed > 0 {
         log::warn!("Checkpoint {checkpoint_file}: skipped {malformed} malformed JSON line(s)");
     }
 
-    by_index.into_values().collect()
+    if !is_sorted {
+        entries.sort_unstable_by_key(|entry| entry.result.index);
+    }
+    entries
+}
+
+fn load_checkpoint_entries_parallel(
+    mut file: std::fs::File,
+    checkpoint_file: &str,
+    workers: usize,
+) -> Vec<CheckpointResumeEntry> {
+    struct RawChunk {
+        chunk_id: usize,
+        bytes: Vec<u8>,
+    }
+    struct ParsedChunk {
+        chunk_id: usize,
+        entries: Vec<(usize, CheckpointResumeEntry)>,
+        malformed: u32,
+    }
+
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<RawChunk>(2);
+    let (parsed_tx, parsed_rx) = std::sync::mpsc::sync_channel::<ParsedChunk>(2);
+    let chunk_rx = std::sync::Mutex::new(chunk_rx);
+
+    let mut entries = Vec::<CheckpointResumeEntry>::new();
+    let mut slot_by_index = HashMap::<usize, (usize, (usize, usize))>::new();
+    let mut is_sorted = true;
+    let mut prev_index: Option<usize> = None;
+    let mut malformed = 0u32;
+
+    std::thread::scope(|scope| {
+        // Reader thread streams bounded 2 MiB line-aligned chunks so peak raw
+        // buffer stays small (~8 MiB) even for 100+ MB checkpoint files.
+        scope.spawn(move || {
+            let mut carry = Vec::<u8>::new();
+            let mut chunk_id = 0usize;
+            loop {
+                let mut buf = Vec::with_capacity(PARALLEL_LOAD_CHUNK_BYTES + carry.len());
+                buf.extend_from_slice(&carry);
+                carry.clear();
+
+                let target = PARALLEL_LOAD_CHUNK_BYTES;
+                let mut read_total = 0usize;
+                let mut hit_eof = false;
+                while read_total < target {
+                    let old_len = buf.len();
+                    let to_read = (target - read_total).min(256 * 1024);
+                    buf.resize(old_len + to_read, 0);
+                    match file.read(&mut buf[old_len..]) {
+                        Ok(0) => {
+                            buf.truncate(old_len);
+                            hit_eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            buf.truncate(old_len + n);
+                            read_total += n;
+                        }
+                        Err(err) => {
+                            buf.truncate(old_len);
+                            log::warn!("Failed to read checkpoint file {checkpoint_file}: {err}");
+                            hit_eof = true;
+                            break;
+                        }
+                    }
+                }
+
+                if buf.is_empty() {
+                    break;
+                }
+
+                if !hit_eof {
+                    if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+                        carry.extend_from_slice(&buf[last_nl + 1..]);
+                        buf.truncate(last_nl + 1);
+                    } else {
+                        // Single line larger than chunk size: keep accumulating.
+                        carry = buf;
+                        continue;
+                    }
+                }
+
+                if !buf.is_empty() {
+                    if chunk_tx
+                        .send(RawChunk {
+                            chunk_id,
+                            bytes: buf,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    chunk_id += 1;
+                }
+                if hit_eof {
+                    break;
+                }
+            }
+            drop(chunk_tx);
+        });
+
+        for _ in 0..workers {
+            let rx_ref = &chunk_rx;
+            let tx = parsed_tx.clone();
+            scope.spawn(move || {
+                loop {
+                    let chunk = {
+                        let Ok(guard) = rx_ref.lock() else {
+                            break;
+                        };
+                        match guard.recv() {
+                            Ok(chunk) => chunk,
+                            Err(_) => break,
+                        }
+                    };
+                    let mut parsed_entries = Vec::new();
+                    let mut local_malformed = 0u32;
+                    for (line_idx, raw_line) in chunk.bytes.split(|&b| b == b'\n').enumerate() {
+                        if is_blank_ascii(raw_line) {
+                            continue;
+                        }
+                        if let Some(entry) = parse_checkpoint_line(raw_line) {
+                            parsed_entries.push((line_idx, entry));
+                        } else {
+                            local_malformed += 1;
+                        }
+                    }
+                    if tx
+                        .send(ParsedChunk {
+                            chunk_id: chunk.chunk_id,
+                            entries: parsed_entries,
+                            malformed: local_malformed,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(parsed_tx);
+
+        for chunk in parsed_rx {
+            malformed = malformed.saturating_add(chunk.malformed);
+            for (line_idx, entry) in chunk.entries {
+                let idx = entry.result.index;
+                let order = (chunk.chunk_id, line_idx);
+                if let Some((slot, existing_order)) = slot_by_index.get_mut(&idx) {
+                    if order > *existing_order {
+                        entries[*slot] = entry;
+                        *existing_order = order;
+                    }
+                } else {
+                    if let Some(prev) = prev_index
+                        && idx < prev
+                    {
+                        is_sorted = false;
+                    }
+                    prev_index = Some(idx);
+                    let slot = entries.len();
+                    slot_by_index.insert(idx, (slot, order));
+                    entries.push(entry);
+                }
+            }
+        }
+    });
+
+    if malformed > 0 {
+        log::warn!("Checkpoint {checkpoint_file}: skipped {malformed} malformed JSON line(s)");
+    }
+    if !is_sorted {
+        entries.sort_unstable_by_key(|entry| entry.result.index);
+    }
+    entries
+}
+
+/// Load checkpointed resume entries and keep the latest entry per index.
+pub fn load_checkpoint_entries(checkpoint_file: &str) -> Vec<CheckpointResumeEntry> {
+    let path = Path::new(checkpoint_file);
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            log::warn!("Failed to read checkpoint file {checkpoint_file}: {err}");
+            return Vec::new();
+        }
+    };
+
+    let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(MAX_PARALLEL_LOAD_WORKERS))
+        .unwrap_or(1);
+
+    if file_len >= PARALLEL_LOAD_THRESHOLD_BYTES && workers >= 2 {
+        load_checkpoint_entries_parallel(file, checkpoint_file, workers)
+    } else {
+        load_checkpoint_entries_sequential(file, checkpoint_file)
+    }
 }
 
 /// Load checkpointed channel results (JSON lines) and keep the latest result per index.
@@ -409,23 +694,22 @@ pub fn load_checkpoint_results(checkpoint_file: &str) -> Vec<ChannelResult> {
 
 /// Append a single channel result to a checkpoint file as JSON.
 pub fn write_result_entry(checkpoint_file: &str, result: &ChannelResult) -> Result<(), AppError> {
-    use std::io::Write;
-
-    let serialized = serde_json::to_string(&PersistedCheckpointEntry {
-        result: sanitize_result_for_persistence(result),
-        channel_log: None,
-    })
-    .map_err(|error| {
-        AppError::Parse(format!("Failed to serialize checkpoint result: {}", error))
-    })?;
-
-    let mut file = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(checkpoint_file)
         .map_err(AppError::Io)?;
+    let mut writer = BufWriter::new(file);
 
-    writeln!(file, "{}", serialized).map_err(AppError::Io)?;
+    let entry = PersistedCheckpointEntry {
+        result: sanitize_result_for_persistence(result),
+        channel_log: None,
+    };
+    serde_json::to_writer(&mut writer, &entry).map_err(|error| {
+        AppError::Parse(format!("Failed to serialize checkpoint result: {}", error))
+    })?;
+    writer.write_all(b"\n").map_err(AppError::Io)?;
+    writer.flush().map_err(AppError::Io)?;
     Ok(())
 }
 
@@ -435,35 +719,116 @@ pub fn write_entries(
     checkpoint_file: &str,
     entries: &[CheckpointWriteEntry],
 ) -> Result<(), AppError> {
-    use std::io::Write;
-
     if entries.is_empty() {
         return Ok(());
     }
 
-    let mut log = std::fs::OpenOptions::new()
+    let mut log_raw = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_file)
         .map_err(AppError::Io)?;
-    let mut checkpoint = std::fs::OpenOptions::new()
+    let mut checkpoint_raw = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(checkpoint_file)
         .map_err(AppError::Io)?;
+    let mut log_buf = Vec::<u8>::with_capacity(entries.len().saturating_mul(128).min(64 * 1024));
+    let mut ckpt_buf = Vec::<u8>::with_capacity(entries.len().saturating_mul(1024).min(256 * 1024));
 
     for entry in entries {
-        writeln!(log, "{}", sanitize_log_entry(&entry.log_entry)).map_err(AppError::Io)?;
-        let serialized = serde_json::to_string(&PersistedCheckpointEntry {
-            result: sanitize_result_for_persistence(&entry.result),
+        let mut sanitized_result = entry.result.clone();
+        let (primary_raw, primary_sanitized) = sanitize_result_in_place(&mut sanitized_result);
+        write_sanitized_log_entry(
+            &mut log_buf,
+            &entry.log_entry,
+            Some((&primary_raw, &primary_sanitized)),
+        )
+        .map_err(AppError::Io)?;
+        let persisted = PersistedCheckpointEntry {
+            result: sanitized_result,
             channel_log: None,
-        })
-        .map_err(|error| {
+        };
+        serde_json::to_writer(&mut ckpt_buf, &persisted).map_err(|error| {
             AppError::Parse(format!("Failed to serialize checkpoint result: {}", error))
         })?;
-        writeln!(checkpoint, "{}", serialized).map_err(AppError::Io)?;
+        ckpt_buf.push(b'\n');
+        if ckpt_buf.len() >= CHECKPOINT_IO_BUFFER_BYTES {
+            checkpoint_raw.write_all(&ckpt_buf).map_err(AppError::Io)?;
+            ckpt_buf.clear();
+        }
+        if log_buf.len() >= CHECKPOINT_IO_BUFFER_BYTES {
+            log_raw.write_all(&log_buf).map_err(AppError::Io)?;
+            log_buf.clear();
+        }
     }
 
+    if !log_buf.is_empty() {
+        log_raw.write_all(&log_buf).map_err(AppError::Io)?;
+    }
+    if !ckpt_buf.is_empty() {
+        checkpoint_raw.write_all(&ckpt_buf).map_err(AppError::Io)?;
+    }
+    Ok(())
+}
+
+/// Append an owned batch of log+result+channel-log entries in place, avoiding
+/// per-entry deep clones and unbuffered write syscalls.
+pub fn write_entries_with_channel_logs_owned(
+    log_file: &str,
+    checkpoint_file: &str,
+    entries: Vec<CheckpointWriteEntryWithLog>,
+) -> Result<(), AppError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    let mut log_raw = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file)
+        .map_err(AppError::Io)?;
+    let mut checkpoint_raw = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(checkpoint_file)
+        .map_err(AppError::Io)?;
+    let mut log_buf = Vec::<u8>::with_capacity(entries.len().saturating_mul(128).min(64 * 1024));
+    let mut ckpt_buf = Vec::<u8>::with_capacity(entries.len().saturating_mul(4096).min(512 * 1024));
+
+    for mut entry in entries {
+        let (primary_raw, primary_sanitized) = sanitize_result_in_place(&mut entry.result);
+        write_sanitized_log_entry(
+            &mut log_buf,
+            &entry.log_entry,
+            Some((&primary_raw, &primary_sanitized)),
+        )
+        .map_err(AppError::Io)?;
+        sanitize_channel_log_in_place(&mut entry.channel_log, &primary_raw, &primary_sanitized);
+        let persisted = PersistedCheckpointEntry {
+            result: entry.result,
+            channel_log: Some(entry.channel_log),
+        };
+        serde_json::to_writer(&mut ckpt_buf, &persisted).map_err(|error| {
+            AppError::Parse(format!("Failed to serialize checkpoint result: {}", error))
+        })?;
+        ckpt_buf.push(b'\n');
+        if ckpt_buf.len() >= CHECKPOINT_IO_BUFFER_BYTES {
+            checkpoint_raw.write_all(&ckpt_buf).map_err(AppError::Io)?;
+            ckpt_buf.clear();
+        }
+        if log_buf.len() >= CHECKPOINT_IO_BUFFER_BYTES {
+            log_raw.write_all(&log_buf).map_err(AppError::Io)?;
+            log_buf.clear();
+        }
+    }
+
+    if !log_buf.is_empty() {
+        log_raw.write_all(&log_buf).map_err(AppError::Io)?;
+    }
+    if !ckpt_buf.is_empty() {
+        checkpoint_raw.write_all(&ckpt_buf).map_err(AppError::Io)?;
+    }
     Ok(())
 }
 
@@ -473,32 +838,58 @@ pub fn write_entries_with_channel_logs(
     checkpoint_file: &str,
     entries: &[CheckpointWriteEntryWithLog],
 ) -> Result<(), AppError> {
-    use std::io::Write;
-
     if entries.is_empty() {
         return Ok(());
     }
 
-    let mut log = std::fs::OpenOptions::new()
+    let mut log_raw = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_file)
         .map_err(AppError::Io)?;
-    let mut checkpoint = std::fs::OpenOptions::new()
+    let mut checkpoint_raw = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(checkpoint_file)
         .map_err(AppError::Io)?;
+    let mut log_buf = Vec::<u8>::with_capacity(entries.len().saturating_mul(128).min(64 * 1024));
+    let mut ckpt_buf = Vec::<u8>::with_capacity(entries.len().saturating_mul(4096).min(512 * 1024));
 
     for entry in entries {
-        writeln!(log, "{}", sanitize_log_entry(&entry.log_entry)).map_err(AppError::Io)?;
-        let serialized = serde_json::to_string(&sanitize_checkpoint_entry_for_persistence(entry))
-            .map_err(|error| {
+        let mut sanitized_result = entry.result.clone();
+        let (primary_raw, primary_sanitized) = sanitize_result_in_place(&mut sanitized_result);
+        write_sanitized_log_entry(
+            &mut log_buf,
+            &entry.log_entry,
+            Some((&primary_raw, &primary_sanitized)),
+        )
+        .map_err(AppError::Io)?;
+        let mut sanitized_log = entry.channel_log.clone();
+        sanitize_channel_log_in_place(&mut sanitized_log, &primary_raw, &primary_sanitized);
+        let persisted = PersistedCheckpointEntry {
+            result: sanitized_result,
+            channel_log: Some(sanitized_log),
+        };
+        serde_json::to_writer(&mut ckpt_buf, &persisted).map_err(|error| {
             AppError::Parse(format!("Failed to serialize checkpoint result: {}", error))
         })?;
-        writeln!(checkpoint, "{}", serialized).map_err(AppError::Io)?;
+        ckpt_buf.push(b'\n');
+        if ckpt_buf.len() >= CHECKPOINT_IO_BUFFER_BYTES {
+            checkpoint_raw.write_all(&ckpt_buf).map_err(AppError::Io)?;
+            ckpt_buf.clear();
+        }
+        if log_buf.len() >= CHECKPOINT_IO_BUFFER_BYTES {
+            log_raw.write_all(&log_buf).map_err(AppError::Io)?;
+            log_buf.clear();
+        }
     }
 
+    if !log_buf.is_empty() {
+        log_raw.write_all(&log_buf).map_err(AppError::Io)?;
+    }
+    if !ckpt_buf.is_empty() {
+        checkpoint_raw.write_all(&ckpt_buf).map_err(AppError::Io)?;
+    }
     Ok(())
 }
 
@@ -844,6 +1235,86 @@ mod tests {
             "#EXTINF:-1 catchup-source=\"?token=REDACTED&start=REDACTED\",Secret"
         );
 
+        let _ = std::fs::remove_file(&checkpoint_file);
+    }
+
+    #[test]
+    fn owned_write_and_streaming_load_handle_legacy_duplicates_and_parallel_path() {
+        let log_file = temp_file("resume-owned-log");
+        let checkpoint_file = temp_file("resume-owned-ckpt");
+
+        let mut secret_res = make_result(2, "Two", ChannelStatus::Dead);
+        secret_res.url = "https://user:pass@example.invalid/live/2.ts?token=secret2".to_string();
+        let secret_log = ChannelDebugLog {
+            channel_index: 2,
+            channel_name: "Two".to_string(),
+            channel_url: secret_res.url.clone(),
+            redirect_chain: vec![secret_res.url.clone()],
+            final_verdict: "Dead".to_string(),
+            ..ChannelDebugLog::default()
+        };
+
+        let updated_res = make_result(2, "Two", ChannelStatus::Alive);
+        let updated_log = ChannelDebugLog {
+            channel_index: 2,
+            channel_name: "Two".to_string(),
+            channel_url: updated_res.url.clone(),
+            final_verdict: "Alive".to_string(),
+            ..ChannelDebugLog::default()
+        };
+
+        write_entries_with_channel_logs_owned(
+            &log_file,
+            &checkpoint_file,
+            vec![
+                CheckpointWriteEntryWithLog {
+                    log_entry: format!("3 - Two {}", secret_res.url),
+                    result: secret_res,
+                    channel_log: secret_log,
+                },
+                CheckpointWriteEntryWithLog {
+                    log_entry: format!("3 - Two {}", updated_res.url),
+                    result: updated_res,
+                    channel_log: updated_log,
+                },
+            ],
+        )
+        .expect("owned batch write should succeed");
+
+        // Append a legacy raw ChannelResult JSON line (index 0) and a malformed line.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&checkpoint_file)
+                .expect("open checkpoint for append");
+            let legacy = make_result(0, "Legacy Zero", ChannelStatus::Alive);
+            writeln!(f, "{}", serde_json::to_string(&legacy).unwrap()).unwrap();
+            writeln!(f, "{{malformed json line").unwrap();
+        }
+
+        let persisted = std::fs::read_to_string(&checkpoint_file).unwrap();
+        assert!(!persisted.contains("secret2"));
+        assert!(!persisted.contains("user:pass@"));
+
+        let seq_loaded = load_checkpoint_entries(&checkpoint_file);
+        assert_eq!(seq_loaded.len(), 2);
+        assert_eq!(seq_loaded[0].result.index, 0);
+        assert_eq!(seq_loaded[0].result.name, "Legacy Zero");
+        assert!(seq_loaded[0].channel_log.is_some());
+        assert_eq!(seq_loaded[1].result.index, 2);
+        assert_eq!(seq_loaded[1].result.status, ChannelStatus::Alive);
+
+        // Verify the parallel reader produces identical ordered results.
+        let file = std::fs::File::open(&checkpoint_file).unwrap();
+        let par_loaded = load_checkpoint_entries_parallel(file, &checkpoint_file, 2);
+        assert_eq!(par_loaded.len(), seq_loaded.len());
+        for (a, b) in par_loaded.iter().zip(seq_loaded.iter()) {
+            assert_eq!(a.result.index, b.result.index);
+            assert_eq!(a.result.status, b.result.status);
+            assert_eq!(a.result.name, b.result.name);
+        }
+
+        let _ = std::fs::remove_file(&log_file);
         let _ = std::fs::remove_file(&checkpoint_file);
     }
 }
