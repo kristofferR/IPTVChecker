@@ -21,7 +21,7 @@ const FFPROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const FFMPEG_BITRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Time allowed for ffmpeg to connect and start reading before a sample
 /// clip's own duration begins to count against the capture timeout.
-const SAMPLE_CLIP_OPEN_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const SAMPLE_CLIP_OPEN_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 const SAMPLE_CLIP_REMUX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// A capture holding only PAT/PMT tables is a few hundred bytes; anything
 /// below this carries no meaningful media.
@@ -106,6 +106,16 @@ static FFPROBE_PATH: OnceLock<String> = OnceLock::new();
 /// Cached ffmpeg/ffprobe availability — checked once per session.
 static FFTOOLS_AVAILABLE: OnceLock<(bool, bool)> = OnceLock::new();
 
+/// Native target-suffixed sidecar filename for the current platform/arch.
+pub fn sidecar_binary_name(name: &str) -> String {
+    let ext = if cfg!(target_os = "windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    format!("{name}-{TARGET_TRIPLE}{ext}")
+}
+
 fn binary_candidate_names(name: &str, ext: &str) -> [String; 2] {
     [
         format!("{name}-{TARGET_TRIPLE}{ext}"),
@@ -156,7 +166,7 @@ fn resolve_bundled_binary(host: &dyn Host, candidates: &[String]) -> Option<Stri
 /// Resolve the path to an executable, preferring bundled sidecar binaries over
 /// the system PATH so debug and production use the same ffmpeg build. Results
 /// are cached per binary name for the session.
-pub(crate) fn resolve_binary(host: &dyn Host, name: &str) -> String {
+pub fn resolve_binary(host: &dyn Host, name: &str) -> String {
     let cache = match name {
         "ffmpeg" => Some(&FFMPEG_PATH),
         "ffprobe" => Some(&FFPROBE_PATH),
@@ -214,6 +224,19 @@ const SYSTEM_CA_BUNDLES: &[&str] = &[
     "/etc/ssl/ca-bundle.pem",             // openSUSE
 ];
 
+#[cfg(unix)]
+static RESOLVED_SYSTEM_CA_BUNDLE: OnceLock<Option<&'static str>> = OnceLock::new();
+
+#[cfg(unix)]
+fn resolve_system_ca_bundle() -> Option<&'static str> {
+    *RESOLVED_SYSTEM_CA_BUNDLE.get_or_init(|| {
+        SYSTEM_CA_BUNDLES
+            .iter()
+            .copied()
+            .find(|path| Path::new(path).is_file())
+    })
+}
+
 /// Prepares an ffmpeg/ffprobe spawn: no console window on Windows, and a
 /// system CA bundle on Unix unless the user set `SSL_CERT_FILE` themselves.
 pub(crate) fn configure_background_process(_command: &mut tokio::process::Command) {
@@ -225,9 +248,7 @@ pub(crate) fn configure_background_process(_command: &mut tokio::process::Comman
     }
     #[cfg(unix)]
     if std::env::var_os("SSL_CERT_FILE").is_none()
-        && let Some(bundle) = SYSTEM_CA_BUNDLES
-            .iter()
-            .find(|path| Path::new(path).is_file())
+        && let Some(bundle) = resolve_system_ca_bundle()
     {
         _command.env("SSL_CERT_FILE", bundle);
     }
@@ -390,11 +411,20 @@ pub(crate) fn sanitize_ffmpeg_stderr_line(line: &str) -> String {
         }
         return "Input #<REDACTED> from '<REDACTED_URL>'".to_string();
     }
+    if !trimmed.contains("://") {
+        return trimmed.to_string();
+    }
     FFMPEG_URL_RE
         .replace_all(trimmed, |captures: &regex::Captures<'_>| {
             redact_url(&captures[0])
         })
         .into_owned()
+}
+
+fn ends_with_ascii_ignore_case(haystack: &str, suffix: &str) -> bool {
+    haystack.len() >= suffix.len()
+        && haystack.as_bytes()[haystack.len() - suffix.len()..]
+            .eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 fn should_route_tool_through_stream_proxy(url: &str) -> bool {
@@ -405,35 +435,41 @@ fn should_route_tool_through_stream_proxy(url: &str) -> bool {
         return false;
     }
 
-    let path = parsed.path().to_ascii_lowercase();
+    let path = parsed.path();
     [
         ".ts", ".m2ts", ".mts", ".mp4", ".m4s", ".mov", ".mkv", ".avi", ".mpeg", ".mpg",
     ]
     .iter()
-    .any(|suffix| path.ends_with(suffix))
+    .any(|suffix| ends_with_ascii_ignore_case(path, suffix))
 }
 
+fn resolve_proxy_upstream_source_url<'a>(
+    url: &'a str,
+    route_hint_url: Option<&'a str>,
+) -> Option<&'a str> {
+    if should_route_tool_through_stream_proxy(url) {
+        return Some(url);
+    }
+    if let Some(hint) = route_hint_url
+        && hint != url
+        && should_route_tool_through_stream_proxy(hint)
+    {
+        return Some(hint);
+    }
+    None
+}
+
+#[cfg(test)]
 fn should_route_tool_through_stream_proxy_with_hint(
     url: &str,
     route_hint_url: Option<&str>,
 ) -> bool {
-    should_route_tool_through_stream_proxy(url)
-        || route_hint_url
-            .map(should_route_tool_through_stream_proxy)
-            .unwrap_or(false)
+    resolve_proxy_upstream_source_url(url, route_hint_url).is_some()
 }
 
+#[cfg(test)]
 fn proxy_upstream_source_url<'a>(url: &'a str, route_hint_url: Option<&'a str>) -> &'a str {
-    if should_route_tool_through_stream_proxy(url) {
-        url
-    } else if route_hint_url
-        .map(should_route_tool_through_stream_proxy)
-        .unwrap_or(false)
-    {
-        route_hint_url.unwrap_or(url)
-    } else {
-        url
-    }
+    resolve_proxy_upstream_source_url(url, route_hint_url).unwrap_or(url)
 }
 
 async fn prepare_stream_tool_url(
@@ -441,38 +477,41 @@ async fn prepare_stream_tool_url(
     url: &str,
     route_hint_url: Option<&str>,
 ) -> String {
-    if !should_route_tool_through_stream_proxy_with_hint(url, route_hint_url) {
+    let Some(proxy_source_url) = resolve_proxy_upstream_source_url(url, route_hint_url) else {
         return url.to_string();
-    }
+    };
 
-    let proxy_source_url = proxy_upstream_source_url(url, route_hint_url);
     let port = crate::engine::stream_proxy::ensure_streaming_proxy_port(host).await;
     if port == 0 {
-        log::debug!(
-            "Streaming proxy unavailable for ffmpeg/ffprobe input, using raw URL: {}",
-            redact_url(url)
-        );
+        if log::log_enabled!(log::Level::Debug) {
+            log::debug!(
+                "Streaming proxy unavailable for ffmpeg/ffprobe input, using raw URL: {}",
+                redact_url(url)
+            );
+        }
         return url.to_string();
     }
 
     let proxied = crate::engine::stream_proxy::build_streaming_proxy_url(port, proxy_source_url);
-    let routing_detail = format!(
-        "{}{}",
-        if proxy_source_url != url {
-            format!(" (resolved url: {})", redact_url(url))
-        } else {
-            String::new()
-        },
-        route_hint_url
-            .filter(|hint| *hint != proxy_source_url && *hint != url)
-            .map(|hint| format!(" (hint: {})", redact_url(hint)))
-            .unwrap_or_default()
-    );
-    log::debug!(
-        "Routing ffmpeg/ffprobe input via localhost proxy: {}{}",
-        redact_url(proxy_source_url),
-        routing_detail
-    );
+    if log::log_enabled!(log::Level::Debug) {
+        let routing_detail = format!(
+            "{}{}",
+            if proxy_source_url != url {
+                format!(" (resolved url: {})", redact_url(url))
+            } else {
+                String::new()
+            },
+            route_hint_url
+                .filter(|hint| *hint != proxy_source_url && *hint != url)
+                .map(|hint| format!(" (hint: {})", redact_url(hint)))
+                .unwrap_or_default()
+        );
+        log::debug!(
+            "Routing ffmpeg/ffprobe input via localhost proxy: {}{}",
+            redact_url(proxy_source_url),
+            routing_detail
+        );
+    }
     proxied
 }
 
@@ -643,7 +682,7 @@ pub fn build_screenshot_file_name(channel_index: usize, channel_name: &str) -> S
 }
 
 /// File name base for a media stem, before any collision suffix.
-fn output_base(stem: &str) -> String {
+pub(crate) fn output_base(stem: &str) -> String {
     let base = trim_windows_unsafe_edges(&truncate_stem(
         &sanitize_screenshot_stem(stem),
         MAX_SCREENSHOT_STEM_LEN,
@@ -656,16 +695,131 @@ fn output_base(stem: &str) -> String {
 }
 
 /// `base-N`, with `base` shortened so the result stays within the length cap.
-fn suffixed_output_base(base: &str, n: usize) -> String {
-    let suffix = format!("-{n}");
-    let max_base_len = MAX_SCREENSHOT_STEM_LEN.saturating_sub(suffix.chars().count());
+fn suffixed_output_prefix(base: &str, digits_len: usize) -> String {
+    let max_base_len = MAX_SCREENSHOT_STEM_LEN.saturating_sub(1 + digits_len);
     let mut truncated_base = trim_windows_unsafe_edges(&truncate_stem(base, max_base_len));
     if truncated_base.is_empty() {
         truncated_base = FALLBACK_SCREENSHOT_STEM.to_string();
     }
-    format!("{truncated_base}{suffix}")
+    truncated_base
 }
 
+fn suffixed_output_base(base: &str, n: usize) -> String {
+    let suffix = format!("-{n}");
+    let prefix = suffixed_output_prefix(base, suffix.len() - 1);
+    format!("{prefix}{suffix}")
+}
+
+/// Distinct prefix keys under which `base-N` (`2..=9999`) collision variants
+/// are indexed when `base` is long enough to be shortened for a suffix.
+pub(crate) fn output_collision_prefixes(base: &str) -> Vec<String> {
+    let base_chars = base.chars().count();
+    let mut prefixes = Vec::new();
+    for digits_len in 1..=4usize {
+        if base_chars + 1 + digits_len > MAX_SCREENSHOT_STEM_LEN {
+            let prefix = suffixed_output_prefix(base, digits_len);
+            if prefix != base && !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
+            }
+        }
+    }
+    prefixes
+}
+
+static OUTPUT_RESERVATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Exclusively reserved output destination created atomically via `create_new`
+/// so concurrent scans/windows writing into the same directory never pick or
+/// overwrite each other's screenshot or sample clip. Removes the placeholder
+/// on drop unless [`Self::keep`] is called after validation succeeds.
+struct ReservedOutputPath {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl ReservedOutputPath {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn has_written_output(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for ReservedOutputPath {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn try_reserve_output_path(candidate: &Path) -> Result<bool, std::io::Error> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
+    {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn reserve_unique_output_path(
+    output_dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> std::io::Result<ReservedOutputPath> {
+    let base = output_base(stem);
+    let initial = output_dir.join(format!("{base}.{ext}"));
+    if try_reserve_output_path(&initial)? {
+        return Ok(ReservedOutputPath {
+            path: initial,
+            keep: false,
+        });
+    }
+
+    for n in 2..=9_999usize {
+        let candidate = output_dir.join(format!("{}.{ext}", suffixed_output_base(&base, n)));
+        if try_reserve_output_path(&candidate)? {
+            return Ok(ReservedOutputPath {
+                path: candidate,
+                keep: false,
+            });
+        }
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = OUTPUT_RESERVATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = output_dir.join(format!("{base}-{ts}-{pid}-{seq}.{ext}"));
+        if try_reserve_output_path(&candidate)? {
+            return Ok(ReservedOutputPath {
+                path: candidate,
+                keep: false,
+            });
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "No unused capture output path is available",
+    ))
+}
+
+#[cfg(test)]
 fn unique_screenshot_output_path(output_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let base = output_base(stem);
     let initial = output_dir.join(format!("{base}.{ext}"));
@@ -687,18 +841,42 @@ fn unique_screenshot_output_path(output_dir: &Path, stem: &str, ext: &str) -> Pa
     output_dir.join(format!("{base}-{ts}.{ext}"))
 }
 
-/// Whether `file_stem` is a name [`unique_screenshot_output_path`] gives
-/// `stem`: the base itself or a `-N` collision variant, including the
-/// shortened base long names get.
-pub(crate) fn is_output_name_for_stem(file_stem: &str, stem: &str) -> bool {
-    let base = output_base(stem);
+/// Whether `file_stem` matches a precomputed [`output_base`] (`base` or
+/// `base-N` for `2..=9999`, including shortened long bases).
+pub(crate) fn is_output_name_for_base(file_stem: &str, base: &str) -> bool {
     if file_stem == base {
         return true;
     }
-    file_stem
-        .rsplit_once('-')
-        .and_then(|(_, digits)| digits.parse::<usize>().ok())
-        .is_some_and(|n| (2..=9_999).contains(&n) && file_stem == suffixed_output_base(&base, n))
+    let Some((prefix, digits)) = file_stem.rsplit_once('-') else {
+        return false;
+    };
+    if digits.is_empty()
+        || digits.len() > 4
+        || digits.as_bytes()[0] == b'0'
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(n) = digits.parse::<usize>() else {
+        return false;
+    };
+    if !(2..=9_999).contains(&n) {
+        return false;
+    }
+    let base_chars = base.chars().count();
+    if base_chars + 1 + digits.len() <= MAX_SCREENSHOT_STEM_LEN {
+        return prefix == base;
+    }
+    file_stem == suffixed_output_base(base, n)
+}
+
+/// Whether `file_stem` is a name [`unique_screenshot_output_path`] gives
+/// `stem`: the base itself or a `-N` collision variant, including the
+/// shortened base long names get.
+#[cfg(all(test, unix))]
+pub(crate) fn is_output_name_for_stem(file_stem: &str, stem: &str) -> bool {
+    let base = output_base(stem);
+    is_output_name_for_base(file_stem, &base)
 }
 
 fn screenshot_header_is_valid(format: ScreenshotFormat, header: &[u8]) -> bool {
@@ -758,13 +936,15 @@ fn append_screenshot_output_args<'a>(
 }
 
 /// Run an ffmpeg/ffprobe command via resolved binary path with cancellation
-/// and optional timeout handling.
+/// and optional timeout handling. When `capture_stdout` is false, stdout is
+/// connected to null and no stdout reader task is spawned.
 async fn run_resolved_tool_command(
     resolved_bin: String,
     name: &str,
     args: &[&str],
     cancel: &CancellationToken,
     timeout: Option<std::time::Duration>,
+    capture_stdout: bool,
 ) -> Result<ToolCommandOutput, AppError> {
     if cancel.is_cancelled() {
         return Err(AppError::Cancelled);
@@ -775,7 +955,12 @@ async fn run_resolved_tool_command(
 
     let mut child = command
         .args(args)
-        .stdout(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
+        .stdout(if capture_stdout {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stderr(std::process::Stdio::piped())
         // Insurance beyond token-driven graceful_kill: if the enclosing
         // future is dropped (task aborted, runtime shutdown, app exit), the
@@ -789,32 +974,24 @@ async fn run_resolved_tool_command(
 
     // Take pipes and spawn concurrent readers BEFORE waiting on the child.
     // This prevents deadlocks when output exceeds the OS pipe buffer (~64KB).
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_reader = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf).await;
-        }
-        buf
+            buf
+        })
     });
-    let stderr_reader = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let stderr_reader = spawn_stderr_tail_reader(child.stderr.take());
 
     let status = if let Some(timeout_duration) = timeout {
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stdout_reader.abort();
+                if let Some(reader) = stdout_reader {
+                    reader.abort();
+                }
                 stderr_reader.abort();
                 return Err(AppError::Cancelled);
             }
@@ -822,7 +999,9 @@ async fn run_resolved_tool_command(
                 graceful_kill(&mut child, GRACEFUL_KILL_TIMEOUT).await;
 
                 let stderr_buf = stderr_reader.await.unwrap_or_default();
-                stdout_reader.abort();
+                if let Some(reader) = stdout_reader {
+                    reader.abort();
+                }
 
                 let stderr = String::from_utf8_lossy(&stderr_buf).to_string();
                 return Err(AppError::Other(format!(
@@ -842,7 +1021,9 @@ async fn run_resolved_tool_command(
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stdout_reader.abort();
+                if let Some(reader) = stdout_reader {
+                    reader.abort();
+                }
                 stderr_reader.abort();
                 return Err(AppError::Cancelled);
             }
@@ -853,7 +1034,10 @@ async fn run_resolved_tool_command(
     };
 
     // Collect pipe output — completes quickly since child already exited.
-    let stdout_buf = stdout_reader.await.unwrap_or_default();
+    let stdout_buf = match stdout_reader {
+        Some(reader) => reader.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let stderr_buf = stderr_reader.await.unwrap_or_default();
 
     Ok(ToolCommandOutput {
@@ -871,9 +1055,10 @@ async fn run_tool_command_with_output(
     args: &[&str],
     cancel: &CancellationToken,
     timeout: Option<std::time::Duration>,
+    capture_stdout: bool,
 ) -> Result<ToolCommandOutput, AppError> {
     let resolved_bin = resolve_binary(host, name);
-    run_resolved_tool_command(resolved_bin, name, args, cancel, timeout).await
+    run_resolved_tool_command(resolved_bin, name, args, cancel, timeout, capture_stdout).await
 }
 
 async fn run_tool_command(
@@ -883,7 +1068,7 @@ async fn run_tool_command(
     cancel: &CancellationToken,
     timeout: Option<std::time::Duration>,
 ) -> Result<(String, String), AppError> {
-    let output = run_tool_command_with_output(host, name, args, cancel, timeout).await?;
+    let output = run_tool_command_with_output(host, name, args, cancel, timeout, true).await?;
 
     if !output.success {
         return Err(AppError::Other(format!(
@@ -907,10 +1092,27 @@ pub async fn check_availability(host: &dyn Host) -> (bool, bool) {
     let no_cancel = CancellationToken::new();
     let version_timeout = Some(std::time::Duration::from_secs(5));
     let (ffmpeg_result, ffprobe_result) = tokio::join!(
-        run_tool_command(host, "ffmpeg", &["-version"], &no_cancel, version_timeout),
-        run_tool_command(host, "ffprobe", &["-version"], &no_cancel, version_timeout),
+        run_tool_command_with_output(
+            host,
+            "ffmpeg",
+            &["-version"],
+            &no_cancel,
+            version_timeout,
+            false
+        ),
+        run_tool_command_with_output(
+            host,
+            "ffprobe",
+            &["-version"],
+            &no_cancel,
+            version_timeout,
+            false
+        ),
     );
-    let result = (ffmpeg_result.is_ok(), ffprobe_result.is_ok());
+    let result = (
+        ffmpeg_result.is_ok_and(|out| out.success),
+        ffprobe_result.is_ok_and(|out| out.success),
+    );
     log::debug!(
         "ffmpeg available: {}, ffprobe available: {}",
         result.0,
@@ -1373,14 +1575,24 @@ async fn capture_screenshot_with_format_using_binary(
     format: ScreenshotFormat,
     cancel: &CancellationToken,
 ) -> Result<String, AppError> {
-    let output_path =
-        unique_screenshot_output_path(Path::new(output_dir), file_name, format.extension());
-    let output_str = output_path.to_string_lossy().to_string();
+    let mut reserved_output =
+        reserve_unique_output_path(Path::new(output_dir), file_name, format.extension()).map_err(
+            |error| AppError::Other(format!("Failed to reserve screenshot output: {error}")),
+        )?;
+    let output_str = reserved_output.path().to_string_lossy().to_string();
     let timeout_duration = std::time::Duration::from_secs(15);
 
     // Capture the first available frame — no seeking (-ss) since live IPTV
     // streams don't support it reliably and it causes hangs.
-    let mut args = vec!["-y", "-user_agent", user_agent, "-i", url];
+    let mut args = vec![
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-user_agent",
+        user_agent,
+        "-i",
+        url,
+    ];
     append_screenshot_output_args(&mut args, format, &output_str);
 
     let command_output = run_resolved_tool_command(
@@ -1389,13 +1601,12 @@ async fn capture_screenshot_with_format_using_binary(
         &args,
         cancel,
         Some(timeout_duration),
+        false,
     )
     .await?;
-    let stderr_summary = stderr_excerpt(&command_output.stderr);
 
-    if output_path.exists() {
-        if let Err(error) = validate_captured_screenshot(&output_path, format) {
-            let _ = std::fs::remove_file(&output_path);
+    if reserved_output.has_written_output() {
+        if let Err(error) = validate_captured_screenshot(reserved_output.path(), format) {
             log::warn!(
                 "Screenshot capture produced invalid output for {} - {}",
                 file_name,
@@ -1406,7 +1617,9 @@ async fn capture_screenshot_with_format_using_binary(
                 error
             )));
         }
+        reserved_output.keep();
         if !command_output.success {
+            let stderr_summary = stderr_excerpt(&command_output.stderr);
             log::warn!(
                 "Screenshot captured for {} despite ffmpeg exiting {} - {}",
                 file_name,
@@ -1427,6 +1640,7 @@ async fn capture_screenshot_with_format_using_binary(
         );
         Err(AppError::Other(reason))
     } else {
+        let stderr_summary = stderr_excerpt(&command_output.stderr);
         let reason = if stderr_summary == "no stderr output" {
             "output file missing".to_string()
         } else {
@@ -1582,11 +1796,11 @@ fn validate_sample_clip(path: &Path, format: SampleClipFormat) -> Result<(), Str
 /// which webviews can preview inline. Keeps the `.ts` when the remux fails.
 async fn finalize_sample_clip(
     resolved_bin: String,
-    ts_path: &Path,
+    mut ts_reserved: ReservedOutputPath,
     cancel: &CancellationToken,
 ) -> Result<SampleClip, AppError> {
+    let ts_path = ts_reserved.path();
     if let Err(error) = validate_sample_clip(ts_path, SampleClipFormat::Ts) {
-        let _ = std::fs::remove_file(ts_path);
         return Err(AppError::Other(format!("invalid sample clip - {}", error)));
     }
 
@@ -1595,10 +1809,28 @@ async fn finalize_sample_clip(
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_default();
-    let mp4_path = unique_screenshot_output_path(parent, &stem, SampleClipFormat::Mp4.extension());
     let ts_str = ts_path.to_string_lossy().to_string();
-    let mp4_str = mp4_path.to_string_lossy().to_string();
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let mut mp4_reserved =
+        match reserve_unique_output_path(parent, &stem, SampleClipFormat::Mp4.extension()) {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                log::debug!(
+                    "Sample clip MP4 reservation failed, keeping MPEG-TS ({})",
+                    error
+                );
+                ts_reserved.keep();
+                return Ok(SampleClip {
+                    path: ts_str,
+                    format: SampleClipFormat::Ts,
+                });
+            }
+        };
+    let mp4_str = mp4_reserved.path().to_string_lossy().to_string();
     let args = [
+        "-hide_banner",
         "-y",
         "-nostdin",
         "-v",
@@ -1622,16 +1854,15 @@ async fn finalize_sample_clip(
         &args,
         cancel,
         Some(SAMPLE_CLIP_REMUX_TIMEOUT),
+        false,
     )
     .await;
     let remux_error = match remux {
         Err(AppError::Cancelled) => {
-            let _ = std::fs::remove_file(&mp4_path);
-            let _ = std::fs::remove_file(ts_path);
             return Err(AppError::Cancelled);
         }
         Ok(output) if output.success => {
-            validate_sample_clip(&mp4_path, SampleClipFormat::Mp4).err()
+            validate_sample_clip(mp4_reserved.path(), SampleClipFormat::Mp4).err()
         }
         Ok(output) => Some(format_ffmpeg_exit_reason(output.exit_code, &output.stderr)),
         Err(error) => Some(error.to_string()),
@@ -1639,14 +1870,14 @@ async fn finalize_sample_clip(
 
     match remux_error {
         None => {
-            let _ = std::fs::remove_file(ts_path);
+            mp4_reserved.keep();
             Ok(SampleClip {
                 path: mp4_str,
                 format: SampleClipFormat::Mp4,
             })
         }
         Some(reason) => {
-            let _ = std::fs::remove_file(&mp4_path);
+            ts_reserved.keep();
             log::debug!("Sample clip MP4 remux failed, keeping MPEG-TS ({})", reason);
             Ok(SampleClip {
                 path: ts_str,
@@ -1665,14 +1896,15 @@ async fn capture_sample_clip_using_binary(
     duration_secs: u32,
     cancel: &CancellationToken,
 ) -> Result<SampleClip, AppError> {
-    let ts_path = unique_screenshot_output_path(
+    let ts_reserved = reserve_unique_output_path(
         Path::new(output_dir),
         file_name,
         SampleClipFormat::Ts.extension(),
-    );
-    let ts_str = ts_path.to_string_lossy().to_string();
+    )?;
+    let ts_str = ts_reserved.path().to_string_lossy().to_string();
     let duration = duration_secs.to_string();
     let mut args = vec![
+        "-hide_banner",
         "-y",
         "-nostdin",
         "-user_agent",
@@ -1692,13 +1924,11 @@ async fn capture_sample_clip_using_binary(
         &args,
         cancel,
         Some(std::time::Duration::from_secs(u64::from(duration_secs)) + SAMPLE_CLIP_OPEN_GRACE),
+        false,
     )
     .await
     {
-        Err(AppError::Cancelled) => {
-            let _ = std::fs::remove_file(&ts_path);
-            return Err(AppError::Cancelled);
-        }
+        Err(AppError::Cancelled) => return Err(AppError::Cancelled),
         Err(AppError::FfmpegNotAvailable) => return Err(AppError::FfmpegNotAvailable),
         Err(error) => Some(error.to_string()),
         Ok(output) if !output.success => {
@@ -1707,7 +1937,8 @@ async fn capture_sample_clip_using_binary(
         Ok(_) => None,
     };
 
-    match finalize_sample_clip(resolved_bin, &ts_path, cancel).await {
+    match finalize_sample_clip(resolved_bin, ts_reserved, cancel).await {
+        Ok(clip) => Ok(clip),
         Err(AppError::Other(reason)) => {
             let reason = capture_error.unwrap_or(reason);
             log::warn!("Sample clip capture failed for {} - {}", file_name, reason);
@@ -1854,6 +2085,8 @@ pub async fn profile_bitrate(
 
     let mut child = command
         .args([
+            "-hide_banner",
+            "-nostdin",
             "-v",
             "verbose",
             "-user_agent",
@@ -1868,6 +2101,7 @@ pub async fn profile_bitrate(
             "null",
             "-",
         ])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -1904,7 +2138,9 @@ pub async fn profile_bitrate(
     // Parse Statistics lines regardless of exit code (HLS opens many HTTP
     // connections, each printing its own "Statistics: N bytes read" line;
     // parse_bytes_read sums them and converts to kbps over the sample).
-    let Some(bitrate_kbps) = parse_bytes_read(&stderr, sample_secs) else {
+    let Some(bitrate_kbps) = parse_bytes_read(&stderr, sample_secs)
+        .filter(|_| !timed_out || profiling_window_elapsed(&stderr, sample_secs))
+    else {
         let tail: String = stderr
             .lines()
             .rev()
@@ -1917,7 +2153,7 @@ pub async fn profile_bitrate(
             .join(" | ");
         if timed_out {
             log::warn!(
-                "Bitrate profiling timed out after {:.0}s with no Statistics line. stderr tail: {tail}",
+                "Bitrate profiling timed out after {:.0}s without a complete sample. stderr tail: {tail}",
                 timeout_duration.as_secs_f64()
             );
             return Err(AppError::Other(format!(
@@ -1956,6 +2192,8 @@ pub struct CombinedDiagnostics {
     pub screenshot_error_reason: Option<String>,
     pub sample_clip: Option<SampleClip>,
     pub profiled_bitrate_kbps: Option<u64>,
+    /// The profiling window ended early. Callers may retry without artifacts.
+    pub bitrate_aborted_early: bool,
     /// The picture stayed still through the profiling sample.
     pub frozen_video: bool,
     pub diagnostics_output: String,
@@ -1991,61 +2229,68 @@ fn parse_ffmpeg_stderr(
     let mut format_bitrate_kbps: Option<u32> = None;
 
     for line in stderr.lines() {
-        // Video stream
-        if let Some(caps) = VIDEO_RE.captures(line) {
-            presence.has_video = true;
-            let codec = caps[1].to_string();
-
-            let (w, h) = RESOLUTION_RE
-                .captures(line)
-                .map(|c| {
-                    let w = c[1].parse::<u32>().ok();
-                    let h = c[2].parse::<u32>().ok();
-                    (w, h)
-                })
-                .unwrap_or((None, None));
-
-            let fps = FPS_RE
-                .captures(line)
-                .or_else(|| TBR_RE.captures(line))
-                .and_then(|c| c[1].parse::<f64>().ok())
-                .map(|f| f.round() as u32)
-                .filter(|&f| f > 0 && f <= 240);
-
-            let pixels = w.unwrap_or(0) as u64 * h.unwrap_or(0) as u64;
-            let hdr_format = detect_hdr_format_from_ffmpeg_line(line);
-            let is_better = match &best_video {
-                Some((_, _, _, _, prev_px, _)) => pixels > *prev_px,
-                None => true,
-            };
-            if is_better {
-                best_video = Some((codec, w, h, fps, pixels, hdr_format));
-            }
-
-            continue;
-        }
-
-        // Audio stream (take first)
-        if audio_info.is_none() {
-            if let Some(caps) = AUDIO_RE.captures(line) {
-                presence.has_audio = true;
+        if line.contains("Stream #") {
+            // Video stream
+            if line.contains("Video:")
+                && let Some(caps) = VIDEO_RE.captures(line)
+            {
+                presence.has_video = true;
                 let codec = caps[1].to_string();
-                let bitrate_kbps = AUDIO_BITRATE_RE
+
+                let (w, h) = RESOLUTION_RE
                     .captures(line)
-                    .and_then(|c| c[1].parse::<u32>().ok());
-                let channel_layout = AUDIO_LAYOUT_RE
+                    .map(|c| {
+                        let w = c[1].parse::<u32>().ok();
+                        let h = c[2].parse::<u32>().ok();
+                        (w, h)
+                    })
+                    .unwrap_or((None, None));
+
+                let fps = FPS_RE
                     .captures(line)
-                    .and_then(|captures| captures.get(1))
-                    .and_then(|value| normalize_audio_channel_layout(value.as_str(), None));
-                audio_info = Some(AudioInfo {
-                    codec: normalize_codec_name(&codec),
-                    bitrate_kbps,
-                    channel_layout,
-                });
+                    .or_else(|| TBR_RE.captures(line))
+                    .and_then(|c| c[1].parse::<f64>().ok())
+                    .map(|f| f.round() as u32)
+                    .filter(|&f| f > 0 && f <= 240);
+
+                let pixels = w.unwrap_or(0) as u64 * h.unwrap_or(0) as u64;
+                let hdr_format = detect_hdr_format_from_ffmpeg_line(line);
+                let is_better = match &best_video {
+                    Some((_, _, _, _, prev_px, _)) => pixels > *prev_px,
+                    None => true,
+                };
+                if is_better {
+                    best_video = Some((codec, w, h, fps, pixels, hdr_format));
+                }
+
                 continue;
             }
-        } else if line.contains("Audio:") && line.contains("Stream #") {
-            presence.has_audio = true;
+
+            // Audio stream (take first)
+            if audio_info.is_none() {
+                if line.contains("Audio:")
+                    && let Some(caps) = AUDIO_RE.captures(line)
+                {
+                    presence.has_audio = true;
+                    let codec = caps[1].to_string();
+                    let bitrate_kbps = AUDIO_BITRATE_RE
+                        .captures(line)
+                        .and_then(|c| c[1].parse::<u32>().ok());
+                    let channel_layout = AUDIO_LAYOUT_RE
+                        .captures(line)
+                        .and_then(|captures| captures.get(1))
+                        .and_then(|value| normalize_audio_channel_layout(value.as_str(), None));
+                    audio_info = Some(AudioInfo {
+                        codec: normalize_codec_name(&codec),
+                        bitrate_kbps,
+                        channel_layout,
+                    });
+                    continue;
+                }
+            } else if line.contains("Audio:") {
+                presence.has_audio = true;
+            }
+            continue;
         }
 
         // Format-level bitrate from Duration line
@@ -2171,38 +2416,63 @@ async fn run_combined_diagnostics_using_binary(
     };
     let sample_secs_str = sample_secs.to_string();
     let freeze_filter = freeze_detect_filter(sample_secs);
+    let sample_clip_reserved = sample_clip_secs.and_then(|_| {
+        match reserve_unique_output_path(
+            Path::new(output_dir),
+            file_name,
+            SampleClipFormat::Ts.extension(),
+        ) {
+            Ok(reserved) => Some(reserved),
+            Err(error) => {
+                log::debug!(
+                    "Combined diagnostics: sample clip reservation failed ({})",
+                    error
+                );
+                None
+            }
+        }
+    });
+    // Failed reservations do not contribute an output or a profiling duration.
+    let sample_clip_secs = sample_clip_reserved.as_ref().and(sample_clip_secs);
     let clip_secs_str = sample_clip_secs.map(|secs| secs.to_string());
     if let Some(secs) = sample_clip_secs {
         timeout_duration = timeout_duration
             .max(std::time::Duration::from_secs(u64::from(secs)) + SAMPLE_CLIP_OPEN_GRACE);
     }
-    let sample_clip_path = sample_clip_secs.map(|_| {
-        unique_screenshot_output_path(
-            Path::new(output_dir),
-            file_name,
-            SampleClipFormat::Ts.extension(),
-        )
-    });
-    let sample_clip_str = sample_clip_path
+    let sample_clip_str = sample_clip_reserved
         .as_ref()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|reserved| reserved.path().to_string_lossy().to_string());
 
-    // Build screenshot output path
-    let screenshot_path = if want_screenshot {
-        Some(unique_screenshot_output_path(
+    // A failed artifact reservation must not expose an unowned path to ffmpeg.
+    let (mut screenshot_reserved, screenshot_reservation_error) = if want_screenshot {
+        match reserve_unique_output_path(
             Path::new(output_dir),
             file_name,
             screenshot_format.extension(),
-        ))
+        ) {
+            Ok(reserved) => (Some(reserved), None),
+            Err(error) => (
+                None,
+                Some(format!("Failed to reserve screenshot output: {error}")),
+            ),
+        }
     } else {
-        None
+        (None, None)
     };
-    let screenshot_str = screenshot_path
+    let screenshot_str = screenshot_reserved
         .as_ref()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|reserved| reserved.path().to_string_lossy().to_string());
 
     // Build ffmpeg args
-    let mut args: Vec<&str> = vec!["-v", "verbose", "-user_agent", user_agent];
+    let mut args: Vec<&str> = vec![
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-v",
+        "verbose",
+        "-user_agent",
+        user_agent,
+    ];
     if sample_clip_secs.is_some() {
         args.extend_from_slice(&["-probesize", SAMPLE_CLIP_PROBESIZE]);
     }
@@ -2240,6 +2510,7 @@ async fn run_combined_diagnostics_using_binary(
 
     let mut child = command
         .args(&args)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -2260,9 +2531,6 @@ async fn run_combined_diagnostics_using_binary(
             let _ = child.kill().await;
             let _ = child.wait().await;
             stderr_reader.abort();
-            if let Some(path) = &sample_clip_path {
-                let _ = std::fs::remove_file(path);
-            }
             return Err(AppError::Cancelled);
         }
         _ = tokio::time::sleep(timeout_duration) => {
@@ -2278,7 +2546,7 @@ async fn run_combined_diagnostics_using_binary(
     let stderr_buf = stderr_reader.await.unwrap_or_default();
     let stderr = String::from_utf8_lossy(&stderr_buf);
     let stderr_has_output = !stderr.trim().is_empty();
-    let stderr_summary = stderr_excerpt(&stderr);
+    let mut cached_stderr_summary: Option<String> = None;
 
     // Parse stream metadata from verbose output
     let (track_presence, video_info, audio_info, format_bitrate_kbps) =
@@ -2291,21 +2559,46 @@ async fn run_combined_diagnostics_using_binary(
             timeout_duration.as_secs_f64()
         ))
     } else if stderr_has_output {
-        Some(stderr_summary.clone())
+        Some(
+            cached_stderr_summary
+                .get_or_insert_with(|| stderr_excerpt(&stderr))
+                .clone(),
+        )
     } else {
         Some("No decodable audio/video tracks reported by ffmpeg".to_string())
     };
 
-    // Parse bitrate from Statistics lines (if profiling)
-    let profiled_bitrate_kbps = if profile_bitrate {
-        // ffmpeg keeps reading input until the longest output finishes.
-        let read_secs = sample_secs.max(sample_clip_secs.map_or(0, u64::from));
+    // Parse bitrate from Statistics lines (if profiling). When an artifact
+    // output (screenshot or sample clip) aborts ffmpeg with a non-zero exit
+    // before the sample duration completes (e.g., audio-only stream failing
+    // screenshot init), ffmpeg still logs startup bytes read; discard those
+    // bogus partial stats and signal callers to fall back to standalone
+    // `profile_bitrate`.
+    let has_artifact_output = screenshot_reserved.is_some() || sample_clip_reserved.is_some();
+    // ffmpeg keeps reading input until the longest output finishes, so a
+    // combined run with a longer sample clip must complete that full window
+    // before we divide total bytes read by `read_secs`.
+    let read_secs = sample_secs.max(sample_clip_secs.map_or(0, u64::from));
+    let profiling_completed = !profile_bitrate
+        || profiling_completed_in_combined(
+            &stderr,
+            sample_secs,
+            read_secs,
+            timed_out,
+            exit_code,
+            has_artifact_output,
+        );
+    let bitrate_aborted_early = profile_bitrate && !profiling_completed;
+    let profiled_bitrate_kbps = if profile_bitrate && profiling_completed {
         let kbps = parse_bytes_read(&stderr, read_secs);
         if kbps.is_none() && !timed_out {
-            if is_stream_open_failure_reason(&stderr_summary) {
+            let summary = cached_stderr_summary
+                .get_or_insert_with(|| stderr_excerpt(&stderr))
+                .as_str();
+            if is_stream_open_failure_reason(summary) {
                 log::debug!(
                     "Combined diagnostics skipped bitrate profile after ffmpeg input failure ({})",
-                    stderr_summary
+                    summary
                 );
             } else {
                 log::warn!(
@@ -2327,11 +2620,14 @@ async fn run_combined_diagnostics_using_binary(
     } else {
         None
     };
-    let frozen_video = profile_bitrate && parse_frozen_video(&stderr);
+    let frozen_video = profile_bitrate && profiling_completed && parse_frozen_video(&stderr);
 
     // Validate screenshot
-    let (validated_screenshot, screenshot_error_reason) = if let Some(ref path) = screenshot_path {
-        if path.exists() {
+    let (validated_screenshot, screenshot_error_reason) = if let Some(ref mut reserved) =
+        screenshot_reserved
+    {
+        if reserved.has_written_output() {
+            let path = reserved.path();
             match validate_captured_screenshot(path, screenshot_format) {
                 Ok(()) => {
                     if let Some(code) = exit_code
@@ -2342,10 +2638,11 @@ async fn run_combined_diagnostics_using_binary(
                             code
                         );
                     }
-                    (Some(path.to_string_lossy().to_string()), None)
+                    let saved = path.to_string_lossy().to_string();
+                    reserved.keep();
+                    (Some(saved), None)
                 }
                 Err(error) => {
-                    let _ = std::fs::remove_file(path);
                     log::warn!("Combined diagnostics: invalid screenshot - {}", error);
                     (None, Some(format!("invalid screenshot output - {}", error)))
                 }
@@ -2372,27 +2669,30 @@ async fn run_combined_diagnostics_using_binary(
             (None, Some(reason))
         }
     } else {
-        (None, None)
+        (None, screenshot_reservation_error)
     };
 
-    let sample_clip = match sample_clip_path {
-        Some(path) => match finalize_sample_clip(resolved_bin.clone(), &path, cancel).await {
-            Ok(clip) => Some(clip),
-            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
-            Err(error) => {
-                log::debug!("Combined diagnostics: no sample clip ({})", error);
-                None
+    let sample_clip = match sample_clip_reserved {
+        Some(reserved) => {
+            match finalize_sample_clip(resolved_bin.clone(), reserved, cancel).await {
+                Ok(clip) => Some(clip),
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(error) => {
+                    log::debug!("Combined diagnostics: no sample clip ({})", error);
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
 
-    // Truncate stderr for debug log
+    // Truncate stderr for debug log: filter BEFORE sanitizing so URL regexes
+    // only run on the handful of retained lines rather than all verbose output.
     let diagnostics_output = {
         let relevant: String = stderr
             .lines()
-            .map(sanitize_ffmpeg_stderr_line)
-            .filter(|l| {
+            .filter(|raw| {
+                let l = strip_ffmpeg_log_prefix(raw);
                 l.contains("Stream #")
                     || l.contains("Duration:")
                     || l.contains("Input #")
@@ -2400,6 +2700,7 @@ async fn run_combined_diagnostics_using_binary(
                     || l.contains("Error")
             })
             .take(30)
+            .map(sanitize_ffmpeg_stderr_line)
             .collect::<Vec<_>>()
             .join("\n");
         if relevant.len() > MAX_FFPROBE_OUTPUT_CHARS {
@@ -2418,10 +2719,67 @@ async fn run_combined_diagnostics_using_binary(
         screenshot_error_reason,
         sample_clip,
         profiled_bitrate_kbps,
+        bitrate_aborted_early,
         frozen_video,
         diagnostics_output,
         input_error_reason,
     })
+}
+
+/// FFmpeg separates live status updates with carriage returns. Metadata can
+/// also contain `time=`, so only read the field from video or audio stats.
+fn parse_ffmpeg_progress_secs(stderr: &str) -> Option<f64> {
+    stderr
+        .split(['\r', '\n'])
+        .filter(|line| {
+            line.starts_with("frame=") || line.starts_with("size=") || line.starts_with("Lsize=")
+        })
+        .filter_map(|line| {
+            let (_, progress) = line.split_once(" time=")?;
+            let (time, stats) = progress.split_once(" bitrate=")?;
+            stats.split_once(" speed=")?;
+            parse_hms_duration_secs(time.trim())
+        })
+        .filter(|secs| *secs >= 0.0)
+        .reduce(f64::max)
+}
+
+fn parse_hms_duration_secs(token: &str) -> Option<f64> {
+    if token.starts_with('-') {
+        return None;
+    }
+    let mut parts = token.split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let mins: f64 = parts.next()?.parse().ok()?;
+    let secs: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !hours.is_finite() || !mins.is_finite() || !secs.is_finite() {
+        return None;
+    }
+    Some(hours * 3600.0 + mins * 60.0 + secs)
+}
+
+/// Verify that combined diagnostics actually finished its profiling window
+/// instead of exiting early due to a screenshot/sample-clip error or a short
+/// finite stream ending before an extended sample-clip window elapsed.
+fn profiling_completed_in_combined(
+    stderr: &str,
+    sample_secs: u64,
+    read_secs: u64,
+    timed_out: bool,
+    exit_code: Option<i32>,
+    has_artifact_output: bool,
+) -> bool {
+    // A timeout measures wall time, not media time. Even a stalled input
+    // can print byte statistics when ffmpeg shuts down.
+    if !timed_out && (!has_artifact_output || (exit_code == Some(0) && read_secs <= sample_secs)) {
+        return true;
+    }
+    profiling_window_elapsed(stderr, read_secs)
+}
+
+fn profiling_window_elapsed(stderr: &str, read_secs: u64) -> bool {
+    let min_expected = (read_secs as f64 - 0.5).max(1.0);
+    parse_ffmpeg_progress_secs(stderr).is_some_and(|secs| secs >= min_expected)
 }
 
 /// Check if `word` appears in `haystack` as a standalone word (surrounded by
@@ -2536,7 +2894,8 @@ pub fn check_label_mismatch(channel_name: &str, resolution: &str) -> Vec<String>
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
@@ -2561,7 +2920,6 @@ mod tests {
     #[cfg(unix)]
     use tokio_util::sync::CancellationToken;
 
-    #[cfg(unix)]
     fn temp_dir(prefix: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2842,6 +3200,7 @@ for arg in "$@"; do
       *.ts) {{ printf 'G'; head -c 9000 /dev/zero; }} > "$arg" ;;
       *.mp4) {mp4_behavior} ;;
       *.webp) printf 'RIFF\000\000\000\000WEBP' > "$arg" ;;
+      *.png) printf '\211PNG\r\n\032\n\000\000\000\rIHDR' > "$arg" ;;
     esac
   fi
   prev="$arg"
@@ -2930,6 +3289,147 @@ exit 0
         assert!(!test_dir.join("1-Channel.mp4").exists());
 
         std::fs::remove_dir_all(&test_dir).expect("temp dir should be removable");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sample_clip_keeps_ts_when_mp4_reservation_fails() {
+        let dir = temp_dir("iptv-checker-clip-reserve-error");
+        // Exercise Linux's 255-byte NAME_MAX below the 120-character stem cap.
+        // Character-count filesystems need not reject the longer extension.
+        let stem = "界".repeat(84);
+        let reserved = super::reserve_unique_output_path(&dir, &stem, "ts").unwrap();
+        let ts_path = reserved.path().to_path_buf();
+        let mut media = vec![0; 9001];
+        media[0] = b'G';
+        std::fs::write(&ts_path, &media).unwrap();
+        let binary = write_fake_media_ffmpeg(&dir, MP4_REMUX_OK);
+
+        let clip = super::finalize_sample_clip(binary.clone(), reserved, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(clip.format, SampleClipFormat::Ts);
+        assert_eq!(Path::new(&clip.path), ts_path);
+        assert_eq!(std::fs::read(&ts_path).unwrap(), media);
+        assert!(
+            !Path::new(&format!("{binary}.args")).exists(),
+            "unreserved MP4 is never passed to ffmpeg"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn webp_reservation_failure_allows_fresh_png_capture() {
+        let dir = temp_dir("iptv-checker-webp-reserve-error");
+        let stem = format!("{}aa", "界".repeat(83));
+        let binary = write_fake_media_ffmpeg(&dir, MP4_REMUX_OK);
+        let cancel = CancellationToken::new();
+        let error = capture_screenshot_with_format_using_binary(
+            binary.clone(),
+            "https://example.com/live.ts",
+            &dir.to_string_lossy(),
+            &stem,
+            "UnitTest",
+            ScreenshotFormat::Webp,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, AppError::Other(ref reason) if should_retry_screenshot_as_png(Some(reason))),
+            "reservation errors must reach the standalone PNG fallback"
+        );
+        assert!(!Path::new(&format!("{binary}.args")).exists());
+
+        let png = capture_screenshot_with_format_using_binary(
+            binary.clone(),
+            "https://example.com/live.ts",
+            &dir.to_string_lossy(),
+            &stem,
+            "UnitTest",
+            ScreenshotFormat::Png,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        validate_captured_screenshot(Path::new(&png), ScreenshotFormat::Png).unwrap();
+        let args = std::fs::read_to_string(format!("{binary}.args")).unwrap();
+        assert!(args.contains(&png));
+        assert!(!args.contains(".webp"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_reservations_never_reach_capture_output_arguments() {
+        let dir = temp_dir("iptv-checker-reserve-failure");
+        let blocked_dir = dir.join("existing-capture");
+        std::fs::write(&blocked_dir, b"previous capture").unwrap();
+        let output_dir = blocked_dir.to_string_lossy();
+        let binary = write_fake_media_ffmpeg(&dir, MP4_REMUX_OK);
+        let cancel = CancellationToken::new();
+        assert!(super::reserve_unique_output_path(&blocked_dir, "channel", "webp").is_err());
+        assert!(
+            capture_screenshot_with_format_using_binary(
+                binary.clone(),
+                "https://example.com/live.ts",
+                &output_dir,
+                "channel",
+                "UnitTest",
+                ScreenshotFormat::Webp,
+                &cancel,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            capture_sample_clip_using_binary(
+                binary.clone(),
+                "https://example.com/live.ts",
+                &output_dir,
+                "channel",
+                "UnitTest",
+                5,
+                &cancel,
+            )
+            .await
+            .is_err()
+        );
+        assert!(!Path::new(&format!("{binary}.args")).exists());
+
+        let diag = run_combined_diagnostics_using_binary(
+            binary.clone(),
+            "https://example.com/live.ts",
+            "UnitTest",
+            &output_dir,
+            "channel",
+            ScreenshotFormat::Webp,
+            true,
+            Some(5),
+            false,
+            15.0,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let args = std::fs::read_to_string(format!("{binary}.args")).unwrap();
+        assert!(
+            !args.contains(output_dir.as_ref()),
+            "failed paths never become outputs"
+        );
+        assert!(args.contains("-frames:v 1 -f null -"));
+        assert!(diag.track_presence.has_video, "metadata remains available");
+        assert!(diag.sample_clip.is_none());
+        assert!(diag.screenshot_path.is_none());
+        assert!(
+            diag.screenshot_error_reason
+                .unwrap()
+                .contains("reserve screenshot")
+        );
+        assert_eq!(std::fs::read(&blocked_dir).unwrap(), b"previous capture");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -3397,5 +3897,161 @@ Exiting with exit code -1482175992
             ),
             "http://185.245.2.107/live/user/pass/483974.ts"
         );
+    }
+
+    #[test]
+    fn profiling_ignores_metadata_timestamps_when_playback_stalls() {
+        let stderr = "    service_name    : Test time=00:01:00.00\n\
+frame=  148 fps= 25 q=-0.0 Lsize=N/A time=00:00:05.92 bitrate=N/A speed=0.5x\r\
+[AVIOContext] Statistics: 2000000 bytes read, 0 seeks\n";
+        assert_eq!(super::parse_ffmpeg_progress_secs(stderr), Some(5.92));
+        assert!(!super::profiling_window_elapsed(stderr, 10));
+        assert!(!super::profiling_completed_in_combined(
+            stderr, 10, 10, true, None, true,
+        ));
+        assert!(super::profiling_window_elapsed(
+            "size=N/A time=00:00:05.92 bitrate=N/A speed=1x\rsize=N/A time=00:00:10.00 bitrate=N/A speed=1x",
+            10,
+        ));
+    }
+
+    #[test]
+    fn combined_profiling_rejects_early_artifact_abort_and_accepts_completed_samples() {
+        // Audio-only stream where screenshot output fails immediately while AVIO
+        // still reports startup bytes read.
+        let aborted_stderr = "\
+Input #0, mpegts, from 'http://example.invalid/radio.ts':
+  Stream #0:0: Audio: mp2, 48000 Hz, stereo, 128 kb/s
+[out#0/webp] Output file does not contain any stream
+Error opening output files: Invalid argument
+[AVIOContext] Statistics: 65536 bytes read, 0 seeks
+";
+        assert!(!super::profiling_completed_in_combined(
+            aborted_stderr,
+            10,
+            10,
+            false,
+            Some(234),
+            true,
+        ));
+
+        // Live stream that completed the 10s sample window before non-zero teardown.
+        let completed_live_stderr = "\
+frame=  250 fps= 25 q=-0.0 size=N/A time=00:00:10.00 bitrate=N/A speed=1.0x
+[AVIOContext] Statistics: 5000000 bytes read, 0 seeks
+";
+        assert!(super::profiling_completed_in_combined(
+            completed_live_stderr,
+            10,
+            10,
+            false,
+            Some(1),
+            true,
+        ));
+
+        // Short finite stream with screenshot only (read_secs == sample_secs)
+        // exiting cleanly matches standalone profile_bitrate and is accepted.
+        assert!(super::profiling_completed_in_combined(
+            "[AVIOContext] Statistics: 500000 bytes read, 0 seeks\n",
+            3,
+            3,
+            false,
+            Some(0),
+            true,
+        ));
+
+        // Short 4s finite stream ending cleanly with exit code 0 when a 10s
+        // sample clip stretched read_secs beyond sample_secs (3s) must NOT
+        // divide 4s of bytes by 10s; it falls back to standalone profiling.
+        let short_finite_stderr = "\
+frame=  100 fps= 25 q=-0.0 size=N/A time=00:00:04.00 bitrate=N/A speed=1.0x
+[AVIOContext] Statistics: 500000 bytes read, 0 seeks
+";
+        assert!(!super::profiling_completed_in_combined(
+            short_finite_stderr,
+            3,
+            10,
+            false,
+            Some(0),
+            true,
+        ));
+
+        // Complete 10s clip run with exit code 0 retains the combined result.
+        assert!(super::profiling_completed_in_combined(
+            completed_live_stderr,
+            3,
+            10,
+            false,
+            Some(0),
+            true,
+        ));
+
+        // 3s bitrate profile combined with a 10s sample clip (read_secs = 10)
+        // that aborts non-zero at 4s must NOT divide 4s of bytes by 10s.
+        let aborted_clip_stderr = "\
+frame=  100 fps= 25 q=-0.0 size=N/A time=00:00:04.00 bitrate=N/A speed=1.0x
+[AVIOContext] Statistics: 2000000 bytes read, 0 seeks
+";
+        let sample_secs = 3u64;
+        let sample_clip_secs: Option<u16> = Some(10);
+        let read_secs = sample_secs.max(sample_clip_secs.map_or(0, u64::from));
+        assert_eq!(read_secs, 10);
+        assert!(!super::profiling_completed_in_combined(
+            aborted_clip_stderr,
+            sample_secs,
+            read_secs,
+            false,
+            Some(1),
+            true,
+        ));
+        assert!(!super::profiling_completed_in_combined(
+            aborted_clip_stderr,
+            sample_secs,
+            read_secs,
+            true,
+            None,
+            true,
+        ));
+        assert!(super::profiling_completed_in_combined(
+            completed_live_stderr,
+            sample_secs,
+            read_secs,
+            true,
+            None,
+            true,
+        ));
+    }
+
+    #[test]
+    fn reserve_unique_output_path_prevents_concurrent_collisions_and_cleans_unkept_files() {
+        let dir = temp_dir("iptv-checker-reserve-output");
+        let mut first = super::reserve_unique_output_path(&dir, "1-Channel", "webp").unwrap();
+        let second = super::reserve_unique_output_path(&dir, "1-Channel", "webp").unwrap();
+
+        assert_ne!(
+            first.path(),
+            second.path(),
+            "second concurrent capture must reserve a distinct destination"
+        );
+        assert!(first.path().exists());
+        assert!(second.path().exists());
+        assert!(!first.has_written_output());
+
+        std::fs::write(first.path(), b"RIFF1234WEBP").expect("write first capture");
+        assert!(first.has_written_output());
+        first.keep();
+
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        drop(first);
+        drop(second);
+
+        assert!(first_path.exists(), "kept capture must remain on disk");
+        assert!(
+            !second_path.exists(),
+            "unkept reservation placeholder must be cleaned up on drop"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

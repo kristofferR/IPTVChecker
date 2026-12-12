@@ -60,6 +60,7 @@ export default {
     dnsFailure: "Kegagalan DNS",
     tlsError: "Kesalahan SSL/TLS",
     invalidUrl: "URL tidak valid",
+    invalidProxy: "Konfigurasi proxy upstream tidak valid",
     redirectLoop: "Pengalihan berulang",
     playlistRecursionLimit: "Batas rekursi daftar putar terlampaui",
     manifestReadFailed: "Gagal membaca isi manifest",
