@@ -1019,7 +1019,12 @@ fn for_each_line_bytes<R: BufRead>(
 ) -> Result<(), AppError> {
     let mut overflow = Vec::with_capacity(512);
     loop {
-        let buf = reader.fill_buf().map_err(AppError::Io)?;
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            // Retried like `BufRead::split`, which this replaced.
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(AppError::Io(error)),
+        };
         if buf.is_empty() {
             if !overflow.is_empty() {
                 let line = overflow.strip_suffix(b"\r").unwrap_or(&overflow);
@@ -2363,5 +2368,37 @@ http://example.com/series/one.mkv
                 );
             }
         }
+    }
+
+    #[test]
+    fn for_each_line_bytes_retries_interrupted_reads() {
+        struct InterruptOnce {
+            inner: std::io::Cursor<&'static [u8]>,
+            interrupted: bool,
+        }
+        impl std::io::Read for InterruptOnce {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let reader = std::io::BufReader::new(InterruptOnce {
+            inner: std::io::Cursor::new(b"#EXTM3U\nhttp://example.com/a\n"),
+            interrupted: false,
+        });
+        let mut lines = Vec::new();
+        for_each_line_bytes(reader, |line| {
+            lines.push(line.to_vec());
+            Ok(())
+        })
+        .expect("an interrupted read is retried");
+        assert_eq!(
+            lines,
+            vec![b"#EXTM3U".to_vec(), b"http://example.com/a".to_vec()]
+        );
     }
 }
