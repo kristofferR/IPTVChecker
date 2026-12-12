@@ -268,10 +268,19 @@ describe("EPG load lifetime", () => {
       const replacement = ensureEpgLoaded();
       await Promise.resolve();
       expect(load).toHaveBeenCalledTimes(2);
+      // Waiters on the cancelled load (such as guide rows) must not run
+      // before the replacement has loaded the guide they will query.
+      let cancelledSettled = false;
+      void cancelled.then(() => {
+        cancelledSettled = true;
+      });
       first.reject(new Error("cancelled"));
-      await cancelled;
+      for (let i = 0; i < 5; i += 1) await Promise.resolve();
+      expect(cancelledSettled).toBe(false);
       second.resolve(summary);
       await replacement;
+      await cancelled;
+      expect(cancelledSettled).toBe(true);
       expect(useAppStore.getState().epgLoadSummary).toBe(summary);
       expect(ensureEpgLoaded()).toBe(replacement);
     } finally {
