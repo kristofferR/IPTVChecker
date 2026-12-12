@@ -76,3 +76,35 @@ pub async fn stop_local_playback(window: tauri::WebviewWindow, request_id: Strin
         sessions.remove(window.label());
     }
 }
+
+/// Theater mode: fills the screen with the player. Windows and Linux draw the
+/// menu bar inside the window, where it would stay on top of the video, so it
+/// is hidden while fullscreen. macOS hides its global menu bar by itself.
+///
+/// The layout from before is kept so quitting in theater mode does not reopen
+/// the app fullscreen.
+#[tauri::command]
+pub fn set_player_fullscreen(window: tauri::Window, fullscreen: bool) -> Result<(), String> {
+    let state = window.state::<Arc<AppState>>();
+    let mut layouts = state
+        .theater_layouts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let result = if fullscreen {
+        if !layouts.contains_key(window.label())
+            && let Some(layout) =
+                crate::window_state::save_layout(window.app_handle(), window.label())
+        {
+            layouts.insert(window.label().to_string(), layout);
+        }
+        window
+            .hide_menu()
+            .and_then(|()| window.set_fullscreen(true))
+    } else {
+        layouts.remove(window.label());
+        window
+            .set_fullscreen(false)
+            .and_then(|()| window.show_menu())
+    };
+    result.map_err(|error| error.to_string())
+}

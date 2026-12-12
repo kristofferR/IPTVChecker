@@ -45,6 +45,11 @@ export function stopLocalPlayback(requestId: string): Promise<void> {
   return invoke("stop_local_playback", { requestId });
 }
 
+/** Fullscreens this window for theater mode and hides its menu bar meanwhile. */
+export function setPlayerFullscreen(fullscreen: boolean): Promise<void> {
+  return invoke("set_player_fullscreen", { fullscreen });
+}
+
 function toCommandChannelResults(results: ChannelResult[]) {
   return results.map(toCommandChannelResult);
 }

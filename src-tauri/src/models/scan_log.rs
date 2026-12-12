@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use super::scan::ScanSummary;
 
+/// A window's scan log. The run fields and `summary` describe the latest
+/// scan. `channels` holds each channel's latest check: a scan of selected
+/// rows keeps the other rows' entries, any other scan starts over.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanDebugLog {
     pub run_id: String,

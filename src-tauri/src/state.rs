@@ -97,6 +97,9 @@ pub struct AppState {
     pub streaming_proxy_start_lock: Mutex<()>,
     pub cast_state: Mutex<CastState>,
     pub local_playback: std::sync::Mutex<HashMap<String, LocalPlaybackState>>,
+    /// Window-state entries saved as each window entered theater mode, keyed
+    /// by window label. Written back on exit; see `crate::window_state`.
+    pub theater_layouts: std::sync::Mutex<HashMap<String, serde_json::Value>>,
     /// Held for the entire start/stop cast lifecycle so concurrent
     /// `cast_to_device` / `stop_cast` calls cannot interleave and corrupt
     /// the stored session.
@@ -144,6 +147,7 @@ impl AppState {
             streaming_proxy_start_lock: Mutex::new(()),
             cast_state: Mutex::new(CastState::default()),
             local_playback: std::sync::Mutex::new(HashMap::new()),
+            theater_layouts: std::sync::Mutex::new(HashMap::new()),
             media_roots: std::sync::Mutex::new(HashSet::new()),
             sample_capture_lock: Mutex::new(()),
             cast_lifecycle_lock: Mutex::new(()),

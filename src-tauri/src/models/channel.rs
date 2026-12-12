@@ -47,37 +47,391 @@ impl std::fmt::Display for ContentType {
     }
 }
 
-impl ContentType {
-    fn classify_from_path(path: &str) -> Option<Self> {
-        let lower = path.to_ascii_lowercase();
-        if lower.contains("/series/") {
-            return Some(Self::Series);
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let end = haystack.len() - nlen + 1;
+    let mut i = 0;
+    while i < end {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+        {
+            return true;
         }
-        if lower.contains("/movie/") || lower.contains("/vod/") {
+        i += 1;
+    }
+    false
+}
+
+/// Lookup table for bytes allowed in the fast-path URL path/query/fragment.
+/// Rejects control/space (`<= 0x20`), non-ASCII (`>= 0x7F`), and characters
+/// that WHATWG URL may normalize or percent-encode (`\`, `"`, `'`, `<`, `>`,
+/// `` ` ``, `{`, `}`, `%`).
+const FAST_URL_TAIL_ALLOWED: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0x21usize;
+    while b < 0x7F {
+        table[b] = !matches!(
+            b as u8,
+            b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`' | b'{' | b'}' | b'%'
+        );
+        b += 1;
+    }
+    table
+};
+
+fn is_valid_strict_ipv4(host: &[u8]) -> bool {
+    let mut parts = 0usize;
+    let mut octet = 0u32;
+    let mut digits = 0usize;
+    let mut leading_zero = false;
+    for &b in host {
+        if b == b'.' {
+            if digits == 0 || octet > 255 {
+                return false;
+            }
+            parts += 1;
+            if parts >= 4 {
+                return false;
+            }
+            octet = 0;
+            digits = 0;
+            leading_zero = false;
+        } else if b.is_ascii_digit() {
+            if digits == 0 && b == b'0' {
+                leading_zero = true;
+            } else if leading_zero {
+                return false;
+            }
+            digits += 1;
+            if digits > 3 {
+                return false;
+            }
+            octet = octet * 10 + u32::from(b - b'0');
+        } else {
+            return false;
+        }
+    }
+    parts == 3 && digits > 0 && octet <= 255
+}
+
+fn is_fast_valid_ascii_host(host: &[u8]) -> bool {
+    if host.is_empty() || host[0] == b'.' {
+        return false;
+    }
+    let mut prev_dot = false;
+    let mut label_has_alpha = false;
+    let mut prev_label_has_alpha = false;
+    let mut all_digits_or_dots = true;
+
+    for (i, &b) in host.iter().enumerate() {
+        if b.is_ascii_alphabetic() {
+            prev_dot = false;
+            label_has_alpha = true;
+            all_digits_or_dots = false;
+            if (b == b'x' || b == b'X')
+                && (i == 0 || host[i - 1] == b'.')
+                && host.len() >= i + 4
+                && host[i..i + 4].eq_ignore_ascii_case(b"xn--")
+            {
+                return false;
+            }
+        } else if b.is_ascii_digit() {
+            // Defer `0x...`/`0X...` labels (WHATWG `ends_in_a_number` hex IPv4) to `Url::parse`.
+            if b == b'0'
+                && (i == 0 || host[i - 1] == b'.')
+                && host.get(i + 1).is_some_and(|&n| n == b'x' || n == b'X')
+            {
+                return false;
+            }
+            prev_dot = false;
+        } else if b == b'-' {
+            prev_dot = false;
+            all_digits_or_dots = false;
+        } else if b == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+            prev_label_has_alpha = label_has_alpha;
+            label_has_alpha = false;
+        } else {
+            return false;
+        }
+    }
+
+    let last_non_empty_has_alpha = if prev_dot {
+        prev_label_has_alpha
+    } else {
+        label_has_alpha
+    };
+    if last_non_empty_has_alpha {
+        return true;
+    }
+    all_digits_or_dots && is_valid_strict_ipv4(host)
+}
+
+#[inline]
+fn parse_fast_http_authority(bytes: &[u8]) -> Option<usize> {
+    let auth_start = if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else {
+        return None;
+    };
+
+    let mut auth_end = auth_start;
+    let mut colon_pos: Option<usize> = None;
+    while auth_end < bytes.len() {
+        let b = bytes[auth_end];
+        if b == b'/' || b == b'?' || b == b'#' {
+            break;
+        }
+        if b == b':' {
+            if colon_pos.is_some() {
+                return None;
+            }
+            colon_pos = Some(auth_end);
+        }
+        auth_end += 1;
+    }
+
+    let host = &bytes[auth_start..colon_pos.unwrap_or(auth_end)];
+    if !is_fast_valid_ascii_host(host) {
+        return None;
+    }
+    if let Some(colon) = colon_pos {
+        let port_bytes = &bytes[colon + 1..auth_end];
+        if port_bytes.is_empty() || port_bytes.len() > 5 {
+            return None;
+        }
+        let mut port = 0u32;
+        for &b in port_bytes {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            port = port * 10 + u32::from(b - b'0');
+        }
+        if port > u32::from(u16::MAX) {
+            return None;
+        }
+    }
+    Some(auth_end)
+}
+
+/// Fast zero-alloc `(path, query)` splitter for clean ASCII `http://` / `https://`
+/// URLs. Returns `None` for anything that `url::Url::parse` could normalize,
+/// reject, or percent-encode differently so the caller falls back to `Url::parse`.
+pub(crate) fn fast_split_http_path_query(trimmed: &str) -> Option<(&[u8], Option<&[u8]>)> {
+    let bytes = trimmed.as_bytes();
+    let auth_end = parse_fast_http_authority(bytes)?;
+
+    let mut path_end = bytes.len();
+    let mut query_end = bytes.len();
+    let mut in_query = false;
+    let mut in_fragment = false;
+    let mut prev_slash = false;
+    for (i, &b) in bytes.iter().enumerate().skip(auth_end) {
+        if !FAST_URL_TAIL_ALLOWED[usize::from(b)] {
+            return None;
+        }
+        if !in_fragment {
+            if b == b'#' {
+                if !in_query {
+                    path_end = i;
+                }
+                query_end = i;
+                in_fragment = true;
+            } else if !in_query && b == b'?' {
+                path_end = i;
+                in_query = true;
+            } else if !in_query {
+                if prev_slash && b == b'.' {
+                    return None;
+                }
+                prev_slash = b == b'/';
+            }
+        }
+    }
+
+    let path = if auth_end < bytes.len() && bytes[auth_end] == b'/' {
+        &bytes[auth_end..path_end]
+    } else {
+        b"/"
+    };
+    let query = if in_query {
+        Some(&bytes[path_end + 1..query_end])
+    } else {
+        None
+    };
+
+    Some((path, query))
+}
+
+#[inline]
+fn classify_extension(extension: &[u8]) -> Option<ContentType> {
+    match extension.len() {
+        2 if extension.eq_ignore_ascii_case(b"ts") => Some(ContentType::Live),
+        3 if extension.eq_ignore_ascii_case(b"mp4")
+            || extension.eq_ignore_ascii_case(b"mkv")
+            || extension.eq_ignore_ascii_case(b"avi")
+            || extension.eq_ignore_ascii_case(b"mov")
+            || extension.eq_ignore_ascii_case(b"m4v")
+            || extension.eq_ignore_ascii_case(b"wmv")
+            || extension.eq_ignore_ascii_case(b"flv")
+            || extension.eq_ignore_ascii_case(b"mpg") =>
+        {
+            Some(ContentType::Movie)
+        }
+        4 if extension.eq_ignore_ascii_case(b"m3u8") || extension.eq_ignore_ascii_case(b"m2ts") => {
+            Some(ContentType::Live)
+        }
+        4 if extension.eq_ignore_ascii_case(b"webm") || extension.eq_ignore_ascii_case(b"mpeg") => {
+            Some(ContentType::Movie)
+        }
+        6 if extension.eq_ignore_ascii_case(b"mpegts") => Some(ContentType::Live),
+        _ => None,
+    }
+}
+
+/// Single-pass fused validator + path/query classifier for clean ASCII HTTP(S) URLs.
+fn fast_detect_http_url(trimmed: &str) -> Option<ContentType> {
+    let bytes = trimmed.as_bytes();
+    let auth_end = parse_fast_http_authority(bytes)?;
+
+    let mut path_end = bytes.len();
+    let mut query_end = bytes.len();
+    let mut in_query = false;
+    let mut in_fragment = false;
+    let mut prev_slash = false;
+    let mut has_series = false;
+    let mut has_movie = false;
+    let mut last_slash: Option<usize> = None;
+    let mut last_dot_after_slash: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate().skip(auth_end) {
+        if !FAST_URL_TAIL_ALLOWED[usize::from(b)] {
+            return None;
+        }
+        if !in_fragment {
+            if b == b'#' {
+                if !in_query {
+                    path_end = i;
+                }
+                query_end = i;
+                in_fragment = true;
+            } else if !in_query && b == b'?' {
+                path_end = i;
+                in_query = true;
+            } else if !in_query {
+                if b == b'/' {
+                    last_slash = Some(i);
+                    last_dot_after_slash = None;
+                    prev_slash = true;
+                    let tail = &bytes[i..];
+                    if !has_series && tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"/series/")
+                    {
+                        has_series = true;
+                    } else if !has_movie
+                        && ((tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b"/movie/"))
+                            || (tail.len() >= 5 && tail[..5].eq_ignore_ascii_case(b"/vod/")))
+                    {
+                        has_movie = true;
+                    }
+                } else {
+                    if prev_slash && b == b'.' {
+                        return None;
+                    }
+                    prev_slash = false;
+                    if b == b'.' {
+                        last_dot_after_slash = Some(i);
+                    }
+                }
+            }
+        }
+    }
+
+    // `/series/`, `/movie/`, and `/vod/` contain neither `?` nor `#`, so any
+    // match recorded while `!in_query` lies strictly inside `path`.
+    if has_series {
+        return Some(ContentType::Series);
+    }
+    if has_movie {
+        return Some(ContentType::Movie);
+    }
+    if let Some(dot) = last_dot_after_slash
+        && last_slash.is_some()
+        && let Some(classified) = classify_extension(&bytes[dot + 1..path_end])
+    {
+        return Some(classified);
+    }
+    if in_query
+        && let Some(classified) =
+            ContentType::classify_from_query_bytes(&bytes[path_end + 1..query_end])
+    {
+        return Some(classified);
+    }
+    Some(ContentType::Live)
+}
+
+impl ContentType {
+    fn classify_from_path_bytes(path: &[u8]) -> Option<Self> {
+        let mut has_movie = false;
+        let mut ext_end = path.len();
+        let mut last_slash_before_ext_end: Option<usize> = None;
+
+        for (i, &b) in path.iter().enumerate() {
+            if b == b'/' {
+                let tail = &path[i..];
+                if tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"/series/") {
+                    return Some(Self::Series);
+                }
+                if !has_movie
+                    && ((tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b"/movie/"))
+                        || (tail.len() >= 5 && tail[..5].eq_ignore_ascii_case(b"/vod/")))
+                {
+                    has_movie = true;
+                }
+                if i < ext_end {
+                    last_slash_before_ext_end = Some(i);
+                }
+            } else if (b == b'?' || b == b'#') && ext_end == path.len() {
+                ext_end = i;
+            }
+        }
+
+        if has_movie {
             return Some(Self::Movie);
         }
 
-        let cleaned = lower
-            .split_once('?')
-            .map(|(before, _)| before)
-            .unwrap_or(&lower);
-        let cleaned = cleaned
-            .split_once('#')
-            .map(|(before, _)| before)
-            .unwrap_or(cleaned);
-        let file_name = cleaned.rsplit('/').next().unwrap_or(cleaned);
-        let extension = file_name.rsplit_once('.').map(|(_, ext)| ext)?;
-        if extension.is_empty() {
-            return None;
-        }
+        let file_start = last_slash_before_ext_end.map_or(0, |pos| pos + 1);
+        let file_name = &path[file_start..ext_end];
+        let dot = file_name.iter().rposition(|&b| b == b'.')?;
+        classify_extension(&file_name[dot + 1..])
+    }
 
-        match extension {
-            "m3u8" | "ts" | "m2ts" | "mpegts" => Some(Self::Live),
-            "mp4" | "mkv" | "avi" | "mov" | "m4v" | "wmv" | "flv" | "webm" | "mpg" | "mpeg" => {
-                Some(Self::Movie)
-            }
-            _ => None,
+    fn classify_from_query_bytes(query: &[u8]) -> Option<Self> {
+        if contains_ascii_ci(query, b"type=series")
+            || contains_ascii_ci(query, b"action=get_series")
+        {
+            return Some(Self::Series);
         }
+        if contains_ascii_ci(query, b"type=movie")
+            || contains_ascii_ci(query, b"type=vod")
+            || contains_ascii_ci(query, b"action=get_vod")
+        {
+            return Some(Self::Movie);
+        }
+        None
     }
 
     pub fn detect_from_url(url: &str) -> Self {
@@ -86,25 +440,23 @@ impl ContentType {
             return Self::Live;
         }
 
+        if let Some(classified) = fast_detect_http_url(trimmed) {
+            return classified;
+        }
+
         if let Ok(parsed) = url::Url::parse(trimmed) {
-            if let Some(classified) = Self::classify_from_path(parsed.path()) {
+            if let Some(classified) = Self::classify_from_path_bytes(parsed.path().as_bytes()) {
                 return classified;
             }
-            if let Some(query) = parsed.query().map(str::to_ascii_lowercase) {
-                if query.contains("type=series") || query.contains("action=get_series") {
-                    return Self::Series;
-                }
-                if query.contains("type=movie")
-                    || query.contains("type=vod")
-                    || query.contains("action=get_vod")
-                {
-                    return Self::Movie;
-                }
+            if let Some(query) = parsed.query()
+                && let Some(classified) = Self::classify_from_query_bytes(query.as_bytes())
+            {
+                return classified;
             }
             return Self::Live;
         }
 
-        Self::classify_from_path(trimmed).unwrap_or(Self::Live)
+        Self::classify_from_path_bytes(trimmed.as_bytes()).unwrap_or(Self::Live)
     }
 }
 
@@ -123,19 +475,25 @@ pub enum ChannelStatus {
     GeoblockedUnconfirmed,
 }
 
+impl ChannelStatus {
+    pub const fn as_display_str(self) -> &'static str {
+        match self {
+            ChannelStatus::Pending => "Pending",
+            ChannelStatus::Checking => "Checking",
+            ChannelStatus::Alive => "Alive",
+            ChannelStatus::Drm => "DRM",
+            ChannelStatus::Dead => "Dead",
+            ChannelStatus::Placeholder => "Placeholder",
+            ChannelStatus::Geoblocked => "Geoblocked",
+            ChannelStatus::GeoblockedConfirmed => "Geoblocked (Confirmed)",
+            ChannelStatus::GeoblockedUnconfirmed => "Geoblocked (Unconfirmed)",
+        }
+    }
+}
+
 impl std::fmt::Display for ChannelStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ChannelStatus::Pending => write!(f, "Pending"),
-            ChannelStatus::Checking => write!(f, "Checking"),
-            ChannelStatus::Alive => write!(f, "Alive"),
-            ChannelStatus::Drm => write!(f, "DRM"),
-            ChannelStatus::Dead => write!(f, "Dead"),
-            ChannelStatus::Placeholder => write!(f, "Placeholder"),
-            ChannelStatus::Geoblocked => write!(f, "Geoblocked"),
-            ChannelStatus::GeoblockedConfirmed => write!(f, "Geoblocked (Confirmed)"),
-            ChannelStatus::GeoblockedUnconfirmed => write!(f, "Geoblocked (Unconfirmed)"),
-        }
+        f.write_str(self.as_display_str())
     }
 }
 
@@ -383,5 +741,122 @@ mod tests {
             ContentType::Movie
         );
         assert_eq!(ContentType::detect_from_url("not-a-url"), ContentType::Live);
+    }
+
+    #[test]
+    fn detect_content_type_matches_reference_url_parse_across_edge_cases() {
+        fn reference_classify_path(path: &str) -> Option<ContentType> {
+            let lower = path.to_ascii_lowercase();
+            if lower.contains("/series/") {
+                return Some(ContentType::Series);
+            }
+            if lower.contains("/movie/") || lower.contains("/vod/") {
+                return Some(ContentType::Movie);
+            }
+            let cleaned = lower
+                .split_once('?')
+                .map(|(before, _)| before)
+                .unwrap_or(&lower);
+            let cleaned = cleaned
+                .split_once('#')
+                .map(|(before, _)| before)
+                .unwrap_or(cleaned);
+            let file_name = cleaned.rsplit('/').next().unwrap_or(cleaned);
+            let extension = file_name.rsplit_once('.').map(|(_, ext)| ext)?;
+            if extension.is_empty() {
+                return None;
+            }
+            match extension {
+                "m3u8" | "ts" | "m2ts" | "mpegts" => Some(ContentType::Live),
+                "mp4" | "mkv" | "avi" | "mov" | "m4v" | "wmv" | "flv" | "webm" | "mpg" | "mpeg" => {
+                    Some(ContentType::Movie)
+                }
+                _ => None,
+            }
+        }
+
+        fn reference_detect(url: &str) -> ContentType {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                return ContentType::Live;
+            }
+            if let Ok(parsed) = url::Url::parse(trimmed) {
+                if let Some(classified) = reference_classify_path(parsed.path()) {
+                    return classified;
+                }
+                if let Some(query) = parsed.query().map(str::to_ascii_lowercase) {
+                    if query.contains("type=series") || query.contains("action=get_series") {
+                        return ContentType::Series;
+                    }
+                    if query.contains("type=movie")
+                        || query.contains("type=vod")
+                        || query.contains("action=get_vod")
+                    {
+                        return ContentType::Movie;
+                    }
+                }
+                return ContentType::Live;
+            }
+            reference_classify_path(trimmed).unwrap_or(ContentType::Live)
+        }
+
+        let cases = [
+            "",
+            "   ",
+            "http://example.com/live/u/p/123.ts",
+            "HTTPS://EXAMPLE.COM:8443/LIVE/U/P/123.M3U8?token=abc",
+            "http://192.168.1.10:8080/live/1.m2ts",
+            "http://10.0.0.1/stream.mpegts",
+            "http://example.com/MOVIE/u/p/123.ts",
+            "http://example.com/vod/123",
+            "http://example.com/movie/series/123.mp4",
+            "http://example.com/series/u/p/123.ts",
+            "http://example.com/watch?type=series",
+            "http://example.com/watch?ACTION=GET_SERIES&id=1",
+            "http://example.com/watch?type=movie",
+            "http://example.com/watch?type=vod",
+            "http://example.com/watch?action=get_vod",
+            "http://example.com?type=series",
+            "http://example.com/video.MP4?token=1#frag",
+            "http://example.com/video.mkv#frag",
+            "http://example.com/video.webm",
+            "http://example.com/video.mpeg",
+            "http://example.com/video.avi",
+            "http://example.com/video.mov",
+            "http://example.com/video.m4v",
+            "http://example.com/video.wmv",
+            "http://example.com/video.flv",
+            "http://example.com/video.mpg",
+            "http://example.com/file.mp4\"",
+            "http://example.com\\movie\\123.ts",
+            "http://example.com/movie/../live/123.ts",
+            "http://example.com/series/a/..",
+            "http://example.com/%2e%2e/movie/1",
+            "http://example.com/mov\tie/123",
+            "http://999.1.1.1/a?type=movie",
+            "http://1.2.3.4.5/a?type=movie",
+            "http://127.0.0.0x01/movie/1.ts",
+            "http://0x7f000001/a?type=movie",
+            "http://foo.0x10/a?type=movie",
+            "http://foo.0X/a?type=movie",
+            "http://example.com:99999/a?type=movie",
+            "http://example.com:/movie/1.ts",
+            "http://[::1]:8080/series/1.mp4",
+            "http://user:pass@example.com/vod/1.ts",
+            "http://xn--bcher-kva.example/movie/1.ts",
+            "http://example.com/caf\u{00e9}.mp4",
+            "rtsp://example.com/movie/1.mp4",
+            "not-a-url?x=/movie/",
+            "not-a-url/video.mp4?q=1",
+            "file:///series/ep1.mkv",
+        ];
+
+        for case in cases {
+            assert_eq!(
+                ContentType::detect_from_url(case),
+                reference_detect(case),
+                "mismatch for URL: {case:?}"
+            );
+        }
     }
 }
