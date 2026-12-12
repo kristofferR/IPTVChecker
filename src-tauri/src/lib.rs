@@ -14,6 +14,7 @@ pub mod linux;
 pub mod models;
 pub mod state;
 pub mod urlnorm;
+mod window_state;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -611,12 +612,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_window_state::Builder::new()
-                .with_state_flags(
-                    tauri_plugin_window_state::StateFlags::SIZE
-                        | tauri_plugin_window_state::StateFlags::POSITION
-                        | tauri_plugin_window_state::StateFlags::MAXIMIZED
-                        | tauri_plugin_window_state::StateFlags::FULLSCREEN,
-                )
+                .with_state_flags(window_state::FLAGS)
                 .with_denylist(&["settings", "log"])
                 .build(),
         );
@@ -1257,6 +1253,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
+            // Plugins see Exit first, so this overwrites the window-state
+            // plugin's save for windows that were still in theater mode.
+            if matches!(_event, tauri::RunEvent::Exit) {
+                let layouts = std::mem::take(
+                    &mut *_app
+                        .state::<Arc<AppState>>()
+                        .theater_layouts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                window_state::put_back_layouts(_app, layouts);
+            }
+
             #[cfg(target_os = "macos")]
             match _event {
                 tauri::RunEvent::Opened { urls } => {
