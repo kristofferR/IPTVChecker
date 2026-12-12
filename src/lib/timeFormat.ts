@@ -2,6 +2,7 @@ import { getFormatLocale, t } from "../i18n";
 
 let dayFormatter: Intl.DateTimeFormat | undefined;
 let timeFormatter: Intl.DateTimeFormat | undefined;
+let localeTimeFormatter: Intl.DateTimeFormat | undefined;
 
 // Format local wall-clock values in UTC so cached formatters never retain an
 // old system time zone. Date's offset follows zone changes and the input's DST.
@@ -36,6 +37,16 @@ export function timeLabel(epochS: number): string {
     timeZone: "UTC",
   });
   return timeFormatter.format(localWallClockEpochMs(new Date(epochS * 1000)));
+}
+
+/** Local wall-clock time using the active locale's preferred 12/24-hour clock. */
+export function localeTimeLabel(epochS: number): string {
+  localeTimeFormatter ??= new Intl.DateTimeFormat(getFormatLocale(), {
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "UTC",
+  });
+  return localeTimeFormatter.format(localWallClockEpochMs(new Date(epochS * 1000)));
 }
 
 /** Local midnight of the day `daysAgo` days before now, in epoch seconds. */

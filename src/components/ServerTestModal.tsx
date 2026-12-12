@@ -106,11 +106,10 @@ export default function ServerTestModal({
       setTestReport(await runTest(lines));
     } catch (error: unknown) {
       setTestError(translateReason(errorToString(error)));
-    } finally {
-      setTestRunning(false);
-      testRunningRef.current = false;
-      setTestProgress(null);
     }
+    setTestRunning(false);
+    testRunningRef.current = false;
+    setTestProgress(null);
   };
 
   return (

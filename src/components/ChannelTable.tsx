@@ -2,6 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp } from "lucide-react";
 import {
   type CSSProperties,
+  memo,
   type RefObject,
   useCallback,
   useDeferredValue,
@@ -43,6 +44,7 @@ import {
   sortResultsWithStaticCache,
 } from "../lib/filters";
 import { formatVideoBitrate, statusLabel } from "../lib/format";
+import { setLogoScrolling } from "../lib/logoCache";
 import { measureUiPerf } from "../lib/perf";
 import { isSingleConnectionPlaylist } from "../lib/playback";
 import { isScanActive } from "../lib/scanState";
@@ -194,16 +196,33 @@ function selectionIndices(view: DispatcharrView | null, keys: Iterable<number>):
 
 const EMPTY_ARCHIVE_PROBES: ArchiveProbes = {};
 const EMPTY_ROW_VIEW: TableRowView = arrayRowView([]);
+const EMPTY_REVEAL_BAND = { start: 0, end: -1 };
+const LOGO_SCROLL_IDLE_MS = 200;
 
-export function ChannelTable({
+function computeRevealBand(
+  scrollTop: number,
+  toolbarHeight: number,
+  rowHeight: number,
+  rowCount: number,
+): { start: number; end: number } {
+  if (scrollTop <= 0 || toolbarHeight <= 0 || rowHeight <= 0 || rowCount <= 0) {
+    return EMPTY_REVEAL_BAND;
+  }
+  const start = Math.max(0, Math.floor((scrollTop - toolbarHeight) / rowHeight));
+  const end = Math.min(rowCount - 1, Math.ceil(scrollTop / rowHeight) - 1);
+  return end < start ? EMPTY_REVEAL_BAND : { start, end };
+}
+
+export const ChannelTable = memo(function ChannelTable({
   onSelectChannel,
   onOpenChannel,
   onOpenExternal,
   onScanSelected,
-  isCasting = false,
+  isCasting: rawIsCasting,
   headerPortalRef,
   toolbarHeight,
 }: ChannelTableProps) {
+  const isCasting = rawIsCasting ?? false;
   const resultChunks = useAppStore((s) => s.resultChunks);
   const resultCount = useAppStore((s) => s.resultCount);
   const resultPositions = useAppStore((s) => s.resultPositions);
@@ -279,10 +298,7 @@ export function ChannelTable({
     key: ColumnKey;
     width: number;
   } | null>(null);
-  const [revealScrollState, setRevealScrollState] = useState({
-    scrollTop: 0,
-    scrollLeft: 0,
-  });
+  const [revealBand, setRevealBand] = useState(EMPTY_REVEAL_BAND);
   const [columnOrder, setColumnOrder] = useState<ColumnKey[]>(() =>
     parseStoredColumnOrder(
       localStorage.getItem(COLUMN_ORDER_STORAGE_KEY),
@@ -296,21 +312,20 @@ export function ChannelTable({
   const selectedIndicesRef = useRef(selectedIndices);
   const contextMenuOpenRef = useRef(contextMenuState !== null);
   const uniquePlaylistCount = useMemo(() => {
+    const channels = playlist?.channels;
+    if (!channels || channels.length === 0) return 0;
     let first: string | null = null;
-    for (let c = 0; c < resultChunks.length; c += 1) {
-      const chunk = resultChunks[c];
-      for (let i = 0; i < chunk.length; i += 1) {
-        const value = chunk[i].playlist.trim();
-        if (value.length === 0) continue;
-        if (first === null) {
-          first = value;
-        } else if (first !== value) {
-          return 2;
-        }
+    for (let i = 0; i < channels.length; i += 1) {
+      const value = channels[i].playlist.trim();
+      if (value.length === 0) continue;
+      if (first === null) {
+        first = value;
+      } else if (first !== value) {
+        return 2;
       }
     }
     return first === null ? 0 : 1;
-  }, [resultChunks]);
+  }, [playlist]);
   const defaultVisibleColumnOrder = useMemo(
     () =>
       uniquePlaylistCount > 1
@@ -566,35 +581,36 @@ export function ChannelTable({
   const filteredResults =
     dispatcharrExpanded?.filteredResults ?? nonDispatcharrRows ?? EMPTY_ROW_VIEW;
   const rowMeta = dispatcharrExpanded?.rowMeta ?? null;
+
   filteredResultsRef.current = filteredResults;
+  const rowMetaRef = useRef(rowMeta);
+  rowMetaRef.current = rowMeta;
+  selectedIndicesRef.current = selectedIndices;
+  contextMenuOpenRef.current = contextMenuState !== null;
 
   const estimatedRowHeight = channelRowHeightPixels(channelLogoSize);
-  // TanStack remeasures every row when getItemKey changes. Chunk positions
-  // survive status updates, while materialized views can reorder on any filter.
-  const rowOrder = filteredResults.isChunkBacked ? resultPositions : filteredResults;
-  const getVirtualItemKey = useCallback(
-    (index: number) => {
-      const meta = rowMeta?.[index];
-      if (meta) {
-        return meta.kind === "channel"
-          ? `c${meta.channel.channelId}`
-          : `s${meta.channel.channelId}:${meta.entry.ref.streamId}`;
-      }
-      return filteredResultsRef.current.at(index)?.index ?? index;
-    },
-    [rowOrder, sortDir, rowMeta],
-  );
+  // Rows share uniform fixed height per channelLogoSize, so TanStack Virtual
+  // uses default positional index keys (never rebuilding its 50k measurement
+  // array on scan flushes or same-count filter/sort swaps), while React DOM
+  // wrappers derive stable row keys from the current row data.
+  const getRowReactKey = useCallback((index: number) => {
+    const meta = rowMetaRef.current?.[index];
+    if (meta) {
+      return meta.kind === "channel"
+        ? `c${meta.channel.channelId}`
+        : `s${meta.channel.channelId}:${meta.entry.ref.streamId}`;
+    }
+    return filteredResultsRef.current.at(index)?.index ?? index;
+  }, []);
 
   const virtualizer = useVirtualizer({
     count: filteredResults.length,
     getScrollElement: () => parentRef.current,
-    getItemKey: getVirtualItemKey,
     estimateSize: () => estimatedRowHeight,
-    // Rows rendered beyond each viewport edge. Keep this small — it's a row
-    // count, and every mounted row gets reconciled on each scan batch flush.
-    // The mac header-reveal band only needs a few rows above the viewport
-    // (it filters virtualItems to within toolbarHeight of the top edge).
-    overscan: 20,
+    // Rows rendered beyond each viewport edge. 8 rows (~270px) easily covers
+    // both fast trackpad flings and the macOS header-reveal band (~3 rows)
+    // while keeping mounted DOM nodes and per-flush reconciliation lean.
+    overscan: 8,
     isScrollingResetDelay: 300,
     useFlushSync: false,
   });
@@ -602,11 +618,6 @@ export function ChannelTable({
   useEffect(() => {
     virtualizer.measure();
   }, [channelLogoSize, virtualizer]);
-
-  const rowMetaRef = useRef(rowMeta);
-  rowMetaRef.current = rowMeta;
-  selectedIndicesRef.current = selectedIndices;
-  contextMenuOpenRef.current = contextMenuState !== null;
 
   /** Selection key of a table row: its result index, except a Dispatcharr
    *  channel's primary stream row, which shares the channel row's result and
@@ -1624,12 +1635,53 @@ export function ChannelTable({
   );
 
   const headerRef = useRef<HTMLDivElement>(null);
+  const mainLayerRef = useRef<HTMLDivElement>(null);
+  const revealLayerRef = useRef<HTMLDivElement>(null);
   const scrollSyncRafRef = useRef<number | null>(null);
-  const lastRevealScrollStateRef = useRef(revealScrollState);
+  const scrollOffsetRef = useRef({ scrollTop: 0, scrollLeft: 0 });
+  const lastRevealBandRef = useRef(revealBand);
+  const logoScrollDeferActiveRef = useRef(false);
+  const logoScrollIdleTimerRef = useRef<number | null>(null);
   const portalTarget = headerPortalRef?.current;
   const hasMacHeaderReveal = isMac && Boolean(portalTarget) && toolbarHeight > 0;
 
+  const releaseLogoScrollDefer = useCallback(() => {
+    if (logoScrollIdleTimerRef.current !== null) {
+      window.clearTimeout(logoScrollIdleTimerRef.current);
+      logoScrollIdleTimerRef.current = null;
+    }
+    if (logoScrollDeferActiveRef.current) {
+      logoScrollDeferActiveRef.current = false;
+      setLogoScrolling(false);
+    }
+  }, []);
+
+  const applyMacRevealTransforms = useCallback(
+    (scrollTop: number, scrollLeft: number) => {
+      if (mainLayerRef.current) {
+        mainLayerRef.current.style.transform = `translate3d(0, ${-scrollTop}px, 0)`;
+      }
+      if (revealLayerRef.current) {
+        // scrollLeft is negative in RTL, so negate rather than prefix "-".
+        revealLayerRef.current.style.transform = `translate3d(${-scrollLeft}px, ${toolbarHeight - scrollTop}px, 0)`;
+      }
+    },
+    [toolbarHeight],
+  );
+
   const handleTableScroll = useCallback(() => {
+    // Activate logo scroll deferral synchronously on the scroll event BEFORE
+    // TanStack Virtual mounts new ChannelLogo rows, so the very first scrolling
+    // commit defers fetches cleanly.
+    if (!logoScrollDeferActiveRef.current) {
+      logoScrollDeferActiveRef.current = true;
+      setLogoScrolling(true);
+    }
+    if (logoScrollIdleTimerRef.current !== null) {
+      window.clearTimeout(logoScrollIdleTimerRef.current);
+    }
+    logoScrollIdleTimerRef.current = window.setTimeout(releaseLogoScrollDefer, LOGO_SCROLL_IDLE_MS);
+
     if (scrollSyncRafRef.current !== null) {
       return;
     }
@@ -1651,37 +1703,53 @@ export function ChannelTable({
         return;
       }
 
-      const previous = lastRevealScrollStateRef.current;
+      const previous = scrollOffsetRef.current;
       if (previous.scrollTop === nextScrollTop && previous.scrollLeft === nextScrollLeft) {
         return;
       }
 
-      const nextRevealScrollState = {
-        scrollTop: nextScrollTop,
-        scrollLeft: nextScrollLeft,
-      };
-      lastRevealScrollStateRef.current = nextRevealScrollState;
-      setRevealScrollState(nextRevealScrollState);
+      scrollOffsetRef.current = { scrollTop: nextScrollTop, scrollLeft: nextScrollLeft };
+      applyMacRevealTransforms(nextScrollTop, nextScrollLeft);
+
+      const nextBand = computeRevealBand(
+        nextScrollTop,
+        toolbarHeight,
+        estimatedRowHeight,
+        filteredResultsRef.current.length,
+      );
+      const prevBand = lastRevealBandRef.current;
+      if (prevBand.start !== nextBand.start || prevBand.end !== nextBand.end) {
+        lastRevealBandRef.current = nextBand;
+        setRevealBand(nextBand);
+      }
     });
-  }, [hasMacHeaderReveal]);
+  }, [
+    applyMacRevealTransforms,
+    estimatedRowHeight,
+    hasMacHeaderReveal,
+    releaseLogoScrollDefer,
+    toolbarHeight,
+  ]);
 
   useEffect(
     () => () => {
       if (scrollSyncRafRef.current !== null) {
         window.cancelAnimationFrame(scrollSyncRafRef.current);
       }
+      releaseLogoScrollDefer();
     },
-    [],
+    [releaseLogoScrollDefer],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hasMacHeaderReveal) {
+      scrollOffsetRef.current = { scrollTop: 0, scrollLeft: 0 };
       if (
-        lastRevealScrollStateRef.current.scrollTop !== 0 ||
-        lastRevealScrollStateRef.current.scrollLeft !== 0
+        lastRevealBandRef.current.start !== EMPTY_REVEAL_BAND.start ||
+        lastRevealBandRef.current.end !== EMPTY_REVEAL_BAND.end
       ) {
-        lastRevealScrollStateRef.current = { scrollTop: 0, scrollLeft: 0 };
-        setRevealScrollState({ scrollTop: 0, scrollLeft: 0 });
+        lastRevealBandRef.current = EMPTY_REVEAL_BAND;
+        setRevealBand(EMPTY_REVEAL_BAND);
       }
       return;
     }
@@ -1691,36 +1759,46 @@ export function ChannelTable({
       return;
     }
 
-    const nextRevealScrollState = {
-      scrollTop: scrollElement.scrollTop,
-      scrollLeft: scrollElement.scrollLeft,
-    };
+    const nextScrollTop = scrollElement.scrollTop;
+    const nextScrollLeft = scrollElement.scrollLeft;
 
-    if (headerRef.current && headerRef.current.scrollLeft !== nextRevealScrollState.scrollLeft) {
-      headerRef.current.scrollLeft = nextRevealScrollState.scrollLeft;
+    if (headerRef.current && headerRef.current.scrollLeft !== nextScrollLeft) {
+      headerRef.current.scrollLeft = nextScrollLeft;
     }
 
-    lastRevealScrollStateRef.current = nextRevealScrollState;
-    setRevealScrollState((prev) =>
-      prev.scrollTop === nextRevealScrollState.scrollTop &&
-      prev.scrollLeft === nextRevealScrollState.scrollLeft
-        ? prev
-        : nextRevealScrollState,
+    scrollOffsetRef.current = { scrollTop: nextScrollTop, scrollLeft: nextScrollLeft };
+    applyMacRevealTransforms(nextScrollTop, nextScrollLeft);
+
+    const nextBand = computeRevealBand(
+      nextScrollTop,
+      toolbarHeight,
+      estimatedRowHeight,
+      filteredResults.length,
     );
-  }, [hasMacHeaderReveal, toolbarHeight]);
+    const prevBand = lastRevealBandRef.current;
+    if (prevBand.start !== nextBand.start || prevBand.end !== nextBand.end) {
+      lastRevealBandRef.current = nextBand;
+      setRevealBand(nextBand);
+    }
+  }, [
+    applyMacRevealTransforms,
+    estimatedRowHeight,
+    filteredResults.length,
+    hasMacHeaderReveal,
+    revealBand,
+    toolbarHeight,
+  ]);
 
   const virtualItems = virtualizer.getVirtualItems();
   const isTableScrolling = virtualizer.isScrolling;
-  const revealVirtualItems = hasMacHeaderReveal
-    ? virtualItems.filter((virtualRow) => {
-        const rowStart = virtualRow.start;
-        const rowEnd = virtualRow.start + virtualRow.size;
-        return (
-          rowEnd - revealScrollState.scrollTop > -toolbarHeight &&
-          rowStart - revealScrollState.scrollTop < 0
-        );
-      })
-    : [];
+
+  const revealVirtualItems =
+    hasMacHeaderReveal && revealBand.end >= revealBand.start
+      ? virtualItems.filter(
+          (virtualRow) =>
+            virtualRow.index >= revealBand.start && virtualRow.index <= revealBand.end,
+        )
+      : [];
   const { scrollContainerTop } = getChannelTableLayout({
     hasPortaledHeader: Boolean(portalTarget),
   });
@@ -1765,23 +1843,18 @@ export function ChannelTable({
           return null;
         }
         const meta = rowMeta?.[virtualRow.index];
-
-        const rowTop =
-          mode === "main"
-            ? hasMacHeaderReveal
-              ? virtualRow.start - revealScrollState.scrollTop
-              : virtualRow.start
-            : virtualRow.start - revealScrollState.scrollTop + toolbarHeight;
+        const itemKey = getRowReactKey(virtualRow.index);
 
         return (
           <div
-            key={mode === "main" ? virtualRow.key : `reveal-${virtualRow.key}`}
+            key={mode === "main" ? itemKey : `reveal-${itemKey}`}
             style={{
               position: "absolute",
-              top: `${rowTop}px`,
+              top: 0,
               insetInlineStart: 0,
               width: `${tableWidth}px`,
               height: `${virtualRow.size}px`,
+              transform: `translate3d(0, ${virtualRow.start}px, 0)`,
             }}
           >
             <ChannelRow
@@ -1828,15 +1901,14 @@ export function ChannelTable({
       duplicateIndices,
       filteredResults,
       focusedRow,
+      getRowReactKey,
       gridTemplateColumns,
       handleRowClick,
       handleRowContextMenu,
       handleRowDoubleClick,
-      hasMacHeaderReveal,
-      revealScrollState.scrollTop,
+      rowKey,
       selectedIndices,
       tableWidth,
-      toolbarHeight,
     ],
   );
 
@@ -1942,13 +2014,13 @@ export function ChannelTable({
           }}
         >
           <div
+            ref={revealLayerRef}
             style={{
               position: "relative",
               width: `${tableWidth}px`,
               minWidth: `${tableWidth}px`,
               height: "100%",
-              // scrollLeft is negative in RTL, so negate rather than prefix "-".
-              transform: `translateX(${-revealScrollState.scrollLeft}px)`,
+              willChange: "transform",
             }}
           >
             {renderVirtualRows(revealVirtualItems, "reveal")}
@@ -1999,7 +2071,17 @@ export function ChannelTable({
                       overflow: "hidden",
                     }}
                   >
-                    {renderVirtualRows(virtualItems, "main")}
+                    <div
+                      ref={mainLayerRef}
+                      style={{
+                        position: "relative",
+                        width: "100%",
+                        height: "100%",
+                        willChange: "transform",
+                      }}
+                    >
+                      {renderVirtualRows(virtualItems, "main")}
+                    </div>
                   </div>
                 </div>
               ) : (
@@ -2192,4 +2274,4 @@ export function ChannelTable({
       )}
     </div>
   );
-}
+});

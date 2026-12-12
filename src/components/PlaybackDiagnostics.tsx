@@ -3,7 +3,8 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { ChevronRight, Download } from "lucide-react";
 import { useCallback, useState, useSyncExternalStore } from "react";
 import { useDisclosure } from "../hooks/useDisclosure";
-import { formatCount, getFormatLocale, type MessageKey, t } from "../i18n";
+import { formatCount, type MessageKey, t } from "../i18n";
+import { formatNumber } from "../lib/format";
 import {
   type PlaybackEventKind,
   type PlaybackRecord,
@@ -39,7 +40,7 @@ const eventLabels = {
 } as const satisfies Record<PlaybackEventKind, MessageKey>;
 /** One-decimal number in the UI locale. */
 const decimal = (value: number, digits = 1) =>
-  value.toLocaleString(getFormatLocale(), {
+  formatNumber(value, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
@@ -59,6 +60,18 @@ function Metric({ label, value, note }: { label: string; value: string; note?: s
     </div>
   );
 }
+async function saveDiagnosticsPayload(record?: PlaybackRecord): Promise<void> {
+  const path = await save({
+    defaultPath: "playback-diagnostics.json",
+    filters: [{ name: "JSON", extensions: ["json"] }],
+  });
+  if (!path) return;
+  const payload = record
+    ? { version: 1, exportedAt: Date.now(), sessions: [record] }
+    : playbackTelemetry.exportRecords();
+  await invoke("export_playback_diagnostics", { path, payload });
+}
+
 function ExportDiagnostics({ record }: { record?: PlaybackRecord }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -66,20 +79,11 @@ function ExportDiagnostics({ record }: { record?: PlaybackRecord }) {
     setBusy(true);
     setError(null);
     try {
-      const path = await save({
-        defaultPath: "playback-diagnostics.json",
-        filters: [{ name: "JSON", extensions: ["json"] }],
-      });
-      if (!path) return;
-      const payload = record
-        ? { version: 1, exportedAt: Date.now(), sessions: [record] }
-        : playbackTelemetry.exportRecords();
-      await invoke("export_playback_diagnostics", { path, payload });
+      await saveDiagnosticsPayload(record);
     } catch (error) {
       setError(sanitizePlaybackText(String(error)));
-    } finally {
-      setBusy(false);
     }
+    setBusy(false);
   };
   return (
     <div>
@@ -127,11 +131,11 @@ export function PlaybackDiagnostics({ channelIndex }: { channelIndex: number }) 
   const notAvailable = t("player.diagnostics.notAvailable");
   const dropRate =
     s.framesAvailable && s.foregroundFrames > 0
-      ? new Intl.NumberFormat(getFormatLocale(), {
+      ? formatNumber(s.foregroundDropped / s.foregroundFrames, {
           style: "percent",
           minimumFractionDigits: 2,
           maximumFractionDigits: 2,
-        }).format(s.foregroundDropped / s.foregroundFrames)
+        })
       : "—";
   const recent = record.samples;
   const maxBuffer = Math.max(1, ...recent.map((sample) => sample.bufferSeconds));

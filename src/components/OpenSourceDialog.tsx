@@ -1,6 +1,7 @@
 import { Cpu, KeyRound, Link2, Network, Server, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { t, tRich } from "../i18n";
+import { withFinally } from "../lib/asyncCleanup";
 import { normalizeDispatcharrServer } from "../lib/dispatcharr";
 import { testXtreamServers } from "../lib/tauri";
 import type {
@@ -11,6 +12,22 @@ import type {
 } from "../lib/types";
 import PasswordField from "./PasswordField";
 import ServerTestModal from "./ServerTestModal";
+
+function parseXtreamCredentialsFromUrl(
+  link: string,
+): { server: string; username: string; password: string } | null {
+  try {
+    const parsed = new URL(link);
+    const username = parsed.searchParams.get("username");
+    const password = parsed.searchParams.get("password");
+    if (username && password) {
+      return { server: `${parsed.protocol}//${parsed.host}`, username, password };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 type OpenSourceMode = "url" | "xtream" | "stalker" | "dispatcharr";
 type DispatcharrAuthMode = "apiKey" | "login";
@@ -158,20 +175,13 @@ export default function OpenSourceDialog({
   }, [requestClose, showServerTest]);
 
   const parseXtreamM3ULink = (link: string) => {
-    try {
-      const url = new URL(link);
-      const u = url.searchParams.get("username");
-      const p = url.searchParams.get("password");
-
-      if (u && p) {
-        setXtreamServer(`${url.protocol}//${url.host}`);
-        setXtreamUsername(u);
-        setXtreamPassword(p);
-
-        // exit if we already set credentials
-        return;
-      }
-    } catch (_) {}
+    const parsed = parseXtreamCredentialsFromUrl(link);
+    if (parsed) {
+      setXtreamServer(parsed.server);
+      setXtreamUsername(parsed.username);
+      setXtreamPassword(parsed.password);
+      return;
+    }
 
     // fallback to setting the link as is
     setXtreamServer(link);
@@ -192,114 +202,115 @@ export default function OpenSourceDialog({
     setLocalError(null);
     setSubmitting(true);
 
-    try {
-      if (mode === "url") {
-        const validationError = validateHttpUrl(url, "playlistUrl");
-        if (validationError) {
-          setLocalError(validationError);
+    await withFinally(
+      async () => {
+        if (mode === "url") {
+          const validationError = validateHttpUrl(url, "playlistUrl");
+          if (validationError) {
+            setLocalError(validationError);
+            return;
+          }
+
+          const urlResult = await onOpenUrl(url.trim());
+          if (urlResult === true) {
+            handleClose();
+          } else {
+            setLocalError(urlResult);
+          }
           return;
         }
 
-        const urlResult = await onOpenUrl(url.trim());
-        if (urlResult === true) {
-          handleClose();
-        } else {
-          setLocalError(urlResult);
-        }
-        return;
-      }
+        if (mode === "stalker") {
+          const portalError = validateHttpUrl(stalkerPortal, "stalkerPortal");
+          if (portalError) {
+            setLocalError(portalError);
+            return;
+          }
 
-      if (mode === "stalker") {
-        const portalError = validateHttpUrl(stalkerPortal, "stalkerPortal");
-        if (portalError) {
-          setLocalError(portalError);
+          const mac = stalkerMac.trim();
+          if (!mac) {
+            setLocalError(t("sources.validation.stalkerMacEmpty"));
+            return;
+          }
+
+          const stalkerResult = await onOpenStalker({
+            portal: stalkerPortal.trim(),
+            mac,
+          });
+          if (stalkerResult === true) {
+            handleClose();
+          } else {
+            setLocalError(stalkerResult);
+          }
           return;
         }
 
-        const mac = stalkerMac.trim();
-        if (!mac) {
-          setLocalError(t("sources.validation.stalkerMacEmpty"));
+        if (mode === "dispatcharr") {
+          const serverError = validateHttpUrl(dispatcharrServer, "dispatcharrServer");
+          if (serverError) {
+            setLocalError(serverError);
+            return;
+          }
+          const apiKey = dispatcharrApiKey.trim();
+          const username = dispatcharrUsername.trim();
+          const password = dispatcharrPassword.trim();
+          if (dispatcharrAuthMode === "apiKey" && !apiKey) {
+            setLocalError(t("sources.validation.dispatcharrApiKeyEmpty"));
+            return;
+          }
+          if (dispatcharrAuthMode === "login" && (!username || !password)) {
+            setLocalError(t("sources.validation.dispatcharrLoginMissing"));
+            return;
+          }
+          const dispatcharrResult = await onOpenDispatcharr(
+            dispatcharrAuthMode === "apiKey"
+              ? { server: dispatcharrServer.trim(), api_key: apiKey }
+              : { server: dispatcharrServer.trim(), username, password },
+            dispatcharrRemember,
+          );
+          if (dispatcharrResult === true) {
+            handleClose();
+          } else {
+            setLocalError(dispatcharrResult);
+          }
           return;
         }
 
-        const stalkerResult = await onOpenStalker({
-          portal: stalkerPortal.trim(),
-          mac,
-        });
-        if (stalkerResult === true) {
-          handleClose();
-        } else {
-          setLocalError(stalkerResult);
-        }
-        return;
-      }
-
-      if (mode === "dispatcharr") {
-        const serverError = validateHttpUrl(dispatcharrServer, "dispatcharrServer");
+        const serverError = validateHttpUrl(xtreamServer, "xtreamServer");
         if (serverError) {
           setLocalError(serverError);
           return;
         }
-        const apiKey = dispatcharrApiKey.trim();
-        const username = dispatcharrUsername.trim();
-        const password = dispatcharrPassword.trim();
-        if (dispatcharrAuthMode === "apiKey" && !apiKey) {
-          setLocalError(t("sources.validation.dispatcharrApiKeyEmpty"));
+
+        const username = xtreamUsername.trim();
+        if (!username) {
+          setLocalError(t("sources.validation.xtreamUsernameEmpty"));
           return;
         }
-        if (dispatcharrAuthMode === "login" && (!username || !password)) {
-          setLocalError(t("sources.validation.dispatcharrLoginMissing"));
+
+        const password = xtreamPassword.trim();
+        if (!password) {
+          setLocalError(t("sources.validation.xtreamPasswordEmpty"));
           return;
         }
-        const dispatcharrResult = await onOpenDispatcharr(
-          dispatcharrAuthMode === "apiKey"
-            ? { server: dispatcharrServer.trim(), api_key: apiKey }
-            : { server: dispatcharrServer.trim(), username, password },
-          dispatcharrRemember,
+
+        const xtreamResult = await onOpenXtream(
+          {
+            server: xtreamServer.trim(),
+            username,
+            password,
+          },
+          xtreamSavePassword,
         );
-        if (dispatcharrResult === true) {
+        setXtreamPassword("");
+        if (xtreamResult === true) {
           handleClose();
         } else {
-          setLocalError(dispatcharrResult);
+          setLocalError(xtreamResult);
         }
-        return;
-      }
-
-      const serverError = validateHttpUrl(xtreamServer, "xtreamServer");
-      if (serverError) {
-        setLocalError(serverError);
-        return;
-      }
-
-      const username = xtreamUsername.trim();
-      if (!username) {
-        setLocalError(t("sources.validation.xtreamUsernameEmpty"));
-        return;
-      }
-
-      const password = xtreamPassword.trim();
-      if (!password) {
-        setLocalError(t("sources.validation.xtreamPasswordEmpty"));
-        return;
-      }
-
-      const xtreamResult = await onOpenXtream(
-        {
-          server: xtreamServer.trim(),
-          username,
-          password,
-        },
-        xtreamSavePassword,
-      );
-      setXtreamPassword("");
-      if (xtreamResult === true) {
-        handleClose();
-      } else {
-        setLocalError(xtreamResult);
-      }
-    } finally {
-      setSubmitting(false);
-    }
+      },
+      () => setSubmitting(false),
+    );
   };
 
   const switchMode = (nextMode: OpenSourceMode) => {

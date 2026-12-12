@@ -1,5 +1,6 @@
 import { memo } from "react";
-import { formatCount, getFormatLocale, t } from "../i18n";
+import { formatCount, t } from "../i18n";
+import { formatNumber } from "../lib/format";
 import { isScanActive } from "../lib/scanState";
 import { useAppStore } from "../store";
 
@@ -37,10 +38,10 @@ export const ProgressBar = memo(function ProgressBar() {
     } else {
       const chPerMin = throughputChannelsPerSecond * 60;
       const fractionDigits = chPerMin >= 10 ? 0 : 1;
-      const rate = new Intl.NumberFormat(getFormatLocale(), {
+      const rate = formatNumber(chPerMin, {
         minimumFractionDigits: fractionDigits,
         maximumFractionDigits: fractionDigits,
-      }).format(chPerMin);
+      });
       telemetryLabel = t("toolbar.progress.telemetry", { rate, eta: formatEta(etaSeconds) });
     }
   }

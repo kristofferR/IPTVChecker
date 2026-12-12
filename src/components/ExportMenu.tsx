@@ -1,6 +1,6 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, CircleAlert, CircleCheck, Download, Info, LoaderCircle } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { formatCount, t } from "../i18n";
 import { realCatchupResults, stripFakeCatchupResults } from "../lib/archiveExport";
 import type { ArchiveProbeEntry } from "../lib/archiveProbe";
@@ -31,6 +31,7 @@ interface ExportMenuProps {
   /** Catch-up verdicts; enables the verdict-based playlist exports once any exist. */
   archiveProbes?: Record<number, ArchiveProbeEntry>;
   catchupVerdictsAvailable?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 interface ExportFeedback {
@@ -38,23 +39,32 @@ interface ExportFeedback {
   message: string;
 }
 
-export function ExportMenu({
-  scopeCounts,
-  defaultScope,
-  resolveScopeResults,
-  playlistName,
-  playlistPath,
-  disabled,
-  showButtonText = true,
-  menuRequest,
-  scanState,
-  isMac,
-  archiveProbes,
-  catchupVerdictsAvailable = false,
-}: ExportMenuProps) {
+export const ExportMenu = memo(function ExportMenu(props: ExportMenuProps) {
+  const {
+    scopeCounts,
+    defaultScope,
+    resolveScopeResults,
+    playlistName,
+    playlistPath,
+    disabled,
+    menuRequest,
+    scanState,
+    isMac,
+    archiveProbes,
+    onOpenChange,
+  } = props;
+  const showButtonText = props.showButtonText ?? true;
+  const catchupVerdictsAvailable = props.catchupVerdictsAvailable ?? false;
   const IconExport = isMac ? SFSquareArrowUp : Download;
   const IconChevron = isMac ? SFChevronDown : ChevronDown;
-  const [open, setOpen] = useState(false);
+  const [open, setOpenState] = useState(false);
+  const setOpen = useCallback(
+    (next: boolean) => {
+      setOpenState(next);
+      onOpenChange?.(next);
+    },
+    [onOpenChange],
+  );
   const [busyAction, setBusyAction] = useState<
     "csv" | "split" | "renamed" | "m3u" | "scanlog" | null
   >(null);
@@ -72,7 +82,7 @@ export function ExportMenu({
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
-  }, []);
+  }, [setOpen]);
 
   useEffect(() => {
     if (!feedback) return;
@@ -158,11 +168,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.csvFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [playlistName, partialSuffix, resolveScopedResults, showFeedback],
+    [playlistName, partialSuffix, resolveScopedResults, setOpen, showFeedback],
   );
 
   const handleExportSplit = useCallback(
@@ -190,11 +199,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.splitFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [playlistPath, sourceDir, resolveScopedResults, showFeedback],
+    [playlistPath, sourceDir, resolveScopedResults, setOpen, showFeedback],
   );
 
   const handleExportRenamed = useCallback(
@@ -222,11 +230,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.renamedFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [playlistPath, sourceDir, sourceStem, resolveScopedResults, showFeedback],
+    [playlistPath, sourceDir, sourceStem, resolveScopedResults, setOpen, showFeedback],
   );
 
   const handleExportM3u = useCallback(
@@ -259,11 +266,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.m3uFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [sourceStem, partialSuffix, resolveScopedResults, showFeedback],
+    [sourceStem, partialSuffix, resolveScopedResults, setOpen, showFeedback],
   );
 
   const exportCatchupPlaylist = useCallback(
@@ -290,25 +296,22 @@ export function ExportMenu({
         return;
       }
       setBusyAction("m3u");
+      const successMessage =
+        variant === "real"
+          ? t("exportMenu.feedback.realCatchupExported", { count: results.length, path })
+          : t("exportMenu.feedback.strippedCatchupExported", { count: results.length, path });
       try {
         await exportM3u(results, path);
-        showFeedback({
-          kind: "success",
-          message:
-            variant === "real"
-              ? t("exportMenu.feedback.realCatchupExported", { count: results.length, path })
-              : t("exportMenu.feedback.strippedCatchupExported", { count: results.length, path }),
-        });
+        showFeedback({ kind: "success", message: successMessage });
       } catch (err) {
         showFeedback({
           kind: "error",
           message: t("exportMenu.feedback.m3uFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [archiveProbes, resolveScopedResults, showFeedback, sourceStem],
+    [archiveProbes, resolveScopedResults, setOpen, showFeedback, sourceStem],
   );
 
   const handleExportScanLog = useCallback(
@@ -337,8 +340,9 @@ export function ExportMenu({
 
       setBusyAction("scanlog");
       logger.info(`[Export] Starting ${scope} structured scan log export: path=${path}`);
+      const scopedIndices = scoped ? scoped.map((result) => result.index) : null;
       try {
-        await exportScanLogJson(path, scoped?.map((result) => result.index) ?? null);
+        await exportScanLogJson(path, scopedIndices);
         showFeedback({
           kind: "success",
           message: t("exportMenu.feedback.scanLogExported", { path }),
@@ -349,11 +353,10 @@ export function ExportMenu({
           kind: "error",
           message: t("exportMenu.feedback.scanLogFailed", { error: String(err) }),
         });
-      } finally {
-        setBusyAction(null);
       }
+      setBusyAction(null);
     },
-    [scanState, sourceStem, partialSuffix, resolveScopedResults, showFeedback],
+    [scanState, sourceStem, partialSuffix, resolveScopedResults, setOpen, showFeedback],
   );
 
   const exporting = busyAction !== null;
@@ -540,4 +543,4 @@ export function ExportMenu({
       )}
     </div>
   );
-}
+});

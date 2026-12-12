@@ -172,6 +172,7 @@ export const Toolbar = memo(function Toolbar({
   const verifyPopoverRef = useRef<HTMLDivElement | null>(null);
   const [verifyPosition, setVerifyPosition] = useState<{ top: number; left: number } | null>(null);
   const [verifyMenuVisible, setVerifyMenuVisible] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [verifyMode, setVerifyMode] = useState<ArchiveVerifyMode>(readArchiveVerifyMode);
   const [verifyScope, setVerifyScope] = useState<ExportScope>("all");
 
@@ -210,8 +211,13 @@ export const Toolbar = memo(function Toolbar({
     (groupFilter !== "" && groupFilter !== "all") ||
     (statusFilter !== "" && statusFilter !== "all");
 
-  // Null means "all results in resultChunks" without eagerly flattening 50k rows on every flush.
+  // Defer O(N) filtered/Dispatcharr row materialization until either Verify or Export
+  // menu is open, so active scan flushes do zero redundant filtering in Toolbar.
+  const scopeMenusOpen = verifyMenuVisible || exportMenuOpen;
   const filteredExportResults = useMemo(() => {
+    if (!scopeMenusOpen) {
+      return null;
+    }
     if (!dispatcharrView && !hasActiveFilter) {
       return null;
     }
@@ -241,6 +247,7 @@ export const Toolbar = memo(function Toolbar({
       },
     );
   }, [
+    scopeMenusOpen,
     resultChunks,
     resultCount,
     hasActiveFilter,
@@ -312,6 +319,9 @@ export const Toolbar = memo(function Toolbar({
     return false;
   }, [resultChunks, resultPositions, archiveProbes]);
   const verifyScopeCounts = useMemo(() => {
+    if (!verifyMenuVisible) {
+      return { all: 0, filtered: 0, selected: 0 };
+    }
     let selectedCatchup = 0;
     if (selectedIndices.length > 0) {
       const seen = new Set<number>();
@@ -324,14 +334,26 @@ export const Toolbar = memo(function Toolbar({
         if (result && hasArchive(result)) selectedCatchup += 1;
       }
     }
+    let filteredCatchup = catchupChannelCount;
+    if (filteredExportResults) {
+      filteredCatchup = 0;
+      for (let i = 0; i < filteredExportResults.length; i += 1) {
+        if (hasArchive(filteredExportResults[i])) filteredCatchup += 1;
+      }
+    }
     return {
       all: catchupChannelCount,
-      filtered: filteredExportResults
-        ? filteredExportResults.filter(hasArchive).length
-        : catchupChannelCount,
+      filtered: filteredCatchup,
       selected: selectedCatchup,
     };
-  }, [catchupChannelCount, filteredExportResults, resultChunks, resultPositions, selectedIndices]);
+  }, [
+    verifyMenuVisible,
+    catchupChannelCount,
+    filteredExportResults,
+    resultChunks,
+    resultPositions,
+    selectedIndices,
+  ]);
   const startVerification = () => {
     setVerifyMenuVisible(false);
     if (verifyScope === "all") {
@@ -360,7 +382,15 @@ export const Toolbar = memo(function Toolbar({
   const exportContextRef = useRef({
     resultChunks,
     dispatcharrView,
+    visibleDispatcharrPrimaries,
     filtered: filteredExportResults,
+    hasActiveFilter,
+    deferredSearch,
+    groupFilter,
+    statusFilter,
+    duplicateIndices,
+    separatePlaceholder,
+    archiveProbes,
     selectedIndices,
   });
 
@@ -368,10 +398,31 @@ export const Toolbar = memo(function Toolbar({
     exportContextRef.current = {
       resultChunks,
       dispatcharrView,
+      visibleDispatcharrPrimaries,
       filtered: filteredExportResults,
+      hasActiveFilter,
+      deferredSearch,
+      groupFilter,
+      statusFilter,
+      duplicateIndices,
+      separatePlaceholder,
+      archiveProbes,
       selectedIndices: exportSelectedIndices,
     };
-  }, [resultChunks, dispatcharrView, filteredExportResults, exportSelectedIndices]);
+  }, [
+    resultChunks,
+    dispatcharrView,
+    visibleDispatcharrPrimaries,
+    filteredExportResults,
+    hasActiveFilter,
+    deferredSearch,
+    groupFilter,
+    statusFilter,
+    duplicateIndices,
+    separatePlaceholder,
+    archiveProbes,
+    exportSelectedIndices,
+  ]);
 
   useLayoutEffect(() => {
     if (!verifyMenuVisible) {
@@ -460,7 +511,27 @@ export const Toolbar = memo(function Toolbar({
       return materializeAll();
     }
     if (scope === "filtered") {
-      return context.filtered ?? materializeAll();
+      if (context.filtered) {
+        return context.filtered;
+      }
+      if (context.dispatcharrView && context.visibleDispatcharrPrimaries) {
+        return context.visibleDispatcharrPrimaries.flatMap((primary) => {
+          const channel = context.dispatcharrView?.byPrimaryIndex.get(primary.index);
+          return channel ? dispatcharrChannelRows(channel) : [];
+        });
+      }
+      if (context.hasActiveFilter) {
+        return filterResultsShared(
+          context.resultChunks,
+          context.deferredSearch,
+          context.groupFilter,
+          context.statusFilter,
+          context.duplicateIndices,
+          context.separatePlaceholder,
+          context.archiveProbes,
+        );
+      }
+      return materializeAll();
     }
     if (context.selectedIndices.length === 0) {
       return [];
@@ -481,6 +552,13 @@ export const Toolbar = memo(function Toolbar({
   }, []);
 
   const exportScopeCounts = useMemo(() => {
+    if (!exportMenuOpen) {
+      return {
+        all: resultCount,
+        filtered: resultCount,
+        selected: exportSelectedIndices.length,
+      };
+    }
     // Count what "selected" exports: selected rows still in the export set.
     let allCount = resultCount;
     let selectedCount = 0;
@@ -513,7 +591,14 @@ export const Toolbar = memo(function Toolbar({
       filtered: filteredExportResults ? filteredExportResults.length : allCount,
       selected: selectedCount,
     };
-  }, [dispatcharrView, resultCount, resultPositions, filteredExportResults, exportSelectedIndices]);
+  }, [
+    exportMenuOpen,
+    dispatcharrView,
+    resultCount,
+    resultPositions,
+    filteredExportResults,
+    exportSelectedIndices,
+  ]);
 
   // --- Derived values ---
   const useWindowDragRegion = platform !== "linux";
@@ -528,7 +613,9 @@ export const Toolbar = memo(function Toolbar({
   const paused = scanState === "paused";
   const cancelling = scanState === "cancelling";
   const inScanSession = scanning || paused || cancelling;
-  const hasResults = exportScopeCounts.all > 0;
+  const hasResults = dispatcharrView
+    ? dispatcharrView.channels.some((channel) => channel.streams.length > 0)
+    : resultCount > 0;
   const scanLabel =
     selectedIndices.length > 0
       ? t("toolbar.scan.scanSelected", { count: selectedIndices.length })
@@ -1074,6 +1161,7 @@ export const Toolbar = memo(function Toolbar({
             isMac={isMac}
             archiveProbes={archiveProbes}
             catchupVerdictsAvailable={catchupVerdictsAvailable}
+            onOpenChange={setExportMenuOpen}
           />
 
           <button
