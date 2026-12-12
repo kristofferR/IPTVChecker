@@ -1,4 +1,3 @@
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   CircleHelp,
   ExternalLink,
@@ -26,6 +25,7 @@ import {
 } from "../lib/dispatcharr";
 import { formatAudioInfo, formatVideoBitrate, formatVideoInfo, statusLabel } from "../lib/format";
 import { isScanActive, type ScanState } from "../lib/scanState";
+import { setPlayerFullscreen } from "../lib/tauri";
 import { getThumbnailDisplayState } from "../lib/thumbnailState";
 import type { ChannelResult } from "../lib/types";
 import { useAppStore } from "../store";
@@ -181,12 +181,9 @@ export function ThumbnailPanel({
   }, [isPlaying, videoElement, lightboxOpen, lightboxRendered, playerState]);
 
   const closeLightbox = useCallback(() => {
-    if (theaterMode) {
-      setTheaterMode(false);
-      void getCurrentWindow().setFullscreen(false);
-    }
+    setTheaterMode(false);
     onLightboxChange(false);
-  }, [onLightboxChange, theaterMode]);
+  }, [onLightboxChange]);
 
   const openLightbox = useCallback(() => {
     if (!screenshotUrl) return;
@@ -200,12 +197,9 @@ export function ThumbnailPanel({
       requestAnimationFrame(() => setLightboxVisible(true));
     } else {
       setLightboxVisible(false);
-      if (theaterMode) {
-        setTheaterMode(false);
-        void getCurrentWindow().setFullscreen(false);
-      }
+      setTheaterMode(false);
     }
-  }, [lightboxOpen, theaterMode]);
+  }, [lightboxOpen]);
 
   useEffect(() => {
     if (!lightboxRendered) return;
@@ -214,6 +208,14 @@ export function ThumbnailPanel({
     return () => clearTimeout(timer);
   }, [lightboxRendered, lightboxVisible]);
 
+  // Theater mode owns window fullscreen, so every way out of it (Escape,
+  // closing the lightbox, unmounting) also restores the window and menu bar.
+  useEffect(() => {
+    if (!theaterMode) return;
+    void setPlayerFullscreen(true);
+    return () => void setPlayerFullscreen(false);
+  }, [theaterMode]);
+
   // Escape in theater mode exits fullscreen but keeps lightbox open
   useEffect(() => {
     if (!theaterMode) return;
@@ -221,7 +223,6 @@ export function ThumbnailPanel({
       if (e.key === "Escape") {
         e.stopPropagation();
         setTheaterMode(false);
-        void getCurrentWindow().setFullscreen(false);
       }
     };
     window.addEventListener("keydown", handler, true);
@@ -793,11 +794,7 @@ export function ThumbnailPanel({
                   />
                   <button
                     type="button"
-                    onClick={() => {
-                      const next = !theaterMode;
-                      setTheaterMode(next);
-                      void getCurrentWindow().setFullscreen(next);
-                    }}
+                    onClick={() => setTheaterMode((on) => !on)}
                     className={`absolute top-3 end-3 p-2.5 rounded-xl bg-black/50 text-white hover:bg-black/70 transition-all duration-200 ${
                       theaterHover ? "opacity-100" : "opacity-0"
                     }`}
