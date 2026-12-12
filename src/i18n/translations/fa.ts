@@ -1322,6 +1322,7 @@ export default {
       loadingGuide: "در حال بارگذاری راهنمای برنامه…",
       programmesLabel: "برنامه‌های آرشیو",
       watchFromHere: "تماشا از اینجا",
+      waitForPlaylistUpdate: "صبر کنید تا به\u200cروزرسانی فهرست پخش تمام شود",
       waitForScan: "صبر کنید اسکن تمام شود",
       stopPlaybackFirst: "پیش از آزمایش آرشیو، پخش را متوقف کنید",
       confirmExternalPlayerClosed: "پیش از آزمایش آرشیو، مطمئن شوید پخش‌کننده خارجی بسته است",

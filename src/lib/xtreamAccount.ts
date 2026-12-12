@@ -25,21 +25,33 @@ const FAILED_STATUSES: ReadonlySet<ChannelStatus> = new Set([
 /** HTTP checker reasons (engine/checker.rs) for a server refusing the request. */
 const REFUSED_REASONS: ReadonlySet<string> = new Set(["HTTP 401", "HTTP 403"]);
 
+type RefusedCheckRow = Pick<ChannelResult, "status" | "error_reason">;
+
 /** How many checked channels the server refused, to tell whether an unusable
  *  account explains a scan's failures. */
 export function countRefusedChannels(
-  results: readonly Pick<ChannelResult, "status" | "error_reason">[],
+  results: readonly RefusedCheckRow[] | readonly (readonly RefusedCheckRow[])[],
 ): {
   checked: number;
   refused: number;
 } {
   let checked = 0;
   let refused = 0;
-  for (const result of results) {
-    if (result.status === "pending" || result.status === "checking") continue;
+  const visit = (result: RefusedCheckRow) => {
+    if (result.status === "pending" || result.status === "checking") return;
     checked += 1;
     const reason = getChannelErrorReason(result);
     if (FAILED_STATUSES.has(result.status) && reason && REFUSED_REASONS.has(reason)) refused += 1;
+  };
+  if (results.length > 0 && Array.isArray(results[0])) {
+    const chunks = results as readonly (readonly RefusedCheckRow[])[];
+    for (let c = 0; c < chunks.length; c += 1) {
+      const chunk = chunks[c];
+      for (let i = 0; i < chunk.length; i += 1) visit(chunk[i]);
+    }
+  } else {
+    const flat = results as readonly RefusedCheckRow[];
+    for (let i = 0; i < flat.length; i += 1) visit(flat[i]);
   }
   return { checked, refused };
 }

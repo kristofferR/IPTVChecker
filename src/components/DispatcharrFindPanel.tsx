@@ -116,7 +116,7 @@ function Outcome({ result, probing }: { result: ChannelResult | null; probing: b
  *  ones. Takes the report panel's place while open. */
 export function DispatcharrFindPanel() {
   const find = useAppStore((s) => s.dispatcharrFind);
-  const flatResults = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
   const orders = useAppStore((s) => s.dispatcharrOrders);
   const scanning = useAppStore((s) => isScanActive(s.scanState));
   // Playback uses a provider connection the probes cannot see.
@@ -125,7 +125,7 @@ export function DispatcharrFindPanel() {
       isSingleConnectionPlaylist(s.playlist) &&
       (s.playIntentActive || s.castActive || s.externalPlaybackActive),
   );
-  const view = useMemo(() => getDispatcharrView(flatResults, orders), [flatResults, orders]);
+  const view = useMemo(() => getDispatcharrView(resultChunks, orders), [resultChunks, orders]);
   const channel = find ? view?.byChannelId.get(find.channelId) : undefined;
   const stuck = useMemo(() => view?.channels.filter((entry) => entry.noWorking) ?? [], [view]);
 
@@ -255,7 +255,7 @@ export function DispatcharrFindPanel() {
   }
 
   const found = search.kind === "done" ? search.found : [];
-  const was = unlinkedStreams(flatResults, channel).map<Candidate>((entry) => ({
+  const was = unlinkedStreams(resultChunks, channel).map<Candidate>((entry) => ({
     streamId: entry.ref.streamId,
     account: entry.ref.account ?? t("dispatcharr.provider"),
     name: entry.ref.streamName ?? entry.result.name,

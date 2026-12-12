@@ -1,6 +1,7 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { BarChart3, X } from "lucide-react";
 import { memo, useMemo, useState } from "react";
+import { flattenResultChunks } from "../hooks/useScan.helpers";
 import { formatCount, getFormatLocale, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
 import { realCatchupResults, stripFakeCatchupResults } from "../lib/archiveExport";
@@ -223,7 +224,8 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
   onClose,
 }: PlaylistReportPanelProps) {
   const playlist = useAppStore((s) => s.playlist);
-  const results = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
+  const results = useMemo(() => flattenResultChunks(resultChunks), [resultChunks]);
   const progress = useAppStore((s) => s.progress);
   const epgLoadSummary = useAppStore((s) => s.epgLoadSummary);
   const archiveProbes = useAppStore((s) => s.archiveProbes);
@@ -231,7 +233,7 @@ export const PlaylistReportPanel = memo(function PlaylistReportPanel({
   const archiveGuideTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
   const playIntentActive = useAppStore((s) => s.playIntentActive);
   const castActive = useAppStore((s) => s.castActive);
-  const archiveProbeRunning = Object.values(archiveProbes).some((entry) => entry.running);
+  const archiveProbeRunning = useAppStore((s) => s.runningArchiveProbeCount > 0);
   const playbackBlocksVerification =
     (playIntentActive || castActive) && isSingleConnectionPlaylist(playlist);
   const summary = useAppStore((s) => s.summary);

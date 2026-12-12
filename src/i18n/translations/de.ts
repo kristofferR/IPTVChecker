@@ -1343,6 +1343,7 @@ export default {
       loadingGuide: "TV-Guide wird geladen…",
       programmesLabel: "Catch-up-Sendungen",
       watchFromHere: "Ab hier ansehen",
+      waitForPlaylistUpdate: "Warte, bis die Playlist aktualisiert ist",
       waitForScan: "Warte, bis der Scan fertig ist",
       stopPlaybackFirst: "Stoppe die Wiedergabe vor dem Catch-up-Test",
       confirmExternalPlayerClosed:

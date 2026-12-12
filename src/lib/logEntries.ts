@@ -33,18 +33,69 @@ export function mergeLogEntries(
   limit = MAX_LOG_ENTRIES,
 ): AppLogEntry[] {
   if (incoming.length === 0) return current;
+  if (limit <= 0) return [];
 
-  const incomingById = new Map(incoming.map((entry) => [entry.id, entry]));
+  const currentLen = current.length;
+  const lastCurrentId = currentLen > 0 ? current[currentLen - 1].id : -1;
+
+  // Fast path: single-entry monotonic live append (avoids Map + sort + double copy).
+  if (incoming.length === 1) {
+    const entry = incoming[0];
+    if (entry.id > lastCurrentId) {
+      if (currentLen === limit) {
+        const next = current.slice();
+        next.copyWithin(0, 1);
+        next[limit - 1] = entry;
+        return next;
+      }
+      const next = currentLen < limit ? current.slice() : current.slice(currentLen - limit + 1);
+      next.push(entry);
+      return next;
+    }
+  }
+
+  // Fast path: strictly increasing incoming batch strictly after current tail.
+  if (incoming[0].id > lastCurrentId) {
+    let strictlyIncreasing = true;
+    for (let i = 1; i < incoming.length; i += 1) {
+      if (incoming[i].id <= incoming[i - 1].id) {
+        strictlyIncreasing = false;
+        break;
+      }
+    }
+    if (strictlyIncreasing) {
+      const total = currentLen + incoming.length;
+      if (total <= limit) {
+        const next = current.slice();
+        for (let i = 0; i < incoming.length; i += 1) next.push(incoming[i]);
+        return next;
+      }
+      if (incoming.length >= limit) {
+        return incoming.slice(incoming.length - limit);
+      }
+      const keepFromCurrent = limit - incoming.length;
+      const next = current.slice(currentLen - keepFromCurrent);
+      for (let i = 0; i < incoming.length; i += 1) next.push(incoming[i]);
+      return next;
+    }
+  }
+
+  const incomingById = new Map<number, AppLogEntry>();
+  for (let i = 0; i < incoming.length; i += 1) {
+    incomingById.set(incoming[i].id, incoming[i]);
+  }
   const sortedIncoming = [...incomingById.values()].sort((left, right) => left.id - right.id);
-  const lastCurrentId = current[current.length - 1]?.id ?? -1;
   if ((sortedIncoming[0]?.id ?? -1) > lastCurrentId) {
     const combined = [...current, ...sortedIncoming];
     return combined.length > limit ? combined.slice(-limit) : combined;
   }
 
-  const byId = new Map(current.map((entry) => [entry.id, entry]));
-  for (const entry of sortedIncoming) {
-    byId.set(entry.id, entry);
+  const byId = new Map<number, AppLogEntry>();
+  for (let i = 0; i < currentLen; i += 1) {
+    byId.set(current[i].id, current[i]);
+  }
+  for (let i = 0; i < sortedIncoming.length; i += 1) {
+    byId.set(sortedIncoming[i].id, sortedIncoming[i]);
   }
   return [...byId.values()].sort((left, right) => left.id - right.id).slice(-limit);
 }

@@ -1,5 +1,6 @@
 import { CircleAlert, Download, ExternalLink, Info, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import type { ResultChunks } from "../hooks/useScan.helpers";
 import { dismissUpdateNotice } from "../hooks/useUpdateCheck";
 import { formatCount, getFormatLocale, isolateLtr, t } from "../i18n";
 import { type ArchiveDownload, cancelArchiveDownload } from "../lib/archiveDownload";
@@ -23,7 +24,7 @@ import {
   dispatcharrSetAccountServer,
   dispatcharrTestAccountServers,
 } from "../lib/tauri";
-import type { ChannelResult, XtreamAccountInfo } from "../lib/types";
+import type { XtreamAccountInfo } from "../lib/types";
 import {
   isManualInstall,
   updateActionLabel,
@@ -137,13 +138,13 @@ function xtreamAccountMessage(account: XtreamAccountInfo): string | null {
  *  the source is opened again. */
 function XtreamAccountBanner() {
   const account = useAppStore((s) => s.playlist?.xtream_account_info ?? null);
-  const flatResults = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
   const scanning = useAppStore((s) => isScanActive(s.scanState));
   const [dismissed, setDismissed] = useState<XtreamAccountInfo | null>(null);
   const unusable = account != null && isUnusableAccount(account.state);
   const refusals = useMemo(
-    () => (unusable && !scanning ? countRefusedChannels(flatResults) : null),
-    [unusable, scanning, flatResults],
+    () => (unusable && !scanning ? countRefusedChannels(resultChunks) : null),
+    [unusable, scanning, resultChunks],
   );
   const message = account && dismissed !== account ? xtreamAccountMessage(account) : null;
   if (!account || !message) return null;
@@ -295,8 +296,8 @@ function DispatcharrProviderDownBanner({
     setTesting([server, ...others].join("\n"));
   };
   const handleRescan = () => {
-    const { flatResults, dispatcharrOrders } = getStore();
-    const view = getDispatcharrView(flatResults, dispatcharrOrders);
+    const { resultChunks, dispatcharrOrders } = getStore();
+    const view = getDispatcharrView(resultChunks, dispatcharrOrders);
     const indices =
       view?.channels.flatMap((channel) =>
         channel.streams
@@ -371,17 +372,17 @@ function DispatcharrProviderDownBanners({
   onRescan: (indices: number[]) => void;
   onReload: () => void;
 }) {
-  const flatResults = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
   const orders = useAppStore((s) => s.dispatcharrOrders);
   const scanning = useAppStore((s) => isScanActive(s.scanState));
-  const view = useMemo(() => getDispatcharrView(flatResults, orders), [flatResults, orders]);
+  const view = useMemo(() => getDispatcharrView(resultChunks, orders), [resultChunks, orders]);
   // Dismissed for this set of results; a new scan brings a notice back.
-  const [dismissed, setDismissed] = useState<{ results: ChannelResult[] | null; ids: number[] }>({
+  const [dismissed, setDismissed] = useState<{ results: ResultChunks | null; ids: number[] }>({
     results: null,
     ids: [],
   });
   if (scanning || !view) return null;
-  const hidden = dismissed.results === flatResults ? dismissed.ids : [];
+  const hidden = dismissed.results === resultChunks ? dismissed.ids : [];
   return view.downAccounts
     .filter((account) => !hidden.includes(account.accountId))
     .map((account) => (
@@ -391,7 +392,7 @@ function DispatcharrProviderDownBanners({
         onRescan={onRescan}
         onReload={onReload}
         onDismiss={() =>
-          setDismissed({ results: flatResults, ids: [...hidden, account.accountId] })
+          setDismissed({ results: resultChunks, ids: [...hidden, account.accountId] })
         }
       />
     ));

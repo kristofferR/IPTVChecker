@@ -32,6 +32,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { flattenResultChunks, resultAtIndex } from "../hooks/useScan.helpers";
 import { formatCount, getLocale, localeDirection, type MessageKey, t } from "../i18n";
 import { hasArchive } from "../lib/archive";
 import { type ArchiveVerifyMode, archiveVerdict } from "../lib/archiveVerification";
@@ -142,11 +143,12 @@ export const Toolbar = memo(function Toolbar({
   const setViewMode = useAppStore((s) => s.setViewMode);
   const archiveVerifyRun = useAppStore((s) => s.archiveVerifyRun);
   const archiveGuideTestRunning = useAppStore((s) => s.archiveGuideTestRunning);
-  const archiveProbeRunning = useAppStore((s) =>
-    Object.values(s.archiveProbes).some((entry) => entry.running),
-  );
+  const archiveProbeRunning = useAppStore((s) => s.runningArchiveProbeCount > 0);
   const archiveProbes = useAppStore((s) => s.archiveProbes);
-  const completedResults = useAppStore((s) => s.flatResults);
+  const resultChunks = useAppStore((s) => s.resultChunks);
+  const resultCount = useAppStore((s) => s.resultCount);
+  const resultPositions = useAppStore((s) => s.resultPositions);
+  const statusCounts = useAppStore((s) => s.statusCounts);
   const duplicateIndices = useAppStore((s) => s.duplicateIndices);
   const menuExportRequest = useAppStore((s) => s.menuExportRequest);
   const showReport = useAppStore((s) => s.playlist !== null && s.showReportPanel);
@@ -175,8 +177,8 @@ export const Toolbar = memo(function Toolbar({
 
   const dispatcharrOrders = useAppStore((s) => s.dispatcharrOrders);
   const dispatcharrView = useMemo(
-    () => getDispatcharrView(completedResults, dispatcharrOrders),
-    [completedResults, dispatcharrOrders],
+    () => getDispatcharrView(resultChunks, dispatcharrOrders),
+    [resultChunks, dispatcharrOrders],
   );
   // Dispatcharr sources filter channels (by their primary stream).
   const visibleDispatcharrPrimaries = useMemo(
@@ -203,55 +205,65 @@ export const Toolbar = memo(function Toolbar({
     ],
   );
 
-  const filteredExportResults = useMemo(
-    () =>
-      measureUiPerf(
-        "toolbar.export-filter",
-        () =>
-          dispatcharrView && visibleDispatcharrPrimaries
-            ? // "Filtered" covers every stream of the visible channels.
-              visibleDispatcharrPrimaries.flatMap((primary) => {
-                const channel = dispatcharrView.byPrimaryIndex.get(primary.index);
-                return channel ? dispatcharrChannelRows(channel) : [];
-              })
-            : filterResultsShared(
-                completedResults,
-                deferredSearch,
-                groupFilter,
-                statusFilter,
-                duplicateIndices,
-                separatePlaceholder,
-                archiveProbes,
-              ),
-        {
-          rows: completedResults.length,
-          search: deferredSearch.length,
-          group: groupFilter,
-          status: statusFilter,
-        },
-      ),
-    [
-      completedResults,
-      dispatcharrView,
-      visibleDispatcharrPrimaries,
-      deferredSearch,
-      groupFilter,
-      statusFilter,
-      duplicateIndices,
-      separatePlaceholder,
-      archiveProbes,
-    ],
-  );
+  const hasActiveFilter =
+    deferredSearch.trim().length > 0 ||
+    (groupFilter !== "" && groupFilter !== "all") ||
+    (statusFilter !== "" && statusFilter !== "all");
+
+  // Null means "all results in resultChunks" without eagerly flattening 50k rows on every flush.
+  const filteredExportResults = useMemo(() => {
+    if (!dispatcharrView && !hasActiveFilter) {
+      return null;
+    }
+    return measureUiPerf(
+      "toolbar.export-filter",
+      () =>
+        dispatcharrView && visibleDispatcharrPrimaries
+          ? // "Filtered" covers every stream of the visible channels.
+            visibleDispatcharrPrimaries.flatMap((primary) => {
+              const channel = dispatcharrView.byPrimaryIndex.get(primary.index);
+              return channel ? dispatcharrChannelRows(channel) : [];
+            })
+          : filterResultsShared(
+              resultChunks,
+              deferredSearch,
+              groupFilter,
+              statusFilter,
+              duplicateIndices,
+              separatePlaceholder,
+              archiveProbes,
+            ),
+      {
+        rows: resultCount,
+        search: deferredSearch.length,
+        group: groupFilter,
+        status: statusFilter,
+      },
+    );
+  }, [
+    resultChunks,
+    resultCount,
+    hasActiveFilter,
+    dispatcharrView,
+    visibleDispatcharrPrimaries,
+    deferredSearch,
+    groupFilter,
+    statusFilter,
+    duplicateIndices,
+    separatePlaceholder,
+    archiveProbes,
+  ]);
 
   const statusOptionCounts = useMemo(() => {
     const counts = countStatusOptions(
-      dispatcharrView?.primaries ?? completedResults,
+      dispatcharrView?.primaries ?? resultChunks,
       deferredSearch,
       groupFilter,
       duplicateIndices,
       sharedSearchTextCache,
       separatePlaceholder,
       archiveProbes,
+      !dispatcharrView ? { statusCounts, positions: resultPositions } : undefined,
     );
     if (dispatcharrView) {
       const channels = filterResultsShared(
@@ -271,7 +283,9 @@ export const Toolbar = memo(function Toolbar({
     }
     return counts;
   }, [
-    completedResults,
+    resultChunks,
+    resultPositions,
+    statusCounts,
     dispatcharrView,
     deferredSearch,
     groupFilter,
@@ -279,65 +293,85 @@ export const Toolbar = memo(function Toolbar({
     separatePlaceholder,
     archiveProbes,
   ]);
-  const catchupChannelCount = useMemo(
-    () => completedResults.filter(hasArchive).length,
-    [completedResults],
-  );
-  const catchupVerdictsAvailable = useMemo(
-    () =>
-      completedResults.some(
-        (result) =>
-          hasArchive(result) &&
-          archiveVerdict(result, archiveProbes[result.index]) !== "advertised",
-      ),
-    [completedResults, archiveProbes],
-  );
+  const catchupChannelCount = statusCounts.catchup;
+  const catchupVerdictsAvailable = useMemo(() => {
+    const probeKeys = Object.keys(archiveProbes);
+    if (probeKeys.length === 0) return false;
+    const source = { resultChunks, positions: resultPositions };
+    for (let i = 0; i < probeKeys.length; i += 1) {
+      const idx = Number(probeKeys[i]);
+      const result = resultAtIndex(source, idx);
+      if (
+        result &&
+        hasArchive(result) &&
+        archiveVerdict(result, archiveProbes[idx]) !== "advertised"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, [resultChunks, resultPositions, archiveProbes]);
   const verifyScopeCounts = useMemo(() => {
-    const selected = new Set(selectedIndices);
+    let selectedCatchup = 0;
+    if (selectedIndices.length > 0) {
+      const seen = new Set<number>();
+      const source = { resultChunks, positions: resultPositions };
+      for (let i = 0; i < selectedIndices.length; i += 1) {
+        const idx = selectedIndices[i];
+        if (seen.has(idx)) continue;
+        seen.add(idx);
+        const result = resultAtIndex(source, idx);
+        if (result && hasArchive(result)) selectedCatchup += 1;
+      }
+    }
     return {
       all: catchupChannelCount,
-      filtered: filteredExportResults.filter(hasArchive).length,
-      selected: completedResults.filter(
-        (result) => selected.has(result.index) && hasArchive(result),
-      ).length,
+      filtered: filteredExportResults
+        ? filteredExportResults.filter(hasArchive).length
+        : catchupChannelCount,
+      selected: selectedCatchup,
     };
-  }, [catchupChannelCount, filteredExportResults, completedResults, selectedIndices]);
+  }, [catchupChannelCount, filteredExportResults, resultChunks, resultPositions, selectedIndices]);
   const startVerification = () => {
     setVerifyMenuVisible(false);
+    if (verifyScope === "all") {
+      void verifyArchives(resultChunks, verifyMode);
+      return;
+    }
+    if (verifyScope === "filtered") {
+      void verifyArchives(filteredExportResults ?? resultChunks, verifyMode);
+      return;
+    }
     const selected = new Set(selectedIndices);
-    const targets =
-      verifyScope === "all"
-        ? completedResults
-        : verifyScope === "filtered"
-          ? filteredExportResults
-          : completedResults.filter((result) => selected.has(result.index));
+    const targets: ChannelResult[] = [];
+    for (let c = 0; c < resultChunks.length; c += 1) {
+      const chunk = resultChunks[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const result = chunk[i];
+        if (selected.has(result.index)) targets.push(result);
+      }
+    }
     void verifyArchives(targets, verifyMode);
   };
-
-  // Dispatcharr exports follow the channels' current order and leave out
-  // streams unlinked this session.
-  const exportAllResults = useMemo(
-    () =>
-      dispatcharrView ? dispatcharrView.channels.flatMap(dispatcharrChannelRows) : completedResults,
-    [dispatcharrView, completedResults],
-  );
 
   // The table already expands a selected channel to its streams (and keeps a
   // lone primary-stream selection to that stream).
   const exportSelectedIndices = selectedIndices;
   const exportContextRef = useRef({
-    all: exportAllResults,
+    resultChunks,
+    dispatcharrView,
     filtered: filteredExportResults,
     selectedIndices,
   });
 
   useEffect(() => {
     exportContextRef.current = {
-      all: exportAllResults,
+      resultChunks,
+      dispatcharrView,
       filtered: filteredExportResults,
       selectedIndices: exportSelectedIndices,
     };
-  }, [exportAllResults, filteredExportResults, exportSelectedIndices]);
+  }, [resultChunks, dispatcharrView, filteredExportResults, exportSelectedIndices]);
 
   useLayoutEffect(() => {
     if (!verifyMenuVisible) {
@@ -416,28 +450,70 @@ export const Toolbar = memo(function Toolbar({
 
   const resolveExportScopeResults = useCallback((scope: ExportScope): ChannelResult[] => {
     const context = exportContextRef.current;
+    // Dispatcharr exports follow the channels' current order and leave out
+    // streams unlinked this session. Materialize lazily on explicit export.
+    const materializeAll = () =>
+      context.dispatcharrView
+        ? context.dispatcharrView.channels.flatMap(dispatcharrChannelRows)
+        : flattenResultChunks(context.resultChunks);
     if (scope === "all") {
-      return context.all;
+      return materializeAll();
     }
     if (scope === "filtered") {
-      return context.filtered;
+      return context.filtered ?? materializeAll();
     }
     if (context.selectedIndices.length === 0) {
       return [];
     }
     const selectedSet = new Set(context.selectedIndices);
-    return context.all.filter((result) => selectedSet.has(result.index));
+    if (!context.dispatcharrView) {
+      const out: ChannelResult[] = [];
+      for (let c = 0; c < context.resultChunks.length; c += 1) {
+        const chunk = context.resultChunks[c];
+        for (let i = 0; i < chunk.length; i += 1) {
+          const result = chunk[i];
+          if (selectedSet.has(result.index)) out.push(result);
+        }
+      }
+      return out;
+    }
+    return materializeAll().filter((result) => selectedSet.has(result.index));
   }, []);
 
   const exportScopeCounts = useMemo(() => {
     // Count what "selected" exports: selected rows still in the export set.
-    const selected = new Set(exportSelectedIndices);
+    let allCount = resultCount;
+    let selectedCount = 0;
+    if (dispatcharrView) {
+      allCount = 0;
+      const selected = exportSelectedIndices.length > 0 ? new Set(exportSelectedIndices) : null;
+      for (let i = 0; i < dispatcharrView.channels.length; i += 1) {
+        const streams = dispatcharrView.channels[i].streams;
+        allCount += streams.length;
+        if (selected) {
+          for (let j = 0; j < streams.length; j += 1) {
+            if (selected.has(streams[j].result.index)) {
+              selectedCount += 1;
+            }
+          }
+        }
+      }
+    } else if (exportSelectedIndices.length > 0) {
+      const seen = new Set<number>();
+      for (let i = 0; i < exportSelectedIndices.length; i += 1) {
+        const idx = exportSelectedIndices[i];
+        if (!seen.has(idx) && resultPositions.has(idx)) {
+          seen.add(idx);
+          selectedCount += 1;
+        }
+      }
+    }
     return {
-      all: exportAllResults.length,
-      filtered: filteredExportResults.length,
-      selected: exportAllResults.filter((result) => selected.has(result.index)).length,
+      all: allCount,
+      filtered: filteredExportResults ? filteredExportResults.length : allCount,
+      selected: selectedCount,
     };
-  }, [exportAllResults, filteredExportResults.length, exportSelectedIndices]);
+  }, [dispatcharrView, resultCount, resultPositions, filteredExportResults, exportSelectedIndices]);
 
   // --- Derived values ---
   const useWindowDragRegion = platform !== "linux";

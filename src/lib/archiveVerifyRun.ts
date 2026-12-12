@@ -1,7 +1,9 @@
+import { isResultChunks, type ResultList } from "../hooks/useScan.helpers";
 import { t } from "../i18n";
 import { useAppStore } from "../store";
 import { hasArchive } from "./archive";
 import { isArchiveDownloadRunning } from "./archiveDownload";
+import { type ArchiveProbeEntry, isArchiveProbesSuspended } from "./archiveProbe";
 import {
   type ArchiveVerifyMode,
   archiveVerdict,
@@ -56,7 +58,7 @@ export function isArchiveVerificationBlockingPlayback(): boolean {
     (state.archiveVerifyRun != null ||
       state.archiveGuideTestRunning ||
       isArchiveDownloadRunning(state.archiveDownloads) ||
-      Object.values(state.archiveProbes).some((entry) => entry.running)) &&
+      state.runningArchiveProbeCount > 0) &&
     isSingleConnectionPlaylist(state.playlist)
   );
 }
@@ -65,7 +67,7 @@ export function isArchiveVerificationBlockingPlayback(): boolean {
 export function verifyAllArchives(
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
 ): Promise<void> {
-  return verifyArchives(useAppStore.getState().flatResults, mode);
+  return verifyArchives(useAppStore.getState().resultChunks, mode);
 }
 
 /**
@@ -73,7 +75,7 @@ export function verifyAllArchives(
  * connection limits), keeping a live tally in the store.
  */
 export async function verifyArchives(
-  candidates: ChannelResult[],
+  candidates: ResultList,
   mode: ArchiveVerifyMode = readArchiveVerifyMode(),
 ): Promise<void> {
   const initialState = useAppStore.getState();
@@ -82,9 +84,10 @@ export async function verifyArchives(
   const singleConnection = isSingleConnectionPlaylist(playlist);
   if (
     bulkRunActive ||
+    isArchiveProbesSuspended() ||
     isScanActive(initialState.scanState) ||
     initialState.archiveGuideTestRunning ||
-    Object.values(initialState.archiveProbes).some((entry) => entry.running) ||
+    initialState.runningArchiveProbeCount > 0 ||
     (isArchiveDownloadRunning(initialState.archiveDownloads) && singleConnection) ||
     ((initialState.playIntentActive ||
       initialState.castActive ||
@@ -104,7 +107,19 @@ export async function verifyArchives(
   if (singleConnection) {
     initialState.setExternalPlaybackActive(false);
   }
-  const targets = candidates.filter(hasArchive);
+  const targets: ChannelResult[] = [];
+  if (isResultChunks(candidates)) {
+    for (let c = 0; c < candidates.length; c += 1) {
+      const chunk = candidates[c];
+      for (let i = 0; i < chunk.length; i += 1) {
+        if (hasArchive(chunk[i])) targets.push(chunk[i]);
+      }
+    }
+  } else {
+    for (let i = 0; i < candidates.length; i += 1) {
+      if (hasArchive(candidates[i])) targets.push(candidates[i]);
+    }
+  }
   if (targets.length === 0) {
     return;
   }
@@ -130,7 +145,49 @@ export async function verifyArchives(
     fake: 0,
     startedAtMs: Date.now(),
   };
-  const publish = () => useAppStore.getState().setArchiveVerifyRun({ ...run });
+  const PROBE_FLUSH_INTERVAL_MS = 60;
+  const PROBE_FLUSH_MAX_BATCH = 32;
+  const pendingProbeUpdates = new Map<number, ArchiveProbeEntry>();
+  let lastFlushAt = performance.now();
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearFlushTimer = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  };
+
+  const flushBatch = (verifyRun: ArchiveVerifyRun | null, force = false): boolean => {
+    const now = performance.now();
+    if (
+      !force &&
+      pendingProbeUpdates.size < PROBE_FLUSH_MAX_BATCH &&
+      now - lastFlushAt < PROBE_FLUSH_INTERVAL_MS
+    ) {
+      return false;
+    }
+    clearFlushTimer();
+    lastFlushAt = now;
+    const batch = Array.from(pendingProbeUpdates.entries());
+    pendingProbeUpdates.clear();
+    useAppStore.getState().setArchiveProbesBatch(generation, batch, verifyRun);
+    return true;
+  };
+
+  const scheduleFlushTimer = () => {
+    if (flushTimer !== null) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      if (
+        pendingProbeUpdates.size > 0 &&
+        useAppStore.getState().archiveProbeGeneration === generation
+      ) {
+        flushBatch({ ...run }, true);
+      }
+    }, PROBE_FLUSH_INTERVAL_MS);
+  };
+
   const shouldCancel = () => {
     const state = useAppStore.getState();
     return (
@@ -141,7 +198,7 @@ export async function verifyArchives(
         singleConnection)
     );
   };
-  publish();
+  useAppStore.getState().setArchiveVerifyRun({ ...run });
   try {
     for (const target of targets) {
       if (shouldCancel()) {
@@ -150,13 +207,28 @@ export async function verifyArchives(
       const entry = await verifyChannelArchive(
         target,
         (update) => {
-          useAppStore.getState().setArchiveProbe(generation, target.index, update);
+          if (update.running) {
+            // Publish live running state in O(1) via `activeArchiveProbes`
+            // without copying the growing `archiveProbes` map.
+            useAppStore
+              .getState()
+              .setActiveArchiveProbe(generation, target.index, update, { ...run });
+            return;
+          }
+          const wasEmpty = pendingProbeUpdates.size === 0;
+          pendingProbeUpdates.set(target.index, update);
+          if (wasEmpty) {
+            scheduleFlushTimer();
+          }
         },
         shouldCancel,
         abortController.signal,
         mode,
       );
-      if (shouldCancel()) break;
+      if (shouldCancel()) {
+        useAppStore.getState().setActiveArchiveProbe(generation, target.index, null);
+        break;
+      }
       run.done += 1;
       switch (archiveVerdict(target, entry)) {
         case "verified":
@@ -171,11 +243,27 @@ export async function verifyArchives(
         default:
           break;
       }
-      publish();
+      const flushed = flushBatch({ ...run }, run.done === run.total);
+      if (!flushed) {
+        // Keep the completed verdict readable in `activeArchiveProbes` (bounded
+        // by PROBE_FLUSH_MAX_BATCH) until the next batch flush moves it into
+        // `archiveProbes`, while immediately clearing `running` in O(1).
+        useAppStore.getState().setActiveArchiveProbe(generation, target.index, entry, { ...run });
+      }
     }
   } finally {
+    clearFlushTimer();
     unsubscribeGeneration();
-    useAppStore.getState().setArchiveVerifyRun(null);
+    if (pendingProbeUpdates.size > 0) {
+      flushBatch(null, true);
+    }
+    const state = useAppStore.getState();
+    for (const key of Object.keys(state.activeArchiveProbes)) {
+      state.setActiveArchiveProbe(generation, Number(key), null);
+    }
+    if (useAppStore.getState().archiveVerifyRun !== null) {
+      useAppStore.getState().setArchiveVerifyRun(null);
+    }
     bulkRunActive = false;
     if (bulkAbortController === abortController) {
       bulkAbortController = null;

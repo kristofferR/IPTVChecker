@@ -38,6 +38,7 @@ import { useDispatcharrStatsPush } from "./hooks/useDispatcharrStatsPush";
 import { useMenuEventBridge } from "./hooks/useMenuEventBridge";
 import { usePlaylistSources } from "./hooks/usePlaylistSources";
 import { useScan } from "./hooks/useScan";
+import { firstResultInChunks } from "./hooks/useScan.helpers";
 import { useSettings } from "./hooks/useSettings";
 import { type ArchivePlayOptions, useStreamPlayer } from "./hooks/useStreamPlayer";
 import { useUpdateCheck } from "./hooks/useUpdateCheck";
@@ -601,9 +602,7 @@ export default function App() {
   const [pendingPlaybackReason, setPendingPlaybackReason] = useState<
     "scan" | "archive_probe" | "sample_capture" | null
   >(null);
-  const archiveProbeActive = useAppStore((state) =>
-    Object.values(state.archiveProbes).some((probe) => probe.running),
-  );
+  const archiveProbeActive = useAppStore((state) => state.runningArchiveProbeCount > 0);
   const sampleCaptureActive = useAppStore((state) => state.sampleCaptureActive);
   const liveSelectedChannel = useAppStore(selectLiveSelectedChannel);
   const showHistory = useAppStore((s) => s.showHistory);
@@ -1060,7 +1059,7 @@ export default function App() {
       if (
         state.archiveVerifyRun ||
         state.archiveGuideTestRunning ||
-        Object.values(state.archiveProbes).some((entry) => entry.running) ||
+        state.runningArchiveProbeCount > 0 ||
         // A scan resets the clip path a finishing capture would attach.
         state.sampleCaptureActive
       ) {
@@ -1088,7 +1087,7 @@ export default function App() {
       }
 
       const appliedState = getStore();
-      if (Object.values(appliedState.archiveProbes).some((probe) => probe.running)) {
+      if (appliedState.runningArchiveProbeCount > 0) {
         await cancelArchiveProbes();
       }
 
@@ -1096,7 +1095,7 @@ export default function App() {
       if (
         refreshedState.archiveVerifyRun ||
         refreshedState.archiveGuideTestRunning ||
-        Object.values(refreshedState.archiveProbes).some((entry) => entry.running) ||
+        refreshedState.runningArchiveProbeCount > 0 ||
         refreshedState.sampleCaptureActive
       ) {
         return false;
@@ -1108,7 +1107,7 @@ export default function App() {
       const explicitSelection = applyResult.reapplied ? [] : selection;
       // Scans of a Dispatcharr source skip streams unlinked this session.
       const linked = dispatcharrLinkedIndices(
-        refreshedState.flatResults,
+        refreshedState.resultChunks,
         refreshedState.dispatcharrOrders,
       );
       const linkedSet = linked ? new Set(linked) : null;
@@ -1423,7 +1422,7 @@ export default function App() {
         // A Dispatcharr channel stands for all of its streams (Guide playback).
         getStore().setSelectedChannelIndices(
           expandDispatcharrSelection(
-            getDispatcharrView(getStore().flatResults, getStore().dispatcharrOrders),
+            getDispatcharrView(getStore().resultChunks, getStore().dispatcharrOrders),
             [result.index],
           ),
           1,
@@ -1440,7 +1439,7 @@ export default function App() {
       }
       if (
         isSingleConnectionPlaylist(getStore().playlist) &&
-        Object.values(getStore().archiveProbes).some((probe) => probe.running)
+        getStore().runningArchiveProbeCount > 0
       ) {
         pendingArchivePlaybackRef.current = null;
         getStore().setPendingPlaybackChannel(result);
@@ -1515,7 +1514,7 @@ export default function App() {
   const handleGuidePlayArchive = useCallback(
     (result: ChannelResult, options: ArchivePlayOptions) => {
       // The result may be a channel's catch-up stream; select the whole channel.
-      const view = getDispatcharrView(getStore().flatResults, getStore().dispatcharrOrders);
+      const view = getDispatcharrView(getStore().resultChunks, getStore().dispatcharrOrders);
       const primary = channelPrimary(view, result);
       getStore().setSelectedChannel(primary);
       getStore().setSelectedChannelIndices(expandDispatcharrSelection(view, [primary.index]), 1);
@@ -1528,7 +1527,7 @@ export default function App() {
         setPendingPlaybackReason("scan");
         return;
       }
-      if (singleConnection && Object.values(state.archiveProbes).some((probe) => probe.running)) {
+      if (singleConnection && state.runningArchiveProbeCount > 0) {
         pendingArchivePlaybackRef.current = options;
         state.setPendingPlaybackChannel(result);
         setPendingPlaybackReason("archive_probe");
@@ -1694,8 +1693,9 @@ export default function App() {
       getStore().setSidebarHidden(true);
     } else {
       if (!state.selectedChannel) {
-        if (state.flatResults.length > 0) {
-          getStore().setSelectedChannel(state.flatResults[0]);
+        const firstResult = firstResultInChunks(state.resultChunks);
+        if (firstResult) {
+          getStore().setSelectedChannel(firstResult);
         } else if (state.playlist && state.playlist.channels.length > 0) {
           getStore().setSelectedChannel(toPendingChannelResult(state.playlist.channels[0]));
         }

@@ -1345,6 +1345,7 @@ export default {
       loadingGuide: "Rehber yükleniyor...",
       programmesLabel: "Geri izlenebilir programlar",
       watchFromHere: "Buradan izle",
+      waitForPlaylistUpdate: "Oynatma listesinin güncellenmesinin bitmesini bekleyin",
       waitForScan: "Taramanın bitmesini bekleyin",
       stopPlaybackFirst: "Geri izlemeyi test etmeden önce oynatmayı durdurun",
       confirmExternalPlayerClosed:

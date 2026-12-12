@@ -1434,6 +1434,7 @@ export default {
       loadingGuide: "Carregando guia...",
       programmesLabel: "Programas de catch-up",
       watchFromHere: "Assistir daqui",
+      waitForPlaylistUpdate: "Aguarde a playlist terminar de atualizar",
       waitForScan: "Aguarde o fim da varredura",
       stopPlaybackFirst: "Pare a reprodução antes de testar o catch-up",
       confirmExternalPlayerClosed:
