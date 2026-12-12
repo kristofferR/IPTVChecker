@@ -70,7 +70,7 @@ export function prefersReducedMotion(): boolean {
 }
 
 /**
- * The opacity an interrupted fade had reached, so a reversed fallback fade
+ * The opacity an interrupted fade had reached, so a reversed transition
  * continues from it instead of jumping to fully hidden or fully shown. Null
  * when the animation did not animate opacity.
  */
@@ -154,7 +154,13 @@ export function runLightboxFlip(options: RunLightboxFlipOptions): Animation | nu
     const endTransform =
       direction === "open" ? IDENTITY_TRANSFORM : formatFlipTransform(sidebarFlip);
     element.style.transformOrigin = "top left";
-    keyframes = [{ transform: startTransform }, { transform: endTransform }];
+    keyframes =
+      midFlightOpacity !== null
+        ? [
+            { transform: startTransform, opacity: midFlightOpacity },
+            { transform: endTransform, opacity: 1 },
+          ]
+        : [{ transform: startTransform }, { transform: endTransform }];
   } else {
     element.style.transformOrigin = "center center";
     keyframes =

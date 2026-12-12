@@ -235,4 +235,66 @@ describe("lightboxFlip", () => {
       globalThis.getComputedStyle = originalGetComputedStyle;
     }
   });
+
+  test("preserves an interrupted theater fade's opacity when reopening spatially", () => {
+    const sidebarRect: RectLike = { left: 16, top: 80, width: 280, height: 157.5 };
+    const lightboxRect: RectLike = { left: 220, top: 100, width: 1000, height: 562.5 };
+    const midFlightRect: RectLike = { left: 230, top: 106, width: 980, height: 551.25 };
+    let fading = false;
+    const { element, animations } = createFakeElement(() =>
+      fading ? midFlightRect : lightboxRect,
+    );
+    const originalGetComputedStyle = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (() => ({
+      opacity: fading ? "0.4" : "1",
+    })) as unknown as typeof getComputedStyle;
+    try {
+      const closing = runLightboxFlip({
+        element,
+        direction: "close",
+        sidebarRect,
+        previousAnimation: null,
+        skipSpatial: true,
+      });
+      fading = true;
+      const origCancel = closing!.cancel.bind(closing);
+      closing!.cancel = () => {
+        fading = false;
+        origCancel();
+      };
+
+      const reopening = runLightboxFlip({
+        element,
+        direction: "open",
+        sidebarRect,
+        previousAnimation: closing,
+      });
+
+      expect(animations[0].cancelled).toBe(true);
+      expect(animations[1].keyframes).toEqual([
+        { opacity: 0.4, transform: "translate3d(10px, 6px, 0) scale(0.98, 0.98)" },
+        { opacity: 1, transform: "translate3d(0px, 0px, 0) scale(1, 1)" },
+      ]);
+
+      fading = true;
+      const cancelReopening = reopening!.cancel.bind(reopening);
+      reopening!.cancel = () => {
+        fading = false;
+        cancelReopening();
+      };
+      runLightboxFlip({
+        element,
+        direction: "close",
+        sidebarRect,
+        previousAnimation: reopening,
+      });
+      expect(animations[1].cancelled).toBe(true);
+      expect(animations[2].keyframes).toEqual([
+        { opacity: 0.4, transform: "translate3d(10px, 6px, 0) scale(0.98, 0.98)" },
+        { opacity: 1, transform: "translate3d(-204px, -20px, 0) scale(0.28, 0.28)" },
+      ]);
+    } finally {
+      globalThis.getComputedStyle = originalGetComputedStyle;
+    }
+  });
 });
