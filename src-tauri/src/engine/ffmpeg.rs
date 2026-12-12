@@ -2744,23 +2744,22 @@ async fn run_combined_diagnostics_using_binary(
     })
 }
 
-/// Extract the largest non-negative `time=HH:MM:SS.xx` progress value from
-/// ffmpeg stderr.
+/// FFmpeg separates live status updates with carriage returns. Metadata can
+/// also contain `time=`, so only read the field from video or audio stats.
 fn parse_ffmpeg_progress_secs(stderr: &str) -> Option<f64> {
-    let mut max_secs: Option<f64> = None;
-    for line in stderr.lines() {
-        let mut rest = line;
-        while let Some(pos) = rest.find("time=") {
-            rest = &rest[pos + 5..];
-            let token = rest.split_whitespace().next().unwrap_or("");
-            if let Some(secs) = parse_hms_duration_secs(token)
-                && secs >= 0.0
-            {
-                max_secs = Some(max_secs.map_or(secs, |prev| prev.max(secs)));
-            }
-        }
-    }
-    max_secs
+    stderr
+        .split(['\r', '\n'])
+        .filter(|line| {
+            line.starts_with("frame=") || line.starts_with("size=") || line.starts_with("Lsize=")
+        })
+        .filter_map(|line| {
+            let (_, progress) = line.split_once(" time=")?;
+            let (time, stats) = progress.split_once(" bitrate=")?;
+            stats.split_once(" speed=")?;
+            parse_hms_duration_secs(time.trim())
+        })
+        .filter(|secs| *secs >= 0.0)
+        .reduce(f64::max)
 }
 
 fn parse_hms_duration_secs(token: &str) -> Option<f64> {
@@ -3774,6 +3773,22 @@ Exiting with exit code -1482175992
             ),
             "http://185.245.2.107/live/user/pass/483974.ts"
         );
+    }
+
+    #[test]
+    fn profiling_ignores_metadata_timestamps_when_playback_stalls() {
+        let stderr = "    service_name    : Test time=00:01:00.00\n\
+frame=  148 fps= 25 q=-0.0 Lsize=N/A time=00:00:05.92 bitrate=N/A speed=0.5x\r\
+[AVIOContext] Statistics: 2000000 bytes read, 0 seeks\n";
+        assert_eq!(super::parse_ffmpeg_progress_secs(stderr), Some(5.92));
+        assert!(!super::profiling_window_elapsed(stderr, 10));
+        assert!(!super::profiling_completed_in_combined(
+            stderr, 10, 10, true, None, true,
+        ));
+        assert!(super::profiling_window_elapsed(
+            "size=N/A time=00:00:05.92 bitrate=N/A speed=1x\rsize=N/A time=00:00:10.00 bitrate=N/A speed=1x",
+            10,
+        ));
     }
 
     #[test]

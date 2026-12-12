@@ -96,6 +96,11 @@ impl SharedUrlResult {
         self.frozen_video = frozen_video && !self.audio_only;
     }
 
+    fn apply_standalone_profile(&mut self, profile: ffmpeg::BitrateProfile) {
+        self.apply_profile(profile.bitrate_kbps, profile.frozen_video);
+        self.video_bitrate.get_or_insert_with(|| "N/A".to_string());
+    }
+
     pub(crate) fn dead(
         stream_url: Option<String>,
         latency_ms: Option<u64>,
@@ -624,7 +629,7 @@ async fn probe_over_one_connection(
                 )
                 .await
             {
-                shared.apply_profile(profile.bitrate_kbps, profile.frozen_video);
+                shared.apply_standalone_profile(profile);
             }
 
             let png_fallback_result = if diag.screenshot_path.is_none()
@@ -1025,9 +1030,7 @@ async fn probe_in_parallel(
         )
         .await
         {
-            Ok(profile) => {
-                shared.apply_profile(profile.bitrate_kbps, profile.frozen_video);
-            }
+            Ok(profile) => shared.apply_standalone_profile(profile),
             Err(AppError::Cancelled) => {}
             Err(err) => log::warn!(
                 "Bitrate profiling failed for {}: {}",
@@ -4605,9 +4608,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_profile_keeps_the_probed_video_bitrate() {
+    fn empty_standalone_profile_uses_na_only_without_a_probed_bitrate() {
         let mut shared = make_shared_result();
+        let empty = ffmpeg::BitrateProfile {
+            bitrate_kbps: None,
+            frozen_video: false,
+        };
+        shared.apply_standalone_profile(empty.clone());
+        assert_eq!(shared.video_bitrate.as_deref(), Some("N/A"));
+
         shared.video_bitrate = Some("3200 kbps".to_string());
+        shared.apply_standalone_profile(empty);
+        assert_eq!(shared.video_bitrate.as_deref(), Some("3200 kbps"));
         shared.apply_profile(None, false);
         assert_eq!(shared.video_bitrate.as_deref(), Some("3200 kbps"));
         shared.apply_profile(Some(2100), false);
