@@ -811,6 +811,18 @@ describe("dispatcharr helpers", () => {
       ),
     ).toBe("http://dvr.example:9191");
 
+    // A bare endpoint marker changes where the server normalizer cuts the path.
+    for (const tail of ["api", "PrOxY", "output"]) {
+      expect(
+        dispatcharrServerOfProxyPlaylist(
+          preview([
+            "http://dvr.example:9191/proxy/ts/stream/1",
+            `http://dvr.example:9191/proxy/ts/stream/${tail}`,
+          ]),
+        ),
+      ).toBeNull();
+    }
+
     // Dot-segment path traversal escapes /proxy/ts/stream/ -> rejected.
     expect(
       dispatcharrServerOfProxyPlaylist(

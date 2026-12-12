@@ -248,30 +248,6 @@ export function appendStreamRows(rows: ChannelResult[]): void {
   });
 }
 
-/** Put back rows linked from Find streams after the results were rebuilt
- *  from the source (a source filter or Hide VOD), for channels still shown. */
-export function restoreAddedRows(): void {
-  const { resultChunks, dispatcharrAddedRows } = useAppStore.getState();
-  if (dispatcharrAddedRows.length === 0) return;
-  const channels = new Set<number>();
-  const streams = new Set<string>();
-  for (let c = 0; c < resultChunks.length; c += 1) {
-    const chunk = resultChunks[c];
-    for (let i = 0; i < chunk.length; i += 1) {
-      const ref = cachedDispatcharrIdsForResult(chunk[i]);
-      if (!ref) continue;
-      channels.add(ref.channelId);
-      streams.add(`${ref.channelId}:${ref.streamId}`);
-    }
-  }
-  appendStreamRows(
-    dispatcharrAddedRows.filter((row) => {
-      const ref = cachedDispatcharrIdsForResult(row);
-      return ref && channels.has(ref.channelId) && !streams.has(`${ref.channelId}:${ref.streamId}`);
-    }),
-  );
-}
-
 /** Link found provider streams to a channel, first or last in its order.
  *  Streams without a loaded row get one, so the channel shows them now. */
 export async function linkStreams(

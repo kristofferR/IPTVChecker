@@ -1654,6 +1654,7 @@ export function expandDispatcharrSelection(
 }
 
 const PROXY_STREAM_PATH = /\/proxy\/(?:ts|hls)\/stream\//i;
+const ENDPOINT_SEGMENTS = new Set(DISPATCHARR_ENDPOINTS.map(([marker]) => marker.slice(1, -1)));
 
 function isProxyStreamUrl(url: string): boolean {
   try {
@@ -1690,7 +1691,8 @@ function isSimpleProxyTail(url: string, from: number): boolean {
       return false;
     }
   }
-  return true;
+  // A trailing endpoint marker takes precedence over the earlier /proxy/.
+  return !ENDPOINT_SEGMENTS.has(url.slice(from).toLowerCase());
 }
 
 /** Same short, non-reversible key fingerprint the backend puts in source

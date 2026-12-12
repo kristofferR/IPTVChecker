@@ -566,8 +566,12 @@ export function ChannelTable({
   const filteredResults =
     dispatcharrExpanded?.filteredResults ?? nonDispatcharrRows ?? EMPTY_ROW_VIEW;
   const rowMeta = dispatcharrExpanded?.rowMeta ?? null;
+  filteredResultsRef.current = filteredResults;
 
   const estimatedRowHeight = channelRowHeightPixels(channelLogoSize);
+  // TanStack remeasures every row when getItemKey changes. Chunk positions
+  // survive status updates, while materialized views can reorder on any filter.
+  const rowOrder = filteredResults.isChunkBacked ? resultPositions : filteredResults;
   const getVirtualItemKey = useCallback(
     (index: number) => {
       const meta = rowMeta?.[index];
@@ -576,12 +580,9 @@ export function ChannelTable({
           ? `c${meta.channel.channelId}`
           : `s${meta.channel.channelId}:${meta.entry.ref.streamId}`;
       }
-      return filteredResults.at(index)?.index ?? index;
+      return filteredResultsRef.current.at(index)?.index ?? index;
     },
-    // TanStack Virtual memoizes its key map by callback identity. Filters and
-    // sorting can reorder rows without changing the item count, so the
-    // callback must change with the ordered results.
-    [filteredResults, rowMeta],
+    [rowOrder, sortDir, rowMeta],
   );
 
   const virtualizer = useVirtualizer({
@@ -602,7 +603,6 @@ export function ChannelTable({
     virtualizer.measure();
   }, [channelLogoSize, virtualizer]);
 
-  filteredResultsRef.current = filteredResults;
   const rowMetaRef = useRef(rowMeta);
   rowMetaRef.current = rowMeta;
   selectedIndicesRef.current = selectedIndices;

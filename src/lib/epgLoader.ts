@@ -134,18 +134,20 @@ export function ensureEpgLoaded(): Promise<void> {
     }
     return epgLoad.promise;
   }
-  const waitForCancel = pendingEpgCancel;
-  const promise = waitForCancel.then(() => {
-    if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
-      return;
-    }
+  // Cancellation can replace a load with another for the very same key.
+  function currentLoad() {
+    if (epgLoad?.promise !== promise) return null;
+    if (getEpgLoadRequest().key !== key) epgLoad = null;
+    return epgLoad;
+  }
+  const promise: Promise<void> = pendingEpgCancel.then(() => {
+    if (!currentLoad()) return;
     return loadEpg(sources, tvgIds).then(
       (summary) => {
-        if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
-          return;
-        }
-        epgLoad.summary = summary;
-        epgLoad.loadedAt = Date.now();
+        const request = currentLoad();
+        if (!request) return;
+        request.summary = summary;
+        request.loadedAt = Date.now();
         useAppStore.getState().setEpgLoadSummary(summary);
         logger.info(
           "[EPG] Loaded",
@@ -156,19 +158,15 @@ export function ensureEpgLoaded(): Promise<void> {
         );
         if (summary.failed_sources.length > 0) {
           logger.warn("[EPG] Some sources failed to load:", summary.failed_sources.length);
-          if (summary.sources_loaded === 0 && epgLoad?.key === key) {
+          if (summary.sources_loaded === 0 && epgLoad === request) {
             epgLoad = null;
           }
         }
       },
       (error) => {
-        if (epgLoad?.key !== key || getEpgLoadRequest().key !== key) {
-          return;
-        }
+        if (!currentLoad()) return;
+        epgLoad = null;
         logger.warn("[EPG] Load failed:", error);
-        if (epgLoad?.key === key) {
-          epgLoad = null;
-        }
         throw error;
       },
     );

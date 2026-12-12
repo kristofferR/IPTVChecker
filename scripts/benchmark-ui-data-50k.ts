@@ -9,6 +9,7 @@
  * Run: bun run scripts/benchmark-ui-data-50k.ts [--json]
  */
 import "../tests/setup";
+import { Virtualizer } from "@tanstack/react-virtual";
 import { LogLevel } from "@tauri-apps/plugin-log";
 import {
   applyResultUpdates,
@@ -307,6 +308,8 @@ function main(): void {
       "scan.defaultTable.prepopulated50k.batch1_2k",
       () => {
         let collections = buildResultCollections(pending50k);
+        // ChannelTable keeps the key callback stable while chunk positions are unchanged.
+        const order = collections.positions;
         const publish = () => {
           useAppStore.getState().applyScanFlush(
             {
@@ -319,12 +322,6 @@ function main(): void {
             },
             null,
           );
-        };
-        publish();
-        let checksum = 0;
-        for (let i = 0; i < 2_000; i += 1) {
-          collections = applyResultUpdates(collections, [results50k[i]]);
-          publish();
           const state = useAppStore.getState();
           const view = resolveDefaultTableRows(
             state.resultChunks,
@@ -335,8 +332,31 @@ function main(): void {
             "index",
             "asc",
           );
-          for (let r = 0; r < 30; r += 1) {
-            checksum += view.at(r)?.index ?? 0;
+          if (state.resultPositions !== order || !view.isChunkBacked) {
+            throw new Error("default table order invalidated by status update");
+          }
+          return view;
+        };
+        let view = publish();
+        const virtualizer = new Virtualizer({
+          count: view.length,
+          getScrollElement: () => null,
+          getItemKey: (index) => view.at(index)?.index ?? index,
+          estimateSize: () => 34,
+          initialRect: { width: 1200, height: 1020 },
+          overscan: 20,
+          observeElementRect: () => {},
+          observeElementOffset: () => {},
+          scrollToFn: () => {},
+        });
+        virtualizer.getVirtualItems();
+        let checksum = 0;
+        for (let i = 0; i < 2_000; i += 1) {
+          collections = applyResultUpdates(collections, [results50k[i]]);
+          view = publish();
+          virtualizer.setOptions({ ...virtualizer.options, count: view.length });
+          for (const row of virtualizer.getVirtualItems()) {
+            checksum += view.at(row.index)?.index ?? 0;
           }
         }
         if (checksum <= 0) throw new Error("unexpected checksum");
