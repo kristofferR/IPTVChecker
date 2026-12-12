@@ -1156,7 +1156,11 @@ export function useStreamPlayer(options?: UseStreamPlayerOptions): UseStreamPlay
         try {
           await connection.ready;
         } catch {
-          failCurrentAttempt("Unable to play stream");
+          if (isCurrentPlayback()) {
+            // No media route ran: clear the intent and report the playback
+            // error without asking the caller to recheck channel health.
+            finalizePlaybackFailure(result, "Unable to play stream", false);
+          }
           return;
         }
         if (!isCurrentPlayback()) return;

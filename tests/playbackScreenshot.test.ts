@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import type { ArchiveDownload } from "../src/lib/archiveDownload";
 import {
   blocksPlaybackScreenshot,
+  blocksPlaybackScreenshotForPlayer,
   captureVideoFrame,
   computeThumbnailDimensions,
   enqueueFallbackCapture,
@@ -12,6 +14,14 @@ import {
   PlaybackCaptureQueue,
   parseCanvasDataUrl,
 } from "../src/lib/playbackScreenshot";
+import {
+  cacheScreenshot,
+  clearScreenshotCache,
+  getCachedScreenshot,
+  invalidateScreenshot,
+  screenshotCacheRevision,
+  subscribeScreenshotCache,
+} from "../src/lib/screenshotCache";
 import {
   cancelScan,
   captureSampleClip,
@@ -59,6 +69,42 @@ describe("playbackScreenshot", () => {
     expect(blocksPlaybackScreenshot({ ...idle, externalLaunchPendingCount: 1 })).toBe(true);
     expect(blocksPlaybackScreenshot({ ...idle, archiveGuideTestRunning: true })).toBe(true);
     expect(blocksPlaybackScreenshot({ ...idle, runningArchiveProbeCount: 1 })).toBe(true);
+    expect(
+      blocksPlaybackScreenshot({
+        ...idle,
+        archiveDownloads: {
+          recording: { status: "running" } as ArchiveDownload,
+        },
+      }),
+    ).toBe(true);
+  });
+
+  test("terminal errors allow queue drain but active playback still blocks it", () => {
+    expect(blocksPlaybackScreenshotForPlayer(true, "error")).toBe(false);
+    expect(blocksPlaybackScreenshotForPlayer(true, "idle")).toBe(false);
+    expect(blocksPlaybackScreenshotForPlayer(true, "loading")).toBe(true);
+    expect(blocksPlaybackScreenshotForPlayer(true, "playing")).toBe(true);
+    expect(blocksPlaybackScreenshotForPlayer(false, "playing")).toBe(false);
+  });
+
+  test("publishing replacement bytes invalidates the stable path and notifies sidebar readers", () => {
+    clearScreenshotCache();
+    cacheScreenshot("stable.png", "first frame");
+    cacheScreenshot("other.png", "other frame");
+    let notifications = 0;
+    const unsubscribe = subscribeScreenshotCache(() => {
+      notifications += 1;
+    });
+    const before = screenshotCacheRevision();
+    invalidateScreenshot("stable.png");
+    expect(getCachedScreenshot("stable.png")).toBeUndefined();
+    expect(getCachedScreenshot("other.png")).toBe("other frame");
+    expect(screenshotCacheRevision()).toBeGreaterThan(before);
+    expect(notifications).toBe(1);
+    cacheScreenshot("stable.png", "second frame");
+    expect(getCachedScreenshot("stable.png")).toBe("second frame");
+    unsubscribe();
+    clearScreenshotCache();
   });
 
   test("foreground IPC waits for capture exit and overlapping starts share a reservation", async () => {

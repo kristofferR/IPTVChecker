@@ -266,7 +266,12 @@ fn playback_screenshot_stem(source: &str, url: &str) -> String {
 fn playback_screenshot_destination(dir: &Path, stem: &str, ext: &str, custom: bool) -> PathBuf {
     if custom {
         // User-selected folders retain captures; only the app cache reuses paths.
-        dir.join(format!("{stem}-{:016x}.{ext}", rand::random::<u64>()))
+        let suffix = format!("-{:016x}.{ext}", rand::random::<u64>());
+        let mut end = stem.len().min(255 - suffix.len());
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        dir.join(format!("{}{suffix}", &stem[..end]))
     } else {
         dir.join(format!("{stem}.{ext}"))
     }
@@ -371,7 +376,9 @@ pub async fn save_playback_screenshot(
     .map_err(|error| AppError::Other(format!("Failed to save playback screenshot: {}", error)))??;
 
     register_media_root(&app, &output_dir);
-    Ok(saved_path.to_string_lossy().to_string())
+    let saved_path = saved_path.to_string_lossy().into_owned();
+    (&app as &dyn Host).emit("playback-screenshot://saved", &saved_path);
+    Ok(saved_path)
 }
 
 /// With no reservation change, cancel only this window's capture.
@@ -503,7 +510,9 @@ pub async fn capture_playback_screenshot(
             if let Some(dir) = destination.parent() {
                 register_media_root(&app, dir);
             }
-            Ok(Some(destination.to_string_lossy().into_owned()))
+            let destination = destination.to_string_lossy().into_owned();
+            (&app as &dyn Host).emit("playback-screenshot://saved", &destination);
+            Ok(Some(destination))
         }
         Err(AppError::Cancelled) => Ok(None),
         Err(error) => Err(error),
@@ -933,20 +942,35 @@ mod tests {
     }
 
     #[test]
-    fn custom_playback_capture_retains_short_unicode_names() {
+    fn custom_playback_capture_bounds_complete_utf8_filename() {
         let dir = std::env::temp_dir().join(format!("iptv-unicode-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
-        let stem = playback_screenshot_name(
-            "source",
-            "https://example.com/live.ts",
-            42,
-            &"界".repeat(60),
-            true,
-        );
-        let path = playback_screenshot_destination(&dir, &stem, "png", true);
-        assert!(path.file_name().unwrap().to_str().unwrap().len() <= 255);
-        write_playback_screenshot_file(&path, b"image").unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), b"image");
+        for title in [
+            "界".repeat(60),
+            "界".repeat(75),
+            "😀".repeat(200),
+            "a".repeat(400),
+        ] {
+            for index in [0, usize::MAX - 1] {
+                for ext in ["png", "webp"] {
+                    let stem = playback_screenshot_name(
+                        "source",
+                        "https://example.com/live.ts",
+                        index,
+                        &title,
+                        true,
+                    );
+                    let path = playback_screenshot_destination(&dir, &stem, ext, true);
+                    assert!(path.file_name().unwrap().to_str().unwrap().len() <= 255);
+                    assert_ne!(
+                        path,
+                        playback_screenshot_destination(&dir, &stem, ext, true)
+                    );
+                    write_playback_screenshot_file(&path, b"image").unwrap();
+                    assert_eq!(std::fs::read(path).unwrap(), b"image");
+                }
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

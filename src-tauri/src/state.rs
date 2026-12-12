@@ -82,6 +82,7 @@ pub struct LocalPlaybackState {
     pub request_id: String,
     pub cancel: CancellationToken,
     pub proxy: Option<CastProxyHandle>,
+    pub finished: CancellationToken,
 }
 
 impl Drop for LocalPlaybackState {
@@ -93,7 +94,31 @@ impl Drop for LocalPlaybackState {
 #[derive(Default)]
 struct PlaybackScreenshots {
     blocked_windows: HashSet<String>,
+    backend_users: usize,
     active: Option<(String, CancellationToken, CancellationToken)>,
+}
+
+/// Owned by the provider worker, so closing/reloading a window cannot release
+/// the thumbnail gate before the worker has killed and reaped its child.
+pub struct BackendPlaybackReservation {
+    state: Arc<AppState>,
+    pub finished: CancellationToken,
+    capture_finished: Option<CancellationToken>,
+}
+
+impl BackendPlaybackReservation {
+    pub async fn ready(&self) {
+        if let Some(finished) = &self.capture_finished {
+            finished.cancelled().await;
+        }
+    }
+}
+
+impl Drop for BackendPlaybackReservation {
+    fn drop(&mut self) {
+        self.state.screenshots().backend_users -= 1;
+        self.finished.cancel();
+    }
 }
 
 pub struct PlaybackCapture<'a> {
@@ -195,6 +220,20 @@ impl AppState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub fn reserve_backend_playback(self: &Arc<Self>) -> BackendPlaybackReservation {
+        let mut gate = self.screenshots();
+        gate.backend_users += 1;
+        let capture_finished = gate.active.as_ref().map(|(_, cancel, finished)| {
+            cancel.cancel();
+            finished.clone()
+        });
+        BackendPlaybackReservation {
+            state: self.clone(),
+            finished: CancellationToken::new(),
+            capture_finished,
+        }
+    }
+
     pub async fn try_playback_capture(&self, window: &str) -> Option<PlaybackCapture<'_>> {
         // Casts and manual captures can survive a webview reload, which clears
         // that webview's reservations. Their backend lifetime still wins.
@@ -207,6 +246,7 @@ impl AppState {
         let scans = self.window_scan_states.lock().await;
         let mut gate = self.screenshots();
         if !gate.blocked_windows.is_empty()
+            || gate.backend_users > 0
             || gate.active.is_some()
             || scans.values().any(|scan| scan.scanning)
         {
@@ -507,6 +547,63 @@ mod tests {
         assert!(state.try_playback_capture("first").await.is_none());
         state.release_playback_capture_block("second");
         assert!(state.try_playback_capture("first").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn backend_reservations_wait_for_thumbnail_and_survive_window_release() {
+        let state = Arc::new(AppState::new());
+        let capture = state
+            .try_playback_capture("thumbnail-window")
+            .await
+            .unwrap();
+        let recording = state.reserve_backend_playback();
+        {
+            let ready = recording.ready();
+            tokio::pin!(ready);
+            assert!(capture.cancel.is_cancelled());
+            assert!(futures::poll!(&mut ready).is_pending());
+            drop(capture);
+            ready.await;
+        }
+        let remux = state.reserve_backend_playback();
+        remux.ready().await;
+        let finished = remux.finished.clone();
+        state.clear_playback_capture_window("playback-window");
+        state.release_playback_capture_block("playback-window");
+        assert!(state.try_playback_capture("third-window").await.is_none());
+        drop(remux);
+        assert!(finished.is_cancelled());
+        assert!(state.try_playback_capture("third-window").await.is_none());
+        drop(recording);
+        assert!(state.try_playback_capture("third-window").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn stopped_local_session_keeps_gate_until_worker_finishes() {
+        let state = Arc::new(AppState::new());
+        let reservation = state.reserve_backend_playback();
+        let finished = reservation.finished.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let session = super::LocalPlaybackState {
+            request_id: "synthetic-remux".into(),
+            cancel: cancel.clone(),
+            proxy: None,
+            finished: finished.clone(),
+        };
+        let (exit, exited) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(async move {
+            let _reservation = reservation;
+            cancel.cancelled().await;
+            // Represents the worker's asynchronous kill and wait.
+            let _ = exited.await;
+        });
+        drop(session);
+        assert!(!finished.is_cancelled());
+        assert!(state.try_playback_capture("other-window").await.is_none());
+        exit.send(()).unwrap();
+        worker.await.unwrap();
+        finished.cancelled().await;
+        assert!(state.try_playback_capture("other-window").await.is_some());
     }
 
     #[tokio::test]

@@ -380,7 +380,7 @@ export function useScan() {
       const batch = pendingResults.current;
       pendingResults.current = [];
       const current = getCollections();
-      const applied = applyResultUpdates(current, batch);
+      const applied = applyResultUpdates(current, batch, true);
       if (applied !== current) {
         nextCollections = applied;
       }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isSingleConnectionPlaylist, type PlayerState } from "../lib/playbackMeta";
 import {
   blocksPlaybackScreenshot,
+  blocksPlaybackScreenshotForPlayer,
   captureVideoFrame,
   enqueueFallbackCapture,
   fallbackTarget,
@@ -9,6 +10,7 @@ import {
   needsPlaybackScreenshot,
   PlaybackCaptureQueue,
 } from "../lib/playbackScreenshot";
+import { invalidateScreenshot } from "../lib/screenshotCache";
 import {
   cancelPlaybackScreenshot,
   capturePlaybackScreenshot,
@@ -102,6 +104,7 @@ export function usePlaybackScreenshot({
       channelUrl: string,
       screenshotPath: string,
     ) => {
+      invalidateScreenshot(screenshotPath);
       const state = useAppStore.getState();
       if (playlistSourceKey(state.playlist) !== expectedSourceKey) return;
       const current = selectResultByIndex(state, channelIndex);
@@ -225,7 +228,8 @@ export function usePlaybackScreenshot({
   ]);
 
   const singleConnection = isSingleConnectionPlaylist(playlist);
-  const blockedByActivity = busy || (singleConnection && playerState !== "idle");
+  const blockedByActivity =
+    busy || blocksPlaybackScreenshotForPlayer(singleConnection, playerState);
 
   useEffect(() => {
     const captures = queue.current;

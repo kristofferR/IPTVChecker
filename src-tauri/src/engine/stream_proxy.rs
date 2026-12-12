@@ -1553,6 +1553,8 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                     .unwrap_or_else(|_| HeaderValue::from_static("TiviMate/5.1.6 (Android 12)"));
 
                 if request.remux {
+                    let reservation = state.reserve_backend_playback();
+                    reservation.ready().await;
                     let user_agent_text =
                         user_agent.to_str().unwrap_or("TiviMate/5.1.6 (Android 12)");
                     let child = match spawn_playback_remux(
@@ -1615,6 +1617,7 @@ pub async fn start_streaming_proxy(host: Arc<dyn EngineHost>) -> std::io::Result
                         telemetry.clone(),
                     )
                     .await;
+                    drop(reservation);
                     if let Some(telemetry) = &telemetry {
                         telemetry.outcome(forward.outcome);
                     }
@@ -1913,6 +1916,72 @@ fn parse_stream_request(request: &str, key: &str) -> Option<StreamRequest> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn proxy_remux_blocks_thumbnail_until_upstream_and_process_exit() {
+        use crate::engine::host::HeadlessHost;
+
+        let host = HeadlessHost::new(std::env::temp_dir(), Default::default(), |_, _| {});
+        if std::process::Command::new(resolve_binary(&host, "ffmpeg"))
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("Skipping remux lifecycle test: optional ffmpeg is unavailable");
+            return;
+        }
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = start_streaming_proxy(host.share()).await.unwrap();
+        let url = format!("http://{}/archive.ts", upstream.local_addr().unwrap());
+        let mut request = url::Url::parse(&format!("http://127.0.0.1:{port}/stream")).unwrap();
+        request.query_pairs_mut().extend_pairs([
+            ("url", url.as_str()),
+            ("remux", "1"),
+            ("key", STREAM_KEY.as_str()),
+        ]);
+        let response = reqwest::Client::new()
+            .get(request)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let (mut provider, _) = tokio::time::timeout(Duration::from_secs(5), upstream.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        crate::engine::proxy_common::read_http_request_head(&mut provider, 8192)
+            .await
+            .unwrap();
+        drop(response);
+        host.app_state().clear_playback_capture_window("player");
+        assert!(
+            host.app_state()
+                .try_playback_capture("thumbnail")
+                .await
+                .is_none()
+        );
+        provider
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(provider);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if host
+                    .app_state()
+                    .try_playback_capture("thumbnail")
+                    .await
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("remux process should release its reservation after exit");
+    }
+
     #[tokio::test]
     async fn capture_proxy_preserves_redirected_manifest_content_type() {
         use crate::engine::host::HeadlessHost;

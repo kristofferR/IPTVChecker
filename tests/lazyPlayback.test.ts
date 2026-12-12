@@ -1,4 +1,5 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
+import * as tauriEvents from "@tauri-apps/api/event";
 import React, { act, StrictMode, useEffect, useLayoutEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { CastSessionBanner } from "../src/components/AppBanners";
@@ -6,6 +7,7 @@ import { DispatcharrFindPanel } from "../src/components/DispatcharrFindPanel";
 import { ExportMenu, shouldExecuteMenuExportRequest } from "../src/components/ExportMenu";
 import { LazyFeature } from "../src/components/FeatureErrorBoundary";
 import { SampleClipRow } from "../src/components/SampleClipRow";
+import SelectedChannelSidebar from "../src/components/SelectedChannelSidebar";
 import ToolbarFull, { preloadExportMenu } from "../src/components/ToolbarFull";
 import {
   type UseChromecastDeps,
@@ -52,6 +54,11 @@ import {
   registerPlaybackTelemetryReset,
 } from "../src/lib/playbackTelemetryBridge";
 import { isScanActive } from "../src/lib/scanState";
+import {
+  cacheScreenshot,
+  clearScreenshotCache,
+  getCachedScreenshot,
+} from "../src/lib/screenshotCache";
 import type {
   CastMediaRequest,
   CastSession,
@@ -3358,6 +3365,66 @@ test("a scan interruption stays visible after the sample row is reset to pending
       await act(async () => root.unmount());
       globalThis.requestAnimationFrame = requestFrame;
       globalThis.cancelAnimationFrame = cancelFrame;
+    }
+  });
+});
+
+test("sidebar invalidates a remotely published frame and releases its native listener", async () => {
+  await withMinimalDom(async (container) => {
+    const previous = useAppStore.getState();
+    const root = createRoot(container);
+    const stop = mock(() => {});
+    let onSaved: tauriEvents.EventCallback<string> | undefined;
+    const listen = spyOn(tauriEvents, "listen").mockImplementation((event, handler) => {
+      expect(event).toBe("playback-screenshot://saved");
+      onSaved = handler as tauriEvents.EventCallback<string>;
+      return Promise.resolve(stop);
+    });
+    const noop = () => {};
+    try {
+      useAppStore.setState({ selectedChannel: null });
+      await act(async () => {
+        root.render(
+          React.createElement(SelectedChannelSidebar, {
+            sidebarWidth: 300,
+            onResizeStart: noop,
+            streamPlayer: {
+              ...makeMockPlayer().player,
+              activeChannelUrl: null,
+              activeSourceKey: null,
+            },
+            chromecast: {
+              devices: [],
+              discovering: false,
+              session: null,
+              error: null,
+              refreshDevices: async () => {},
+              cast: async () => {},
+              stop: async () => {},
+            },
+            onPlayChannel: noop,
+            onPlayArchive: noop,
+            onScanChannel: noop,
+            onCaptureSample: async () => {},
+            onStopPlayer: noop,
+            onCastStart: async () => {},
+            onOpenExternal: noop,
+          }),
+        );
+      });
+      cacheScreenshot("stable.png", "old frame");
+      cacheScreenshot("unrelated.png", "keep frame");
+      await act(async () => {
+        onSaved!({ event: "playback-screenshot://saved", id: 1, payload: "stable.png" });
+      });
+      expect(getCachedScreenshot("stable.png")).toBeUndefined();
+      expect(getCachedScreenshot("unrelated.png")).toBe("keep frame");
+    } finally {
+      await act(async () => root.unmount());
+      expect(stop).toHaveBeenCalledTimes(1);
+      listen.mockRestore();
+      clearScreenshotCache();
+      useAppStore.setState(previous);
     }
   });
 });

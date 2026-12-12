@@ -1,5 +1,5 @@
 import type { AppStore } from "../store/types";
-import { isSingleConnectionPlaylist } from "./playbackMeta";
+import { isSingleConnectionPlaylist, type PlayerState } from "./playbackMeta";
 import { isScanActive } from "./scanState";
 import type { ChannelResult, ScreenshotFormat } from "./types";
 
@@ -18,9 +18,16 @@ export function blocksPlaybackScreenshot(state: AppStore): boolean {
         state.externalPlaybackActive ||
         state.externalLaunchPendingCount > 0 ||
         state.archiveGuideTestRunning ||
+        Object.values(state.archiveDownloads).some((download) => download.status === "running") ||
         state.archiveVerifyRun !== null ||
         state.runningArchiveProbeCount > 0))
   );
+}
+
+export function blocksPlaybackScreenshotForPlayer(singleConnection: boolean, state: PlayerState) {
+  // Terminal errors release the playback attempt. The backend gate still
+  // refuses capture while any cancelled provider worker is tearing down.
+  return singleConnection && (state === "loading" || state === "playing");
 }
 
 export function needsPlaybackScreenshot(result: ChannelResult | null): result is ChannelResult {

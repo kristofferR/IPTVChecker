@@ -649,6 +649,7 @@ export function isRunScopedEventForActiveRun(
 export function applyResultUpdates(
   previous: ScanResultCollections,
   batch: ChannelResult[],
+  preserveScreenshots = false,
 ): ScanResultCollections {
   if (batch.length === 0) {
     return previous;
@@ -751,7 +752,7 @@ export function applyResultUpdates(
   };
 
   for (let i = 0; i < batch.length; i += 1) {
-    const result = batch[i];
+    let result = batch[i];
     const position = lookupPosition(result.index);
     // Read through the working chunks, not `previous`: an index first seen
     // earlier in this same batch already has a position past the end of the
@@ -763,6 +764,20 @@ export function applyResultUpdates(
 
     if (previousResult === result) {
       continue;
+    }
+
+    // A scan can finish after playback published a frame for this row.
+    if (
+      preserveScreenshots &&
+      !result.screenshot_path &&
+      previousResult?.screenshot_path &&
+      previousResult.url === result.url
+    ) {
+      result = {
+        ...result,
+        screenshot_path: previousResult.screenshot_path,
+        screenshot_error_reason: null,
+      };
     }
 
     if (!previousResult) {
