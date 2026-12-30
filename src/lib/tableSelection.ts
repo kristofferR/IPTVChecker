@@ -1,8 +1,7 @@
 import type { DispatcharrView } from "./dispatcharr";
 
 export type TableSelectionRow =
-  | { kind: "channel"; channelId: number }
-  | { kind: "stream"; index: number };
+  { kind: "channel"; channelId: number } | { kind: "stream"; index: number };
 
 /** Keep channel identity separately from its current primary and member streams. */
 export function captureTableSelection(

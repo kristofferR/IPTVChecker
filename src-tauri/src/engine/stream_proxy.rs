@@ -5690,29 +5690,7 @@ segment.ts
     }
 
     #[test]
-    fn explicit_proxy_validation_fails_closed_on_urls_reqwest_would_discard() {
-        // Prove these URLs are accepted by raw `reqwest::Proxy::all` yet
-        // silently turned into an empty `proxies: [Matcher]` (unguarded direct
-        // connection!) inside `reqwest`/`hyper-util`.
-        let silently_discarded_by_reqwest = [
-            "ftp://127.0.0.1:21",
-            "ws://127.0.0.1:8080",
-            "socks://127.0.0.1:1080",
-        ];
-        for raw in silently_discarded_by_reqwest {
-            let raw_proxy = reqwest::Proxy::all(raw)
-                .expect("reqwest::Proxy::all unexpectedly rejected test vector");
-            let raw_client = reqwest::Client::builder()
-                .no_proxy()
-                .proxy(raw_proxy)
-                .build()
-                .expect("raw client should build");
-            assert!(
-                format!("{raw_client:?}").contains("proxies: [Matcher]"),
-                "expected reqwest to silently discard intercept for {raw:?}, got {raw_client:?}"
-            );
-        }
-
+    fn explicit_proxy_validation_fails_closed_on_invalid_or_unsupported_urls() {
         let discarded_or_invalid = [
             "ftp://127.0.0.1:21",
             "ws://127.0.0.1:8080",

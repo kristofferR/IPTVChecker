@@ -16,11 +16,7 @@ export function hasPresentedVideoFrame(
   return quality.totalVideoFrames > quality.droppedVideoFrames;
 }
 export type PlaybackRecoveryIssue =
-  | "startup_failure"
-  | "media_error"
-  | "library_error"
-  | "watchdog_stall"
-  | "ended";
+  "startup_failure" | "media_error" | "library_error" | "watchdog_stall" | "ended";
 
 interface PlaybackRecoveryDecisionRetry {
   kind: "retry";

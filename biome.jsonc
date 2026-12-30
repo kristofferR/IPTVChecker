@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.6.4/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
   "files": {
     // Only the hand-written frontend and its tests. dist/ and the ts-rs
     // bindings are generated, and agent worktrees under .worktrees/ carry

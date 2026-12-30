@@ -103,13 +103,7 @@ export async function verifyAllArchives(
 
 /** What keeps a verification run from starting right now. */
 export type ArchiveVerifyBlocker =
-  | "verifying"
-  | "updating"
-  | "scanning"
-  | "otherTest"
-  | "download"
-  | "capture"
-  | "playback";
+  "verifying" | "updating" | "scanning" | "otherTest" | "download" | "capture" | "playback";
 
 export function archiveVerifyBlocker(state = useAppStore.getState()): ArchiveVerifyBlocker | null {
   if (bulkRunActive || state.archiveVerifyRun) return "verifying";
