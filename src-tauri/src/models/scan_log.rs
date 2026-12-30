@@ -62,6 +62,20 @@ pub fn cap_diagnostics_output(output: String) -> String {
     format!("[... truncated {} bytes ...]\n{}", start, &output[start..])
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ChannelAttemptDebugLog {
+    pub attempt: u32,
+    pub timeout_secs: f64,
+    pub started_at_epoch_ms: u64,
+    pub ended_at_epoch_ms: u64,
+    pub verdict: String,
+    pub reason: Option<String>,
+    pub http_status_codes: Vec<u16>,
+    pub redirect_chain: Vec<String>,
+    pub bytes_transferred: u64,
+    pub ttfb_ms: Option<u64>,
+}
+
 #[cfg(test)]
 mod cap_tests {
     use super::{MAX_DIAGNOSTICS_OUTPUT_BYTES, cap_diagnostics_output};
@@ -75,18 +89,4 @@ mod cap_tests {
         let untouched = cap_diagnostics_output("y".repeat(MAX_DIAGNOSTICS_OUTPUT_BYTES));
         assert_eq!(untouched.len(), MAX_DIAGNOSTICS_OUTPUT_BYTES);
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ChannelAttemptDebugLog {
-    pub attempt: u32,
-    pub timeout_secs: f64,
-    pub started_at_epoch_ms: u64,
-    pub ended_at_epoch_ms: u64,
-    pub verdict: String,
-    pub reason: Option<String>,
-    pub http_status_codes: Vec<u16>,
-    pub redirect_chain: Vec<String>,
-    pub bytes_transferred: u64,
-    pub ttfb_ms: Option<u64>,
 }

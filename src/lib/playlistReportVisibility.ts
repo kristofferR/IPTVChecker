@@ -1,10 +1,5 @@
 export type ReportScanState =
-  | "idle"
-  | "scanning"
-  | "paused"
-  | "cancelling"
-  | "complete"
-  | "cancelled";
+  "idle" | "scanning" | "paused" | "cancelling" | "complete" | "cancelled";
 
 export interface ReportScanProgressSnapshot {
   completed: number;

@@ -253,14 +253,10 @@ export class LazyCastActionQueue {
 export type NativeCastReadiness = "unknown" | "active" | "stopped";
 
 export type NativeCastProbeResult =
-  | { status: "active" }
-  | { status: "stopped" }
-  | { status: "unknown"; error: unknown };
+  { status: "active" } | { status: "stopped" } | { status: "unknown"; error: unknown };
 
 export type CastStopOutcome =
-  | { kind: "ready" }
-  | { kind: "aborted_stale" }
-  | { kind: "failed"; error: unknown };
+  { kind: "ready" } | { kind: "aborted_stale" } | { kind: "failed"; error: unknown };
 
 export type ConnectionCastCheckOutcome =
   | { kind: "active" }

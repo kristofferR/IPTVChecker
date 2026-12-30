@@ -27,7 +27,7 @@ export default {
     unknown: "Không xác định",
     loading: "Đang tải…",
     error: "Lỗi",
-    channels: { other: "{count} kênh" },
+    channels: { one: "{count} kênh", other: "{count} kênh" },
   },
   format: {
     status: {
@@ -73,6 +73,7 @@ export default {
     invalidExtendedTimeout: "Thời gian chờ mở rộng không hợp lệ: phải lớn hơn 0 giây",
     streamReadInterrupted: "Đọc luồng bị gián đoạn: {error}",
     insufficientData: {
+      one: "Không có dữ liệu (không đủ dữ liệu luồng: {count} byte)",
       other: "Không có dữ liệu (không đủ dữ liệu luồng: {count} byte)",
     },
     manifestTooLarge: "Nội dung manifest vượt quá giới hạn {size} MiB",
@@ -134,6 +135,7 @@ export default {
     unreachable: {
       one: "Không thể kết nối tới máy chủ ({reason})",
       mirrors: {
+        one: 'Không thể kết nối tới máy chủ nào trong {count} máy chủ của "{name}" ({reasons})',
         other: 'Không thể kết nối tới máy chủ nào trong {count} máy chủ của "{name}" ({reasons})',
       },
     },
@@ -218,6 +220,7 @@ export default {
     notices: {
       openPlaylistForHistory: "Hãy mở một danh sách phát để xem lịch sử quét.",
       openedMultiple: {
+        one: "Đã mở {count} mục. Đã tải mục đầu tiên.",
         other: "Đã mở {count} mục. Đã tải mục đầu tiên.",
       },
       droppedNotPlaylist: "Tệp được thả không phải danh sách phát M3U/M3U8.",
@@ -267,10 +270,12 @@ export default {
     },
     providerDown: {
       allFailed: {
+        one: "Tất cả {count} luồng từ {account} đều thất bại do {cause}. Nhà cung cấp hoặc URL máy chủ của họ có thể đang gặp sự cố; Sửa thứ tự sẽ giữ lại các luồng của họ.",
         other:
           "Tất cả {count} luồng từ {account} đều thất bại do {cause}. Nhà cung cấp hoặc URL máy chủ của họ có thể đang gặp sự cố; Sửa thứ tự sẽ giữ lại các luồng của họ.",
       },
       someFailed: {
+        one: "{failed}/{count} luồng từ {account} thất bại do {cause}. Nhà cung cấp hoặc URL máy chủ của họ có thể đang gặp sự cố; Sửa thứ tự sẽ giữ lại các luồng của họ.",
         other:
           "{failed}/{count} luồng từ {account} thất bại do {cause}. Nhà cung cấp hoặc URL máy chủ của họ có thể đang gặp sự cố; Sửa thứ tự sẽ giữ lại các luồng của họ.",
       },
@@ -303,6 +308,7 @@ export default {
       rejected:
         "Máy chủ Xtream đã từ chối tên người dùng và mật khẩu này. Hãy kiểm tra lại hoặc hỏi nhà cung cấp xem tài khoản còn tồn tại không.",
       refused: {
+        one: "Có lẽ đó là lý do máy chủ từ chối {refused} trên {count} kênh đã kiểm tra.",
         other: "Có lẽ đó là lý do máy chủ từ chối {refused} trên {count} kênh đã kiểm tra.",
       },
       dismiss: "Bỏ qua thông báo gói đăng ký",
@@ -372,13 +378,13 @@ export default {
       openExternal: "Mở bằng trình phát ngoài",
       copied: "Đã sao chép!",
       copyName: "Sao chép tên kênh",
-      copyNames: { other: "Sao chép {count} tên" },
+      copyNames: { one: "Sao chép {count} tên", other: "Sao chép {count} tên" },
       copyUrl: "Sao chép URL",
-      copyUrls: { other: "Sao chép {count} URL" },
+      copyUrls: { one: "Sao chép {count} URL", other: "Sao chép {count} URL" },
       copyM3uEntry: "Sao chép mục M3U",
-      copyM3uEntries: { other: "Sao chép {count} mục M3U" },
+      copyM3uEntries: { one: "Sao chép {count} mục M3U", other: "Sao chép {count} mục M3U" },
       copyMetadata: "Sao chép toàn bộ metadata",
-      copyMetadataMany: { other: "Sao chép {count} metadata" },
+      copyMetadataMany: { one: "Sao chép {count} metadata", other: "Sao chép {count} metadata" },
     },
     metadata: {
       name: "Tên: {value}",
@@ -566,29 +572,67 @@ export default {
       scanLogCancelled: "Đã hủy xuất nhật ký quét.",
       scanLogNeedsScan: "Hãy quét trước để tạo nhật ký quét.",
       csvExported: {
-        all: { other: "Đã xuất CSV tất cả ({count} kênh) vào {path}." },
-        filtered: { other: "Đã xuất CSV đã lọc ({count} kênh) vào {path}." },
-        selected: { other: "Đã xuất CSV đã chọn ({count} kênh) vào {path}." },
+        all: {
+          one: "Đã xuất CSV tất cả ({count} kênh) vào {path}.",
+          other: "Đã xuất CSV tất cả ({count} kênh) vào {path}.",
+        },
+        filtered: {
+          one: "Đã xuất CSV đã lọc ({count} kênh) vào {path}.",
+          other: "Đã xuất CSV đã lọc ({count} kênh) vào {path}.",
+        },
+        selected: {
+          one: "Đã xuất CSV đã chọn ({count} kênh) vào {path}.",
+          other: "Đã xuất CSV đã chọn ({count} kênh) vào {path}.",
+        },
       },
       splitExported: {
-        all: { other: "Đã xuất danh sách phát tách của tất cả ({count} kênh) vào {path}." },
-        filtered: { other: "Đã xuất danh sách phát tách đã lọc ({count} kênh) vào {path}." },
-        selected: { other: "Đã xuất danh sách phát tách đã chọn ({count} kênh) vào {path}." },
+        all: {
+          one: "Đã xuất danh sách phát tách của tất cả ({count} kênh) vào {path}.",
+          other: "Đã xuất danh sách phát tách của tất cả ({count} kênh) vào {path}.",
+        },
+        filtered: {
+          one: "Đã xuất danh sách phát tách đã lọc ({count} kênh) vào {path}.",
+          other: "Đã xuất danh sách phát tách đã lọc ({count} kênh) vào {path}.",
+        },
+        selected: {
+          one: "Đã xuất danh sách phát tách đã chọn ({count} kênh) vào {path}.",
+          other: "Đã xuất danh sách phát tách đã chọn ({count} kênh) vào {path}.",
+        },
       },
       renamedExported: {
-        all: { other: "Đã xuất danh sách phát đổi tên của tất cả ({count} kênh) vào {path}." },
-        filtered: { other: "Đã xuất danh sách phát đổi tên đã lọc ({count} kênh) vào {path}." },
-        selected: { other: "Đã xuất danh sách phát đổi tên đã chọn ({count} kênh) vào {path}." },
+        all: {
+          one: "Đã xuất danh sách phát đổi tên của tất cả ({count} kênh) vào {path}.",
+          other: "Đã xuất danh sách phát đổi tên của tất cả ({count} kênh) vào {path}.",
+        },
+        filtered: {
+          one: "Đã xuất danh sách phát đổi tên đã lọc ({count} kênh) vào {path}.",
+          other: "Đã xuất danh sách phát đổi tên đã lọc ({count} kênh) vào {path}.",
+        },
+        selected: {
+          one: "Đã xuất danh sách phát đổi tên đã chọn ({count} kênh) vào {path}.",
+          other: "Đã xuất danh sách phát đổi tên đã chọn ({count} kênh) vào {path}.",
+        },
       },
       m3uExported: {
-        all: { other: "Đã xuất M3U tất cả ({count} kênh) vào {path}." },
-        filtered: { other: "Đã xuất M3U đã lọc ({count} kênh) vào {path}." },
-        selected: { other: "Đã xuất M3U đã chọn ({count} kênh) vào {path}." },
+        all: {
+          one: "Đã xuất M3U tất cả ({count} kênh) vào {path}.",
+          other: "Đã xuất M3U tất cả ({count} kênh) vào {path}.",
+        },
+        filtered: {
+          one: "Đã xuất M3U đã lọc ({count} kênh) vào {path}.",
+          other: "Đã xuất M3U đã lọc ({count} kênh) vào {path}.",
+        },
+        selected: {
+          one: "Đã xuất M3U đã chọn ({count} kênh) vào {path}.",
+          other: "Đã xuất M3U đã chọn ({count} kênh) vào {path}.",
+        },
       },
       realCatchupExported: {
+        one: "Đã xuất {count} kênh có xem lại hoạt động vào {path}.",
         other: "Đã xuất {count} kênh có xem lại hoạt động vào {path}.",
       },
       strippedCatchupExported: {
+        one: "Đã xuất {count} kênh đã gỡ cờ xem lại giả vào {path}.",
         other: "Đã xuất {count} kênh đã gỡ cờ xem lại giả vào {path}.",
       },
       scanLogExported: "Đã xuất nhật ký quét có cấu trúc vào {path}.",
@@ -610,7 +654,7 @@ export default {
     },
     downloadedSize: "{size} MB",
     downloadSpeed: "{speed} MB/s",
-    entriesFound: { other: "Tìm thấy {count} mục" },
+    entriesFound: { one: "Tìm thấy {count} mục", other: "Tìm thấy {count} mục" },
     vodCount: "{count} VOD",
     vodBreakdown: "({movies} phim, {series} phim bộ)",
     noPlaylist: "Chưa tải danh sách phát",
@@ -849,7 +893,7 @@ export default {
       },
       cache: {
         label: "Bộ nhớ đệm media tạm",
-        size: { other: "{size} ({count} tệp)" },
+        size: { one: "{size} ({count} tệp)", other: "{size} ({count} tệp)" },
         unavailable: "Không khả dụng",
         free: "Còn trống {size}",
         clear: "Xóa bộ nhớ đệm",
@@ -965,7 +1009,7 @@ export default {
     },
     epg: {
       title: "Độ phủ EPG",
-      channelsWithEpg: { other: "{covered} / {count} kênh" },
+      channelsWithEpg: { one: "{covered} / {count} kênh", other: "{covered} / {count} kênh" },
       uniqueIds: "ID EPG duy nhất: {count}",
       programmeData: "Dữ liệu chương trình: {channels} kênh · {programmes} chương trình",
     },
@@ -1030,28 +1074,31 @@ export default {
     },
   },
   stats: {
-    channels: { other: "{count} kênh" },
-    total: { other: "tổng {count}" },
-    primaryDead: { other: "{count} hỏng luồng chính" },
-    withDeadStreams: { other: "{count} có luồng hỏng" },
-    allDead: { other: "{count} hỏng toàn bộ" },
+    channels: { one: "{count} kênh", other: "{count} kênh" },
+    total: { one: "tổng {count}", other: "tổng {count}" },
+    primaryDead: { one: "{count} hỏng luồng chính", other: "{count} hỏng luồng chính" },
+    withDeadStreams: { one: "{count} có luồng hỏng", other: "{count} có luồng hỏng" },
+    allDead: { one: "{count} hỏng toàn bộ", other: "{count} hỏng toàn bộ" },
     catchup: {
-      real: { other: "{count} thật" },
-      shallower: { other: "{count} thiếu ngày" },
-      fake: { other: "{count} giả" },
-      untested: { other: "{count} chưa kiểm tra" },
-      all: { other: "{count} xem lại" },
-      visible: { other: "{visible}/{count} xem lại" },
+      real: { one: "{count} thật", other: "{count} thật" },
+      shallower: { one: "{count} thiếu ngày", other: "{count} thiếu ngày" },
+      fake: { one: "{count} giả", other: "{count} giả" },
+      untested: { one: "{count} chưa kiểm tra", other: "{count} chưa kiểm tra" },
+      all: { one: "{count} xem lại", other: "{count} xem lại" },
+      visible: { one: "{visible}/{count} xem lại", other: "{visible}/{count} xem lại" },
     },
     score: "Điểm {score}/10",
-    streamsChecked: { other: "Đã kiểm tra {checked}/{count} luồng" },
-    selected: { other: "Đã chọn {count}" },
-    withCatchup: { other: "{count} có xem lại" },
+    streamsChecked: {
+      one: "Đã kiểm tra {checked}/{count} luồng",
+      other: "Đã kiểm tra {checked}/{count} luồng",
+    },
+    selected: { one: "Đã chọn {count}", other: "Đã chọn {count}" },
+    withCatchup: { one: "{count} có xem lại", other: "{count} có xem lại" },
     paused: "Đã tạm dừng",
     stopping: "Đang dừng",
-    lowFps: { other: "{count} FPS thấp" },
-    mislabeled: { other: "{count} sai nhãn" },
-    duplicates: { other: "{count} trùng lặp" },
+    lowFps: { one: "{count} FPS thấp", other: "{count} FPS thấp" },
+    mislabeled: { one: "{count} sai nhãn", other: "{count} sai nhãn" },
+    duplicates: { one: "{count} trùng lặp", other: "{count} trùng lặp" },
   },
   history: {
     title: "Lịch sử quét",
@@ -1060,7 +1107,7 @@ export default {
     description: "Các lượt quét hoàn tất được lưu tự động và so sánh với lượt quét trước.",
     closePanel: "Đóng bảng lịch sử",
     loading: "Đang tải lịch sử...",
-    scansSaved: { other: "Đã lưu {count} lượt quét" },
+    scansSaved: { one: "Đã lưu {count} lượt quét", other: "Đã lưu {count} lượt quét" },
     refresh: "Làm mới",
     clearing: "Đang xóa...",
     clearHistory: "Xóa lịch sử",
@@ -1073,18 +1120,18 @@ export default {
       fullPlaylist: "Toàn bộ danh sách phát",
     },
     summary: {
-      total: { other: "tổng {count}" },
-      alive: { other: "{count} hoạt động" },
-      drm: { other: "{count} DRM" },
-      dead: { other: "{count} hỏng" },
-      geoblocked: { other: "{count} chặn vùng" },
+      total: { one: "tổng {count}", other: "tổng {count}" },
+      alive: { one: "{count} hoạt động", other: "{count} hoạt động" },
+      drm: { one: "{count} DRM", other: "{count} DRM" },
+      dead: { one: "{count} hỏng", other: "{count} hỏng" },
+      geoblocked: { one: "{count} chặn vùng", other: "{count} chặn vùng" },
     },
     diff: {
-      gained: { other: "+{count} mới" },
-      lost: { other: "-{count} mất" },
-      changed: { other: "{count} thay đổi" },
-      up: { other: "{count} hoạt động lại" },
-      down: { other: "{count} mới hỏng" },
+      gained: { one: "+{count} mới", other: "+{count} mới" },
+      lost: { one: "-{count} mất", other: "-{count} mất" },
+      changed: { one: "{count} thay đổi", other: "{count} thay đổi" },
+      up: { one: "{count} hoạt động lại", other: "{count} hoạt động lại" },
+      down: { one: "{count} mới hỏng", other: "{count} mới hỏng" },
     },
   },
   sources: {
@@ -1133,6 +1180,7 @@ export default {
       sameCdn: "Cùng CDN",
       differentCdns: "Khác CDN",
       channelsProbed: {
+        one: "Đã kiểm tra {count} kênh trên mỗi máy chủ",
         other: "Đã kiểm tra {count} kênh trên mỗi máy chủ",
       },
       clickToUse: "Nhấp để dùng {server}",
@@ -1221,8 +1269,9 @@ export default {
     badgeDays: "{days} ngày",
     badgeYes: "có",
     title: {
-      days: { other: "Xem lại: {type} · {count} ngày" },
+      days: { one: "Xem lại: {type} · {count} ngày", other: "Xem lại: {type} · {count} ngày" },
       daysWithSource: {
+        one: "Xem lại: {type} · {count} ngày · Nguồn: {source}",
         other: "Xem lại: {type} · {count} ngày · Nguồn: {source}",
       },
       unknownDepth: "Xem lại: {type} · không rõ độ sâu",
@@ -1285,9 +1334,9 @@ export default {
       etaHours: "{hours} giờ {minutes} phút",
       etaMinutes: "{minutes} phút {seconds} giây",
       etaSeconds: "{seconds} giây",
-      real: { other: "{count} thật" },
-      fake: { other: "{count} giả" },
-      shallower: { other: "{count} thiếu ngày" },
+      real: { one: "{count} thật", other: "{count} thật" },
+      fake: { one: "{count} giả", other: "{count} giả" },
+      shallower: { one: "{count} thiếu ngày", other: "{count} thiếu ngày" },
     },
   },
   player: {
@@ -1389,6 +1438,7 @@ export default {
       tsExternalOnly: "Clip MPEG-TS phát bằng trình phát ngoài",
       recording: "Đang ghi {duration} giây",
       recordingStatus: {
+        one: "Đang ghi clip mẫu {count} giây",
         other: "Đang ghi clip mẫu {count} giây",
       },
       label: "Clip mẫu {format}",
@@ -1498,6 +1548,7 @@ export default {
       report: {
         heading: "GHI NHẬN PHÁT",
         observed: {
+          one: "Đã ghi nhận {count} kênh · {completed} hoàn tất",
           other: "Đã ghi nhận {count} kênh · {completed} hoàn tất",
         },
         description:
@@ -1519,7 +1570,7 @@ export default {
     searching: "Đang tìm thiết bị...",
     noDevicesFound: "Không tìm thấy thiết bị",
     noChromecastDevices: "Không tìm thấy thiết bị Chromecast nào trong mạng.",
-    devicesFound: { other: "Tìm thấy {count} thiết bị" },
+    devicesFound: { one: "Tìm thấy {count} thiết bị", other: "Tìm thấy {count} thiết bị" },
     active: "Đang hoạt động",
     sessionError: "Lỗi phiên truyền",
     state: {
@@ -1591,14 +1642,14 @@ export default {
       allWorking: "Giờ đây mọi kênh đều có luồng hoạt động.",
       notLoaded: "Kênh này chưa được tải.",
       aliveOfScanned: "{alive}/{scanned} hoạt động",
-      notScanned: { other: "{count} chưa quét" },
+      notScanned: { one: "{count} chưa quét", other: "{count} chưa quét" },
       searchLabel: "Tìm luồng của nhà cung cấp",
       accountLabel: "Tài khoản nhà cung cấp",
       allAccounts: "Tất cả tài khoản",
       candidates: "Ứng viên",
       searching: "Đang tìm...",
       scanning: "Đang quét...",
-      scannedOf: { other: "Đã quét {scanned}/{count}" },
+      scannedOf: { one: "Đã quét {scanned}/{count}", other: "Đã quét {scanned}/{count}" },
       noMatches: "Không có luồng nhà cung cấp nào khác khớp. Hãy thử tìm kiếm khác.",
       otherCountry: "Được gắn nhãn quốc gia khác với kênh này; có thể là kênh khác",
       epgMatch: "Khớp EPG",
@@ -1609,7 +1660,7 @@ export default {
       pickToLink: "Chọn các luồng hoạt động để liên kết",
       stopPlaybackFirst: "Hãy dừng phát trước; việc phát đang dùng kết nối của nhà cung cấp",
       scanCount: "Quét {count}",
-      selected: { other: "Đã chọn {count}" },
+      selected: { one: "Đã chọn {count}", other: "Đã chọn {count}" },
       whereToLink: "Vị trí liên kết",
       asPrimary: "Làm luồng chính",
       atEnd: "Ở cuối",
@@ -1624,7 +1675,7 @@ export default {
       fixing: "Đang sửa...",
       fixAll: "Sửa tất cả ({count})",
       fixShown: "Sửa mục đang hiển thị ({count})",
-      confirmTitle: { other: "Sửa {count} kênh?" },
+      confirmTitle: { one: "Sửa {count} kênh?", other: "Sửa {count} kênh?" },
       reordered: "Đã sắp xếp lại",
       deadMovedToEnd: "Đã chuyển luồng hỏng xuống cuối",
       deadRemoved: "Đã gỡ luồng hỏng",
@@ -1632,12 +1683,12 @@ export default {
       lowQualityRemoved: "Đã gỡ luồng chất lượng thấp",
       skippedAllDead: "Bỏ qua, tất cả luồng đều hỏng",
       writesNow: "Ghi vào Dispatcharr ngay. Hoàn tác sẽ khôi phục thứ tự trước đó.",
-      confirm: { other: "Sửa {count} kênh" },
+      confirm: { one: "Sửa {count} kênh", other: "Sửa {count} kênh" },
     },
     toast: {
-      fixed: { other: "Đã sửa {count} kênh" },
-      streamsRemoved: { other: "Đã gỡ {count} luồng" },
-      failed: { other: "{count} thất bại" },
+      fixed: { one: "Đã sửa {count} kênh", other: "Đã sửa {count} kênh" },
+      streamsRemoved: { one: "Đã gỡ {count} luồng", other: "Đã gỡ {count} luồng" },
+      failed: { one: "{count} thất bại", other: "{count} thất bại" },
       undoing: "Đang hoàn tác...",
       undoAll: "Hoàn tác tất cả",
     },
@@ -1645,9 +1696,11 @@ export default {
       rejected:
         "Dispatcharr không giữ lại kết quả dò. Phiên bản Dispatcharr này có thể không chấp nhận chúng.",
       partial: {
+        one: "Đã ghi kết quả dò của {count} luồng vào Dispatcharr; {failed} thất bại.",
         other: "Đã ghi kết quả dò của {count} luồng vào Dispatcharr; {failed} thất bại.",
       },
       wrote: {
+        one: "Đã ghi kết quả dò của {count} luồng vào Dispatcharr.",
         other: "Đã ghi kết quả dò của {count} luồng vào Dispatcharr.",
       },
       failed: "Không ghi được kết quả dò vào Dispatcharr: {error}",
@@ -1662,7 +1715,7 @@ export default {
       error: "ERROR",
     },
     filterPlaceholder: "Lọc nhật ký...",
-    entryCount: { other: "{count} mục" },
+    entryCount: { one: "{count} mục", other: "{count} mục" },
     filteredCount: "{shown} / {total}",
     exportTitle: "Lưu các mục nhật ký khớp thành tệp",
     exporting: "Đang xuất…",
