@@ -132,7 +132,8 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Download ffmpeg binaries
-        run: bash scripts/download-ffmpeg.sh ${{ matrix.target }}
+        shell: bash
+        run: bash scripts/download-ffmpeg.sh "${{ matrix.target }}"
 
       - name: Build and release
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1

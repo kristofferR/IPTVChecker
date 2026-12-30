@@ -125,8 +125,19 @@ download_btbn() {
     curl -fSL "${url}" -o "${tmpfile}"
 
     if [[ "${ext_archive}" == ".zip" ]]; then
-        if command -v powershell.exe >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
-            powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "${tmpfile}")' -DestinationPath '$(cygpath -w "${extract_dir}")' -Force" > /dev/null
+        if command -v cygpath >/dev/null 2>&1 && { command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1; }; then
+            local archive_win dest_win
+            archive_win="$(cygpath -w "${tmpfile}")"
+            dest_win="$(cygpath -w "${extract_dir}")"
+            if command -v pwsh >/dev/null 2>&1; then
+                ARCHIVE_WIN="${archive_win}" DEST_WIN="${dest_win}" \
+                    pwsh -NoProfile -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:ARCHIVE_WIN -DestinationPath $env:DEST_WIN -Force' > /dev/null
+            else
+                # Clear PSModulePath so Windows PowerShell 5.1 does not inherit
+                # PowerShell 7's Microsoft.PowerShell.Archive module.
+                env -u PSModulePath ARCHIVE_WIN="${archive_win}" DEST_WIN="${dest_win}" \
+                    powershell.exe -NoProfile -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:ARCHIVE_WIN -DestinationPath $env:DEST_WIN -Force' > /dev/null
+            fi
         else
             unzip -o "${tmpfile}" -d "${extract_dir}" > /dev/null
         fi
@@ -144,7 +155,9 @@ download_btbn() {
             chmod +x "${output}"
             echo "  ${name}: installed"
         else
-            echo "  ${name}: NOT FOUND in archive"
+            echo "  Error: ${name} NOT FOUND in archive (${src})" >&2
+            rm -rf "${tmpdir}" "${tmpfile}"
+            exit 1
         fi
     done
 
